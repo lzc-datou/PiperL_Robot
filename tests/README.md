@@ -9,6 +9,9 @@
 | 控制数学和边界 | `test_cartesian_control.py`、`test_servo_damped_velocity.py`、`test_joint_bounds.py`、`test_gamepad_core.py`、`test_gamepad_modes.py`、`test_gamepad_motion.py` | 纯数值或文件输入，无 ROS 节点、SDK 和 CAN |
 | 假服务和状态机 | `test_servo_guard_recovery.py`、`test_servo_joint_motion.py`、`test_gamepad_backend.py`、`test_task_ros_messages.py` | 使用 ROS 消息类型和假服务，需要项目 ROS 环境，实际请求由测试夹具接管；手柄用例不初始化 ROS 节点 |
 | Python 界面和生命周期 | `test_control_panel_ui.py`、`test_gamepad_input_lifecycle.py`、`test_gamepad_stack_cleanup.py`、`test_gamepad_ui_modes.py` | Qt 离屏窗口、假设备或自有测试子进程，不控制机械臂 |
+| 通用 TCP 标定 | `test_tcp_calibration.py` | 四点及两轴求解、独立复核、会话恢复、分量输入、菜单采样和 TCP 参数保存 |
+| 双相机 ArUco 多点 | `test_aruco_board_visit.py` | PnP 与 RGB-D、曝光坐标变换、全序列排序、迟到候选与伺服参考限速 |
+| D405 装配零位 | `test_d405_effector_selection.py` | 离线构建官方 MoveIt 和伺服模型，检查六轴 0° 的支撑杆方向、相机姿态和实机 TCP、限位 |
 | Qt C++ 界面 | `test_rviz_layout.py`、`test_scene_editor_ui.py`、`test_motion_controls_ui.py`、`test_scene_marker_display.py` | 编译并运行 `qt/` 中的对应用例，需要 Qt 构建工具；部分用例还需要 ROS/RViz 开发环境 |
 | ROS 桥与状态队列 | `test_gamepad_ros_bridge.py` | 独立且无控制栈的 Domain 下构造和销毁 ROS 节点，验证 20 Hz 刷新处理 50 Hz 输入和各 10 Hz 状态；只发布测试状态话题，不发送运动命令或控制请求；需要本机 DDS 通信条件 |
 
@@ -31,6 +34,9 @@ bash scripts/piperl/run.sh python -m unittest tests.test_servo_guard_recovery -v
 | `servo_integration.py`、`servo_goal_preview_integration.py` | 接入已经独立启动的 `--mode sim` 栈，验证目标、预览和反馈流程 |
 | `servo_rotation_translation_integration.py` | 自建 Domain 91 仿真，验证旋转和平移顺序、边界恢复与动作交接 |
 | `servo_live_drag_integration.py` | 自建 Domain 94 仿真，对实际 MoveIt IK 注入测试延迟 |
+| `aruco_board_visit_ros.py` | 双相机几何仿真、途中入队和撤离交接。支持 `--config` 与 `--initial-ids` 检查自定义布局。见[ArUco 验收](../scripts/task/aruco_board_visit/VALIDATION.md) |
+| `visual_servo_ros.py`、`visual_servo_kinematics.py` | 棋盘格图像闭环和单进程运动学验证。见[复现命令](../scripts/task/visual_servo/README.md#重现验收) |
+| `test_aruco_visual_servo.py`、`visual_servo_ros.py --aruco` | 方形码识别与尺度、单 ID 锁定、干扰码与重复 ID、图像闭环切换 |
 | `servo_zeroedge_mock_real.py` | 固定 Domain 89，从测试启动清单移除硬件驱动并审计允许启动的进程，使用测试反馈运行生产 real 分支；不调用 SDK/CAN |
 | `servo_zeroedge_ik_probe.py` | 固定 Domain 89，在同一无驱动模拟栈中比较 IK 种子，不调用运动启动、规划执行接口 |
 

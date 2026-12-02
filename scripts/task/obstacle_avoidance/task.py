@@ -1,7 +1,9 @@
 """Compare a sequential reference path with a collision-checked obstacle-avoidance path."""
 from copy import deepcopy
+from xml.etree import ElementTree as ET
 from rosidl_runtime_py.convert import message_to_ordereddict
 
+from scripts.piperl.simulation_zero import rebase_joint6, simulated_joints
 from scripts.task.common.planning_scene import fingerprint
 from scripts.task.common.moveit_client import PlanningError
 from scripts.task.common.pose import pose_errors
@@ -43,10 +45,19 @@ class ObstacleTask:
         config, scene = load_inputs(self.config_path, self.scene_path)
         self.client.settings = deepcopy(config['settings'])
         self.client.connect_model()
+        offset = getattr(self.client, 'simulation_joint6_offset', 0.)
         if 'capture' in config:
-            validate_snapshot_model(config, self.client.urdf, self.client.model_sha256)
+            nominal_urdf, nominal_hash = self.client.urdf, self.client.model_sha256
+            if offset:
+                model = ET.fromstring(nominal_urdf)
+                rebase_joint6(model.find("joint[@name='joint6']"), -offset)
+                nominal_urdf = ET.tostring(model, encoding='unicode')
+                nominal_hash = self.client.nominal_model_sha256
+            validate_snapshot_model(config, nominal_urdf, nominal_hash)
         for point in config['points']:
             if point['type'] == 'joint':
+                if offset:
+                    point['joints_rad'] = simulated_joints(point['joints_rad'], offset)
                 self.client.check_joints(point['joints_rad'])
         if config['points'][0]['type'] == 'joint':
             self.client.start = tuple(config['points'][0]['joints_rad'])

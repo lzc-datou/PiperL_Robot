@@ -13,7 +13,13 @@ fi
 source "$VENV/bin/activate"
 [[ "$VIRTUAL_ENV" == "$VENV" ]] || { echo 'Recreate relocated venv.' >&2; exit 1; }
 export PIPER_PYTHON="$VENV/bin/python"
-if [[ "$PIPERL_ENV_MODE" == runtime ]]; then source "$PIPERL_ROOT/piperl_ws/install/local_setup.bash"; fi
+if [[ "$PIPERL_ENV_MODE" == runtime ]]; then
+  source "$PIPERL_ROOT/piperl_ws/install/local_setup.bash"
+  export ROS_HOME="$PIPERL_ROOT/outputs/ros_home"
+  mkdir -p "$ROS_HOME/locks"
+  tool_model_prefix="$("$PIPER_PYTHON" "$PIPERL_ROOT/scripts/piperl/tool_model_overlay.py")"
+  export AMENT_PREFIX_PATH="$tool_model_prefix:$AMENT_PREFIX_PATH"
+fi
 export ROS_LOG_DIR="$PIPERL_ROOT/outputs/ros_logs"
 mkdir -p "$ROS_LOG_DIR"
 cd "$PIPERL_ROOT"

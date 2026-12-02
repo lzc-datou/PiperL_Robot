@@ -6,7 +6,7 @@
 
 ## 启动与模式切换
 
-使用手柄时，见 [手柄控制工具](../../tools/gamepad_control/README.md)。手柄在同一窗口提供单轴/笛卡尔两种控制模式，边界采用整体限速并保留反向退回；下文是鼠标目标控制，不是手柄速度模式。
+使用手柄时，见 [手柄控制工具](../../tools/gamepad_control/README.md)。手柄提供单关节、笛卡尔组合及笛卡尔单轴控制，边界采用整体限速并支持反向退回。本页介绍鼠标目标控制。
 
 在项目根目录执行：
 
@@ -22,9 +22,24 @@ bash scripts/piperl/run.sh python scripts/task/servo_tracking/run.py --mode real
 
 省略 `--mode` 等同 `--mode sim`。面板顶部显示实际模式。实机/仿真切换时先停止、确认停稳、退出任务，再用另一种模式重新启动；不支持运行中热切换。面板的“控制”下拉用于在当前实机或仿真内切换“伺服 / 单点”，无需退出任务；切换会先停止当前动作并取消旧计划。
 
+自动化仿真可加 `--no-rviz`。实机启动要求 RViz 操作面板在线。
+
 纯仿真使用官方 `mock_components/GenericSystem`，用于运动学、交互和控制流程调试，不模拟重力、接触或实际电机动力学。实机模式下 RViz、Servo 和位姿误差控制器都使用 `/piper_servo/feedback/joint_states`。模拟控制器状态仅用于采样发送指令，不能作为实机到位证据。
 
-本任务为 Piper-L 无末端模型，TCP 偏置由 `config/config.yaml` 的 `tcp_offset` 统一传给模型和驱动。默认零偏置；装有工具时应填写真实工具偏置并重新启动。实机不继承仿真目标或仿真初始关节角。
+### 末端选择
+
+使用随附配置时，仿真和实机省略 `--effector-type` 都启动裸法兰。按所需模式选择一条命令加载 D405 装配。
+
+```bash
+bash scripts/piperl/run.sh python scripts/task/servo_tracking/run.py \
+  --mode sim --effector-type d405_connector
+bash scripts/piperl/run.sh python scripts/task/servo_tracking/run.py \
+  --mode real --effector-type d405_connector
+```
+
+仿真加载连接件和 D405 的碰撞体。实机在 RViz 中显示装配，伺服检查机械臂本体。可用 `--effector-type none` 显式选择裸法兰。命令行覆盖 `--config` 中的 `effector_type`，该字段可指定单个类型，也可分别指定 `sim` 和 `real`。`tcp_offset` 以米和弧度传给模型与驱动，按工具标定设置后重启。[末端模型说明](../../../config/terminal_connector/README.md)
+
+仿真自动读取 J6 标定。已有 `initial_joints` 和 `ready_joints` 按原始关节坐标换算。以仿真新零位录入这两组角度时，在配置中设 `simulation_joint_coordinates: calibrated`。实机位置来自驱动反馈。两种模式在六轴全零时都显示 D405 支撑杆朝上。[末端零位说明](../../../config/terminal_connector/README.md#相机连接杆的全零姿态)
 
 实机启动前，先在 [控制面板](../../tools/control_panel/README.md) 完成 CAN 连接和六轴使能确认，再启动上述 real 入口。回零不是前置步骤。运动会话中面板只保留作阻尼急停，不回零或重置；急停恢复先结束旧会话和驱动，经面板重置、使能后重启。
 

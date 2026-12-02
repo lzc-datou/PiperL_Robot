@@ -33,6 +33,8 @@ D405 出厂带有相机校准数据。通常先使用相机驱动发布的 `Came
 
 与教程原始命令的区别：不使用 `/end_pose`（旧程序订阅 `Pose`），不使用 `stereo_gazebo_left_camera_optical_frame`，不将未去畸变的原始图像当作 rectified 图像。D405 彩色流配置使用 `depth_module.color_profile`。
 
+标定会话、联合求解结果及验证报告保存在本工具的 `results/`，相机预览日志保存在其中的 `preview/`。本机的历史会话已迁入新目录。原 `outputs/handeye` 是历史记录所用路径的兼容入口。选择标定时可以填完整目录，也可以直接用会话名称。
+
 ## 1. 环境准备
 
 此电脑上已准备独立工作区 `.deps/handeye_ws` 并完成构建；不修改官方机械臂子模块、系统 SDK、全局 pip 或 `.bashrc`。克隆项目到新电脑或删除缓存后，可重新准备：
@@ -108,9 +110,11 @@ bash scripts/tools/handeye_calibration/run.sh preview
 
 按 `Ctrl+C` 或关闭结果窗口，会结束本次启动的相机、检测器和窗口。任何一个子进程退出时也会清理其余子进程。启动前会检查重复预览会话，以及当前 ROS Domain 中的同名相机或检测节点；发现冲突时停止启动，不接管已有程序。先结束之前的相机和检测会话，再运行 `preview`。
 
-终端日志分别以 `[camera]`、`[marker]`、`[view]` 为前缀。本次日志保存到 `outputs/handeye_preview/<本地时间戳>/`：`camera.log`、`marker.log`、`view.log` 记录各程序输出，`session.json` 记录启动信息，`cleanup.json` 记录退出清理。该目录只保存预览运行记录，标定采样仍保存在 `outputs/handeye/`。
+终端日志分别以 `[camera]`、`[marker]`、`[view]` 为前缀。本次日志保存到 `scripts/tools/handeye_calibration/results/preview/<本地时间戳>/`：`camera.log`、`marker.log`、`view.log` 记录各程序输出，`session.json` 记录启动信息，`cleanup.json` 记录退出清理。该目录只保存预览运行记录，标定采样仍保存在 `scripts/tools/handeye_calibration/results/`。
 
 一键 `preview` 默认使用 640×480@30 的彩色流。需要同时查看深度时可用 `preview --with-depth`。单独启动 `camera` 时默认同时开启彩色和深度。多台 RealSense 同时连接时，可在配置中填写这台 D405 的 `camera_serial`。
+
+单独启动相机可加 `camera --camera-options <参数 YAML>`，把对应的 ROS 参数传给 RealSense 驱动。需要原生 RGB-D 和设备时钟的 [ArUco 多点任务](../../task/aruco_board_visit/README.md)，可用其[相机参数](../../task/aruco_board_visit/config/camera_options.yaml)作为输入。
 
 视觉伺服使用 `bash scripts/tools/handeye_calibration/run.sh preview --tracking`。连续帧优先用双向光流跟踪棋盘内角点，再用近期棋盘区域恢复识别。搜索失败时，独立线程从最新待检帧用 OpenCV SB 搜索完整棋盘，两次搜索启动间隔至少 75 ms，交替使用 ¾ 和原分辨率。整图结果沿用其原始曝光时间。曝光超过 150 ms 的有效角点可作为后续光流的种子，后续帧需重新通过棋盘和位姿检查后才能发布。跟踪叠图独立刷新，最高 10 Hz。
 
@@ -208,7 +212,7 @@ bash scripts/tools/handeye_calibration/run.sh calibrate
 
 ## 6. 结果、方向与验收
 
-终端会打印本次输出目录，位于 `outputs/handeye/<时间戳>/`：
+终端会打印本次输出目录，位于 `scripts/tools/handeye_calibration/results/<时间戳>/`：
 
 | 文件                       | 内容                                                                                                              |
 | -------------------------- | ----------------------------------------------------------------------------------------------------------------- |
@@ -239,9 +243,9 @@ T_base_marker = T_base_tcp × T_tcp_camera × T_camera_marker
 
 ```bash
 bash scripts/piperl/run.sh python scripts/tools/handeye_calibration/verify.py \
-  --calibration outputs/handeye/20261118_115734_138993 \
-  --validation outputs/handeye/20261117_194052_027136 \
-  --baseline outputs/handeye/20261117_192610_060565
+  --calibration scripts/tools/handeye_calibration/results/20261118_115734_138993 \
+  --validation scripts/tools/handeye_calibration/results/20261117_194052_027136 \
+  --baseline scripts/tools/handeye_calibration/results/20261117_192610_060565
 ```
 
 报告保存为新标定目录中的 `verification_against_<验证目录名>.md` 和同名 JSON，包含逐组偏差、输入 SHA256、重复样本检查，以及训练组和验证组中可用源反馈历史的停稳/插值重放。不重新拟合，不改原矩阵或原数据。跨会话复用验证数据的前提是相机安装和 TCP 定义未改变；棋盘格可以在会话之间移动，但在验证样本内部必须固定。默认以验证组自身均值为参考，不把不同会话的棋盘格位置差算作标定误差。
@@ -250,9 +254,9 @@ bash scripts/piperl/run.sh python scripts/tools/handeye_calibration/verify.py \
 
 ```bash
 bash scripts/piperl/run.sh python scripts/tools/handeye_calibration/verify.py \
-  --calibration outputs/handeye/20261118_115734_138993 \
-  --validation outputs/handeye/20261118_122335_633339 \
-  --baseline outputs/handeye/20261117_192610_060565 \
+  --calibration scripts/tools/handeye_calibration/results/20261118_115734_138993 \
+  --validation scripts/tools/handeye_calibration/results/20261118_122335_633339 \
+  --baseline scripts/tools/handeye_calibration/results/20261117_192610_060565 \
   --same-board-pose
 ```
 
@@ -269,12 +273,12 @@ bash scripts/piperl/run.sh python scripts/tools/handeye_calibration/verify.py \
 ```bash
 cd /home/lzc/ROS2_Workspace/PiperL_Robot
 bash scripts/piperl/run.sh python scripts/tools/handeye_calibration/combined.py \
-  --group outputs/handeye/20261117_192610_060565 outputs/handeye/20261117_194052_027136 \
-  --group outputs/handeye/20261118_115734_138993 outputs/handeye/20261118_122335_633339 \
+  --group scripts/tools/handeye_calibration/results/20261117_192610_060565 scripts/tools/handeye_calibration/results/20261117_194052_027136 \
+  --group scripts/tools/handeye_calibration/results/20261118_115734_138993 scripts/tools/handeye_calibration/results/20261118_122335_633339 \
   --context-note '相机安装和 TCP 未变；棋盘格只在两组之间移动，组内始终固定。'
 ```
 
-工具使用组内相对运动的 Park/SVD 旋转拟合，再对全部原始样本等权求平移和各组板位置，不进行跨组配对。结果保存到新的 `outputs/handeye/<时间戳>_combined/`，包含 `T_end_camera.json`、`REPORT.md`、`consistency.json` 和带来源记录的 `samples.json`、`session.json`。报告分别统计各板位置的训练散布，并记录原输入 SHA256。`--output` 可指定尚不存在的新目录。
+工具使用组内相对运动的 Park/SVD 旋转拟合，再对全部原始样本等权求平移和各组板位置，不进行跨组配对。结果保存到新的 `scripts/tools/handeye_calibration/results/<时间戳>_combined/`，包含 `T_end_camera.json`、`REPORT.md`、`consistency.json` 和带来源记录的 `samples.json`、`session.json`。报告分别统计各板位置的训练散布，并记录原输入 SHA256。`--output` 可指定尚不存在的新目录。
 
 全部 58 组都用于求解后，原来的 9 组和 7 组也成为训练数据。需要另外采集新姿态作独立验证，不能再用这两批评价新矩阵的泛化精度。新采样保存后，可将新联合目录传给 `verify.py --calibration`，新采样目录传给 `--validation`。联合训练包含不同板位置，验证时使用默认的自身均值参考，不传 `--same-board-pose`。
 

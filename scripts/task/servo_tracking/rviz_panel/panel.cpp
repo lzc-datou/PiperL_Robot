@@ -96,6 +96,23 @@ Panel::Panel(QWidget *parent):rviz_common::Panel(parent) {
   control_row->addWidget(control_,1);body->addLayout(control_row);
   flow_hint_=new QLabel("拖动三维目标，验证后点击开启跟踪。",content);
   flow_hint_->setObjectName("hint");flow_hint_->hide();
+  visual_options_=new QWidget;
+  auto *visual_layout=new QVBoxLayout(visual_options_);
+  visual_layout->setContentsMargins(0,0,0,0);visual_layout->setSpacing(4);
+  auto *visual_row=new QHBoxLayout;
+  auto *visual_title=new QLabel("跟踪对象");visual_title->setObjectName("sectionTitle");
+  visual_target_=new QComboBox;visual_target_->addItems({"棋盘格","ArUco 码"});
+  visual_target_->setToolTip("停止并确认停稳后切换识别对象");
+  visual_row->addWidget(visual_title);visual_row->addWidget(visual_target_,1);
+  visual_layout->addLayout(visual_row);
+  visual_id_row_=new QWidget;
+  auto *id_layout=new QHBoxLayout(visual_id_row_);id_layout->setContentsMargins(0,0,0,0);
+  visual_id_box_=new QSpinBox;visual_id_box_->setRange(-1,-1);visual_id_box_->setSpecialValueText("自动锁定");
+  visual_id_box_->setToolTip("输入指定板号，或选 -1 自动锁定");
+  id_layout->addWidget(new QLabel("跟踪 ID"));id_layout->addWidget(visual_id_box_,1);
+  visual_layout->addWidget(visual_id_row_);
+  visual_ids_=new StableLabel("等待 ArUco 观测");visual_ids_->setObjectName("muted");
+  visual_layout->addWidget(visual_ids_);body->addWidget(visual_options_);
   start_=new QPushButton("开启跟踪");
   plan_=new QPushButton("规划");execute_=new QPushButton("执行");
   start_->setProperty("role","primary");execute_->setProperty("role","primary");
@@ -170,6 +187,12 @@ Panel::Panel(QWidget *parent):rviz_common::Panel(parent) {
   connect(reset_,&QPushButton::clicked,this,[this]{send("reset");});
   connect(home_,&QPushButton::clicked,this,[this]{send("home");});
   connect(control_,QOverload<int>::of(&QComboBox::activated),this,[this](int index){sendMode(index==1);});
+  connect(visual_target_,QOverload<int>::of(&QComboBox::activated),this,
+    [this](int index){if((index==1)!=aruco_)selectVisualTarget(index==1,-1);});
+  connect(visual_id_box_,&QSpinBox::editingFinished,this,[this]{
+    if(aruco_ && visual_id_box_->isEnabled() && visual_id_box_->value()!=visual_id_)
+      selectVisualTarget(true,visual_id_box_->value());
+  });
   connect(slider_,&QSlider::valueChanged,this,[this](int value){
     speed_label_->setText(QString("速度 %1%").arg(value));
     updateSpeedLimits(value/100.);
@@ -202,6 +225,7 @@ void Panel::onInitialize(){
   executor_.add_node(node_);
   for(const auto &name:{"start","stop","reset","home","plan","execute"})clients_[name]=node_->create_client<std_srvs::srv::Trigger>(std::string("/piper_servo/")+name);
   mode_client_=node_->create_client<std_srvs::srv::SetBool>("/piper_servo/control_mode");
+  visual_client_=node_->create_client<piper_servo_tracking::srv::SelectVisualTarget>("/piper_servo/vision/select_target");
   status_=node_->create_subscription<std_msgs::msg::String>("/piper_servo/status",rclcpp::QoS(1).transient_local().reliable(),
     [this](std_msgs::msg::String::ConstSharedPtr msg){receive(msg->data);});
   heartbeat_=node_->create_publisher<std_msgs::msg::Float64>("/piper_servo/panel/heartbeat",1);
@@ -231,15 +255,44 @@ void Panel::sendMode(bool point_mode){
       updateControls(received_.isValid() && received_.elapsed()<800);
     });
 }
+void Panel::selectVisualTarget(bool aruco,int id){
+  using Select = piper_servo_tracking::srv::SelectVisualTarget;
+  {const QSignalBlocker blocker(visual_target_);visual_target_->setCurrentIndex(aruco_ ? 1 : 0);}
+  {const QSignalBlocker blocker(visual_id_box_);visual_id_box_->setValue(visual_id_);}
+  if(!visual_selectable_ || visual_switching_)return;
+  if(!visual_client_ || !visual_client_->service_is_ready()){setState("视觉目标服务未连接");return;}
+  auto request=std::make_shared<Select::Request>();
+  request->target_type=aruco ? "aruco" : "chessboard";
+  request->marker_id=id;
+  visual_switching_=true;updateControls(true);
+  visual_client_->async_send_request(request,[this,aruco,id](rclcpp::Client<Select>::SharedFuture future){
+    visual_switching_=false;
+    const auto response=future.get();
+    if(response->success){
+      aruco_=aruco;visual_id_=id;
+      {const QSignalBlocker blocker(visual_target_);visual_target_->setCurrentIndex(aruco_ ? 1 : 0);}
+      {const QSignalBlocker blocker(visual_id_box_);visual_id_box_->setValue(visual_id_);}
+    }else setState(QString::fromStdString(response->message));
+    updateControls(received_.isValid() && received_.elapsed()<800);
+  });
+}
 void Panel::updateControls(bool fresh){
   actions_->setCurrentIndex(point_mode_ ? 1 : 0);
-  flow_hint_->setText(visual_mode_ ? "点击开启跟踪，棋盘进入画面后自动跟随。" : point_mode_ ? "设置三维目标，先规划，再执行。" : "拖动三维目标，验证后点击开启跟踪。");
-  const bool available=fresh && !active_ && !busy_ && !switching_mode_;
-  start_->setEnabled(available && !point_mode_);
+  flow_hint_->setText(board_visit_ ? (preview_ ? "预览相机、TCP 和碰撞场景。" : "开始后，机械臂先到示教观察位。") :
+    visual_mode_ ? "点击开启跟踪，棋盘进入画面后自动跟随。" : point_mode_ ? "设置三维目标，先规划，再执行。" : "拖动三维目标，验证后点击开启跟踪。");
+  const bool available=fresh && !active_ && !busy_ && !switching_mode_ && !visual_switching_;
+  start_->setEnabled(available && !point_mode_ && !preview_);
   plan_->setEnabled(available && point_mode_);
   execute_->setEnabled(available && point_mode_ && plan_ready_);
   control_->setEnabled(fresh && !visual_mode_ && !switching_mode_);
-  reset_->setEnabled(fresh);stop_->setEnabled(fresh);
+  visual_options_->setVisible(visual_has_selection_);
+  visual_id_row_->setVisible(aruco_);
+  visual_ids_->setVisible(aruco_);
+  visual_target_->setEnabled(available && visual_selectable_);
+  visual_id_box_->setEnabled(available && visual_selectable_);
+  reset_->setEnabled(fresh && !board_visit_);stop_->setEnabled(fresh);
+  slider_->setEnabled(!board_visit_);
+  show_->setEnabled(!board_visit_);
   home_->setEnabled(fresh && !visual_mode_ && !busy_ && !switching_mode_);
 }
 void Panel::setState(const QString &summary,const QString &detail){
@@ -268,13 +321,36 @@ void Panel::updateSpeedLimits(double scale){
 void Panel::receive(const std::string &json){
   const auto object=QJsonDocument::fromJson(QByteArray::fromStdString(json)).object();
   if(object.isEmpty())return;
-  visual_mode_=object.contains("visual_branch");
+  board_visit_=object["board_visit"].toBool();
+  preview_=board_visit_ && object["preview"].toBool();
+  visual_mode_=board_visit_ || object.contains("visual_branch");
+  start_->setText(board_visit_ ? "开始任务" : "开启跟踪");
   received_.restart();active_=object["active"].toBool();busy_=object["busy"].toBool();
   point_mode_=object["control_mode"].toString()=="point";plan_ready_=object["plan_ready"].toBool();
   {const QSignalBlocker blocker(control_);control_->setCurrentIndex(point_mode_ ? 1 : 0);}
+  visual_has_selection_=object.contains("visual_target_type");
+  visual_selectable_=object["visual_target_selectable"].toBool();
+  if(!visual_switching_){
+    aruco_=object["visual_target_type"].toString()=="aruco";
+    visual_id_=object["visual_requested_id"].toInt(-1);
+    const QSignalBlocker target_blocker(visual_target_), id_blocker(visual_id_box_);
+    visual_target_->setCurrentIndex(aruco_ ? 1 : 0);
+    visual_id_box_->setRange(-1,object["visual_aruco_count"].toInt()-1);
+    if(!visual_id_box_->hasFocus() || !visual_id_box_->isEnabled())visual_id_box_->setValue(visual_id_);
+  }
+  if(aruco_){
+    QStringList ids;
+    for(const auto value:object["visual_detected_ids"].toArray())ids.append(QString::number(value.toInt()));
+    const auto locked=object["visual_locked_id"];
+    const auto detail=(locked.isDouble() ? QString("锁定 %1").arg(locked.toInt()) : QString("未锁定"))+
+      (ids.isEmpty() ? QString(" · 未识别到码") : " · 可见 "+ids.join("、"));
+    visual_ids_->setText(detail);
+    visual_ids_->setToolTip(object["visual_aruco_dictionary"].toString()+"\n"+detail);
+  }
   updateControls(true);
   // A constant button label avoids changing size hints when tracking starts.
-  mode_->setText((object["mode"].toString()=="real" ? "实机 · " : "纯仿真 · ")+QString(visual_mode_ ? "棋盘视觉伺服" : point_mode_ ? "单点运动" : "六轴伺服"));
+  mode_->setText((object["mode"].toString()=="real" ? "实机 · " : "纯仿真 · ")+QString(
+    board_visit_ ? "四板模拟采摘" : visual_mode_ ? "视觉伺服" : point_mode_ ? "单点运动" : "六轴伺服"));
   execute_->setToolTip("执行已检查的单点计划；修改目标或速度后需要重新规划");
   const auto state_text=object["state"].toString();
   const auto feedback_error=object["feedback_error"].toString();

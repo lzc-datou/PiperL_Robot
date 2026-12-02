@@ -11,6 +11,7 @@ import numpy as np
 import scipy
 from scipy.spatial.transform import Rotation
 
+from paths import RESULT_ROOT
 from quality import checked_transform
 from verify import GEOMETRY_FIELDS, board_poses, capture_audit, compatible, dataset, input_hashes, spread
 
@@ -167,7 +168,7 @@ def main():
     groups, sources, metadata = load_groups(args.group)
     transform, diagnostics = solve_grouped(groups)
     now = datetime.now(ZoneInfo('Asia/Shanghai'))
-    output = args.output or Path(__file__).resolve().parents[3] / 'outputs/handeye' / now.strftime('%Y%m%d_%H%M%S_%f_combined')
+    output = args.output or RESULT_ROOT / now.strftime('%Y%m%d_%H%M%S_%f_combined')
     output = output.resolve()
     report = {'created_at': now.isoformat(), 'context_note': args.context_note,
               'transform_name': metadata['transform'], 'transform': transform.tolist(),

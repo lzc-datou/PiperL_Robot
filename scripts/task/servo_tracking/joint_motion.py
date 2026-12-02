@@ -23,6 +23,10 @@ JOINT_BUSY_STATES = ('joint_pausing', 'joint_planning', 'joint_syncing',
                      'joint_settling', 'joint_finishing')
 JOINT_STATES = JOINT_BUSY_STATES + ('joint_ready',)
 JOINT_FORWARD_STATES = ('joint_executing', 'joint_settling')
+CALIBRATION_RETURN = 'calibration_return'
+GAMEPAD_JOINT_PURPOSES = ('home', CALIBRATION_RETURN)
+CALIBRATION_RETURN_JOINT_TOLERANCE_RAD = math.radians(.10)
+CALIBRATION_RETURN_LEASE_S = .75
 # Only explicit kinematic cap failures may request a slower *official* plan.
 # Format, timestamps, positions, endpoint and stop-velocity errors stay fatal.
 REPLAN_LIMIT_ERRORS = frozenset((
@@ -32,7 +36,7 @@ REPLAN_LIMIT_ERRORS = frozenset((
 
 
 class HomeCanceled(ValueError):
-    """The operator released the home gesture; this is not a device fault."""
+    """The operator or calibration window withdrew a planned move's permission."""
 
 
 def validate_plan_math(trajectory, actual, goal, model, config, scale):
@@ -70,6 +74,11 @@ class JointMotion:
         if not getattr(guard, 'visual_mode', False):
             guard.create_service(PlanJointTarget, 'guard/plan_joint_target', self.plan)
             guard.create_service(JointPlanCommand, 'guard/joint_plan_command', self.command)
+        if getattr(guard, 'visit_mode', False):
+            from moveit_msgs.srv import GetPlanningScene
+            from piper_servo_tracking.srv import ExecutePreparedPlan
+            self.scene_client = guard.create_client(GetPlanningScene, 'get_planning_scene')
+            guard.create_service(ExecutePreparedPlan, 'guard/execute_prepared_plan', self.admit_prepared)
         self.plan_id, self.purpose = '', ''
         self.target_revision = 0
         self.ready = False
@@ -80,6 +89,8 @@ class JointMotion:
         self.plan_deadline = 0.
         self.pending_pause = self.pending_plan = self.pending_goal = None
         self.pending_validation = None
+        self.pending_scene = None
+        self.prepared_scene_id = ''
         self.validation_epoch = 0
         self.validation_plan_id = ''
         self.validated_identity = self.validated_trajectory = None
@@ -154,7 +165,7 @@ class JointMotion:
                 self.goal_handle.cancel_goal_async()
             except Exception as exc:
                 self.guard.get_logger().warning('关节动作取消请求失败：' + str(exc))
-        for future in (self.pending_pause, self.pending_plan, self.pending_validation):
+        for future in (self.pending_pause, self.pending_plan, self.pending_validation, getattr(self, 'pending_scene', None)):
             if future is not None and not future.done():
                 future.cancel()
         self.plan_id, self.purpose, self.target_revision = '', '', 0
@@ -162,6 +173,8 @@ class JointMotion:
         self.trajectory = self.start_q = self.goal_q = None
         self.pending_pause = self.pending_plan = self.pending_goal = None
         self.pending_validation = None
+        self.pending_scene = None
+        self.prepared_scene_id = ''
         self.validated_identity = self.validated_trajectory = None
         self.goal_handle = self.result_future = None
         self.owned_uuid = None
@@ -187,28 +200,35 @@ class JointMotion:
 
     def plan(self, request, response):
         g = self.guard
+        calibration = request.purpose == CALIBRATION_RETURN
         response.success, response.plan_id = False, ''
         try:
             if not self.can_plan():
                 raise ValueError('请先停止跟踪并等待控制门和保持服务确认')
-            if request.purpose not in ('ready', 'point', 'limit_recovery', 'home'):
+            if request.purpose not in ('ready', 'point', 'limit_recovery', *GAMEPAD_JOINT_PURPOSES):
                 raise ValueError('未知关节规划用途')
             if g.gamepad_mode:
-                if request.purpose != 'home':
-                    raise ValueError('手柄会话只允许显式回零关节计划')
+                if request.purpose not in GAMEPAD_JOINT_PURPOSES:
+                    raise ValueError('手柄会话只允许显式回零或标定回位关节计划')
                 if int(request.guard_epoch) != g.epoch:
-                    raise ValueError('回零许可已过期；请松开 LB/Y 后重新请求')
-                g.gamepad_authority(require_home=True)
-            if bool(request.auto_execute) != (request.purpose in ('ready', 'limit_recovery', 'home')):
-                raise ValueError('准备或关节调整自动执行，单点计划须单独确认执行')
+                    raise ValueError('手柄关节运动许可已过期，请重新请求')
+                if not calibration:
+                    g.gamepad_authority(require_home=True)
+            elif calibration:
+                raise ValueError('标定回位需要手柄会话')
+            if bool(request.auto_execute) != (request.purpose != 'point'):
+                raise ValueError('单点计划须单独确认执行，其他用途需要完整执行许可')
             scale = float(request.speed_scale)
             if not math.isfinite(scale) or not .1 <= scale <= 1.:
                 raise ValueError('速度比例必须在 10%～100% 之间')
             goal = g.model.check_joints(request.joints,
-                                        0. if request.purpose == 'home' else g.config['joint_margin'])
+                                        0. if request.purpose in GAMEPAD_JOINT_PURPOSES else g.config['joint_margin'])
             if request.purpose == 'home' and np.max(np.abs(goal)) > 1e-12:
                 raise ValueError('回零目标必须为六轴 0°')
-            g.preparation_health()
+            if calibration:
+                g.preparation_health(calibration_return_id=request.target_revision)
+            else:
+                g.preparation_health()
             actual = g.planning_start()
             if g.output.get_subscription_count() != 1:
                 raise ValueError('关节控制器未就绪')
@@ -253,6 +273,65 @@ class JointMotion:
         except Exception as exc:
             self.fail('关节规划准备失败：' + str(exc), exc)
 
+    def admit_prepared(self, request, response):
+        """The visit task may offer a trajectory only at an actual closed handoff."""
+        g = self.guard
+        try:
+            if (g.state not in ('idle', 'joint_done', 'holding', 'paused') or not self.can_plan()
+                    or (g.stop_has_been_requested and not g.stop_confirmed)
+                    or request.guard_epoch != g.epoch or request.stop_generation != g.stop_generation):
+                raise ValueError('交接状态或停止编号已变化')
+            if (not g.pause_servo.service_is_ready() or not self.controller.server_is_ready()
+                    or not self.scene_client.service_is_ready()):
+                raise ValueError('等待 Servo、轨迹控制器和规划场景服务')
+            if (g.output.get_subscription_count() != 1
+                    or (g.real and (not g.gate.service_is_ready() or not g.hold.service_is_ready()))):
+                raise ValueError('关节控制器或实机停止服务尚未就绪')
+            scale = request.speed_scale
+            if (not math.isfinite(scale) or not .1 <= scale <= g.config['default_speed_scale']
+                    or len(request.scene_fingerprint) != 64 or not request.trajectory.points):
+                raise ValueError('预规划轨迹、速度或场景标识无效')
+            actual = g.planning_start()
+            start = g.model.check_joints(request.start_joints)
+            goal = g.model.check_joints(request.goal_joints, g.config['joint_margin'])
+            g.preparation_health()
+            if np.max(np.abs(actual-start)) > .005:
+                raise ValueError('预规划起点与实测关节不匹配')
+        except (ValueError, RuntimeError) as exc:
+            response.success, response.message = False, str(exc)
+            return response
+        self.invalidate()
+        g.epoch += 1
+        self.plan_id, self.purpose = uuid.uuid4().hex, 'visit'
+        self.scale, self.auto_execute, self.replans = scale, True, 2
+        self.start_q, self.goal_q = start.copy(), goal.copy()
+        self.trajectory = deepcopy(request.trajectory)
+        self.prepared_scene_id = request.scene_fingerprint
+        self.plan_deadline = time.monotonic()+5.
+        self.phase('joint_pausing', '准备交接已规划轨迹')
+        epoch, plan_id = g.epoch, self.plan_id
+        self.pending_pause = g.pause_servo.call_async(SetBool.Request(data=True))
+        self.pending_pause.add_done_callback(lambda f: self.prepared_paused(f, epoch, plan_id))
+        response.success, response.message, response.plan_id = True, '正在复核已规划轨迹', plan_id
+        return response
+
+    def prepared_paused(self, future, epoch, plan_id):
+        if not self.current(epoch, plan_id, 'joint_pausing'):
+            return
+        self.pending_pause = None
+        try:
+            if not future.result().success:
+                raise ValueError('Servo 暂停未确认')
+            self.check_start()
+            from scripts.task.common.planning_scene import snapshot_request
+            self.pending_scene = self.scene_client.call_async(snapshot_request())
+            self.validation_epoch, self.validation_plan_id = epoch, plan_id
+            self.pending_validation = self.validator.submit(validate_plan_math, self.trajectory,
+                self.start_q.copy(), self.goal_q.copy(), self.guard.model, self.guard.config, self.scale)
+            self.phase('joint_validating', '复核预规划的场景和轨迹')
+        except Exception as exc:
+            self.fail('预规划交接失败：' + str(exc), exc)
+
     def request_plan(self, epoch, plan_id):
         g = self.guard
         q = g.preparation_health()
@@ -290,6 +369,12 @@ class JointMotion:
             trajectory = deepcopy(result.trajectory.joint_trajectory)
             if trajectory.points:
                 first, last = trajectory.points[0], trajectory.points[-1]
+                if self.purpose == CALIBRATION_RETURN:
+                    end = dict(zip(trajectory.joint_names, last.positions))
+                    if set(end) != set(JOINTS) or np.max(np.abs(
+                            np.array([end[name] for name in JOINTS]) - self.goal_q
+                    )) > CALIBRATION_RETURN_JOINT_TOLERANCE_RAD:
+                        raise ValueError('规划终点与记录点的关节误差过大')
                 self.guard.get_logger().info(
                     f'MoveIt 轨迹端点 {plan_id}: '
                     f'first t={first.time_from_start.sec + first.time_from_start.nanosec*1e-9:.9f}, '
@@ -302,10 +387,9 @@ class JointMotion:
             self.validation_epoch, self.validation_plan_id = epoch, plan_id
             self.phase('joint_validating', '正在检查关节路径连续速度和加速度')
             validation_config = deepcopy(self.guard.config)
-            if self.purpose == 'home':
-                # Zero is a valid hard-bound endpoint for J2/J3. Only this
-                # explicit home plan omits the goal's soft margin; every path
-                # knot, polynomial extremum and speed/acceleration stays checked.
+            if self.purpose in GAMEPAD_JOINT_PURPOSES:
+                # A return may target an exact model bound. Validate every
+                # path knot and polynomial extremum, including speed and acceleration.
                 validation_config['joint_margin'] = 0.
             self.pending_validation = self.validator.submit(
                 validate_plan_math, trajectory, self.start_q.copy(), self.goal_q.copy(),
@@ -315,14 +399,20 @@ class JointMotion:
 
     def validated(self):
         future = self.pending_validation
-        if future is None or not future.done():
+        scene = getattr(self, 'pending_scene', None)
+        if future is None or not future.done() or (scene is not None and not scene.done()):
             return
         epoch, plan_id = self.validation_epoch, self.validation_plan_id
         self.pending_validation = None
+        self.pending_scene = None
         if not self.current(epoch, plan_id, 'joint_validating'):
             return
         try:
             self.duration = future.result()
+            if scene is not None:
+                from scripts.task.common.planning_scene import fingerprint
+                if fingerprint(scene.result().scene) != self.prepared_scene_id:
+                    raise ValueError('交接前规划场景已变化')
             # Main-thread freshness/authority checks happen *after* all math.
             q = self.guard.preparation_health()
             if np.max(np.abs(q-self.start_q)) > .005:
@@ -509,6 +599,7 @@ class JointMotion:
     def tick(self, q, now):
         g = self.guard
         elapsed = now-g.stage_time
+        arrival_tolerance = CALIBRATION_RETURN_JOINT_TOLERANCE_RAD if self.purpose == CALIBRATION_RETURN else .01
         if g.state in ('joint_pausing', 'joint_planning', 'joint_validating') and now > self.plan_deadline:
             raise ValueError('关节路径规划和检查累计超时')
         if g.state in ('joint_pausing', 'joint_syncing', 'joint_opening', 'joint_finishing') and elapsed > 3.:
@@ -541,7 +632,7 @@ class JointMotion:
                 raise ValueError('关节动作接受确认超时')
             if g.state == 'joint_settling':
                 commanded = g.commanded.get(g.config['feedback_timeout'])
-                if (np.max(np.abs(q-self.goal_q)) > .01 or np.max(np.abs(commanded-q)) > .01
+                if (np.max(np.abs(q-self.goal_q)) > arrival_tolerance or np.max(np.abs(commanded-q)) > .01
                         or (self.settle_q is not None and np.max(np.abs(q-self.settle_q)) > .002)):
                     self.settle_since, self.settle_q = 0., q.copy()
                 elif not self.settle_since:
@@ -549,10 +640,11 @@ class JointMotion:
                 elif now-self.settle_since > .3:
                     self.finish()
         elif g.state == 'joint_finishing' and g.closed and not g.hold_pending:
-            if np.max(np.abs(q-self.goal_q)) > .01:
+            if np.max(np.abs(q-self.goal_q)) > arrival_tolerance:
                 raise ValueError('停止确认期间真实关节偏离目标')
             g.state = 'joint_done'
             g.reason = ('准备姿态已到位' if self.purpose == 'ready' else
                         '关节调整已到位' if self.purpose == 'limit_recovery' else
-                        '已回零' if self.purpose == 'home' else '目标点已到位')
+                        '已回零' if self.purpose == 'home' else
+                        '已到达选中记录点' if self.purpose == CALIBRATION_RETURN else '目标点已到位')
             g.get_logger().info(f'关节运动 {self.plan_id} complete; {g.condition_snapshot(q)}')

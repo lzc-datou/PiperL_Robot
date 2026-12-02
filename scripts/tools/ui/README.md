@@ -1,6 +1,6 @@
 # Qt 界面公共资源
 
-此目录保存独立控制面板与手柄窗口共用的视觉资源，不创建 ROS 节点或发送控制命令。
+此目录保存独立控制面板、手柄窗口和 TCP 标定窗口共用的视觉资源，由各工具的窗口入口加载。
 
 | 文件 | 用途 |
 | --- | --- |
@@ -11,4 +11,4 @@
 
 独立窗口使用灰白画布、石墨色线稿区、靛蓝主操作和底部全宽停止按钮。硬件示意由 QtSvg 缩放绘制，Ubuntu 使用 `python3-pyqt5.qtsvg`。手柄图用于查看当前模式的按键映射，展开输入诊断可观察实际输入。
 
-项目布局规范见 [DESIGN.md](../../../DESIGN.md)。两个独立窗口的离线截图保存在 `outputs/generated_images/`。RViz 样式位于[任务共用目录](../../task/common/README.md)。
+项目布局规范见 [DESIGN.md](../../../DESIGN.md)。可用[控制面板预览](../control_panel/README.md#窗口布局与离线预览)和[手柄预览](../gamepad_control/REFERENCE.md#文件与输出)生成离线截图，默认保存在 `outputs/generated_images/`。RViz 样式位于[任务共用目录](../../task/common/README.md)。

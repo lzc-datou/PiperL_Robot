@@ -1,0 +1,5 @@
+string target_type
+int32 marker_id
+---
+bool success
+string message

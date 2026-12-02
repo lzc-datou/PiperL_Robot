@@ -1,0 +1,6 @@
+# Describe the measured environment in base_link.
+# Use attached for extra geometry in the work tcp_link when needed.
+# The default robot model already includes the terminal connector and D405.
+enabled: false
+objects: []
+attached: []

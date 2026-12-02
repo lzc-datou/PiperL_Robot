@@ -11,21 +11,23 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
+from scripts.piperl.robot_model import PASSIVE_EFFECTORS
 from scripts.task.servo_tracking.core import load_config
 from scripts.task.common.process_cleanup import stop_process_group
 
 
-def main(argv=None, *, visual=None):
+def main(argv=None, *, visual=None, visit=None):
     parser = argparse.ArgumentParser(description='RViz 六轴伺服；默认纯仿真，不自动使能实机')
     parser.add_argument('--mode', choices=['sim', 'real'], default='sim')
     parser.add_argument('--config', type=Path, default=Path(__file__).parent/'config/config.yaml')
+    parser.add_argument('--effector-type', choices=PASSIVE_EFFECTORS, help='覆盖任务配置中的末端类型')
     parser.add_argument('--control-config', type=Path, help='独立笛卡尔控制参数文件')
     parser.add_argument('--no-rviz', action='store_true', help='自动化仿真验证使用；实机仍要求面板心跳')
     args = parser.parse_args(argv)
     args.config = args.config.resolve()
     if args.control_config is not None:
         args.control_config = args.control_config.expanduser().resolve()
-    config = load_config(args.config, args.control_config)
+    config = visit[1] if visit else load_config(args.config, args.control_config)
     import rclpy
     from ament_index_python.packages import get_package_share_directory
     from std_srvs.srv import Trigger, SetBool, Empty
@@ -84,15 +86,29 @@ def main(argv=None, *, visual=None):
     signal.signal(signal.SIGTERM, request_exit)
     # Multiple isolated simulations may start within the same second.
     run_name = f'{time.strftime("%Y%m%d_%H%M%S")}_{args.mode}_d{os.environ.get("ROS_DOMAIN_ID", "0")}_{os.getpid()}'
-    logs = (ROOT/'outputs/tasks/visual_servo' if visual else ROOT/'outputs/servo_tracking')/run_name
+    task_output = ('tasks/aruco_board_visit' if visit else 'tasks/visual_servo' if visual else 'servo_tracking')
+    logs = ROOT/'outputs'/task_output/run_name
     logs.mkdir(parents=True, exist_ok=True)
+    if visit:
+        import yaml
+        settings, servo, control = visit
+        args.config, args.control_config = logs/'servo_config.yaml', logs/'control.yaml'
+        args.config.write_text(yaml.safe_dump(servo, allow_unicode=True), encoding='utf-8')
+        args.control_config.write_text(yaml.safe_dump(control, allow_unicode=True), encoding='utf-8')
+        effective = dict(settings, effector_type=args.effector_type or servo.get('effector_type', 'none'),
+                         servo_config_file=str(args.config), control_config_file=str(args.control_config))
+        (logs/'effective_config.yaml').write_text(yaml.safe_dump(effective, allow_unicode=True), encoding='utf-8')
     print(f'模式：{args.mode}；日志：{logs}/stack.log', flush=True)
     command = [sys.executable, '/opt/ros/jazzy/bin/ros2', 'launch', 'piper_servo_tracking', 'task.launch.py',
                f'mode:={args.mode}', f'config:={args.config}',
                f'rviz:={str(not args.no_rviz).lower()}']
+    if args.effector_type is not None:
+        command.append(f'effector_type:={args.effector_type}')
     if visual:
         command.extend([f'{key}:={value}' for key, value in visual.items()])
         command.append(f'visual_log_dir:={logs}')
+    if visit:
+        command.extend([f'visit_config:={logs/"effective_config.yaml"}', f'visit_log_dir:={logs}'])
     if args.control_config is not None:
         command.append(f'control_config:={args.control_config}')
     with (logs/'stack.log').open('w') as stream:

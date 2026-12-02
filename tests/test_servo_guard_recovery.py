@@ -44,6 +44,7 @@ class ServoGuardRecoveryTests(unittest.TestCase):
         q = np.array([0., 1.4, -1.2, .3, 1., 0.])
         state = NS(real=real, state='idle', reason='idle', epoch=0, closed=True,
                    gamepad_mode=False, gamepad_received=0., gamepad_error='',
+                   calibration_return_lease=(0, 0.),
                    stop_has_been_requested=False, stop_requested_at=0., stop_generation=0,
                    stop_settled=False,
                    stop_confirmed=False, stop_hold_required=False, stop_observer=StopObserver(),
@@ -285,6 +286,40 @@ class ServoGuardRecoveryTests(unittest.TestCase):
             state.on_trajectory(msg)
         state.trajectory_tail.publish.assert_called_once()
         self.assertEqual(state.state, 'fault')
+
+    def test_gamepad_only_publishes_accepted_tail_and_reports_fault_source(self):
+        state = self.guard()
+        state.state, state.gamepad_mode = 'running', True
+        trajectory = JointTrajectory(joint_names=JOINTS, points=[
+            JointTrajectoryPoint(positions=[0., 1., -1., 0., .5, .4], velocities=[0.]*5+[.2])])
+        trajectory.header.stamp.sec = 100
+        trajectory.points[0].time_from_start.nanosec = 10_000_000
+        with patch('scripts.task.servo_tracking.guard.validate_trajectory') as validate:
+            state.on_trajectory(trajectory)
+            accepted = state.trajectory_tail.publish.call_args.args[0]
+            self.assertEqual(list(accepted.position), list(trajectory.points[0].positions))
+            self.assertAlmostEqual(accepted.velocity[-1], .2)
+            self.assertTrue(state.output.publish.call_args.args[0].points[0].velocities)
+            validate.side_effect = ValueError('关节角超出模型限位')
+            state.on_trajectory(trajectory)
+        state.trajectory_tail.publish.assert_called_once()
+        self.assertEqual(state.state, 'fault')
+        self.assertIn('Servo 轨迹目标', state.reason)
+
+        state = self.guard()
+        state.state, state.gamepad_mode = 'running', True
+        state.model.check_joints.side_effect = ValueError('关节角超出模型限位')
+        state.on_commanded(JointState())
+        self.assertIn('控制器插值指令', state.reason)
+        state.driver_output.publish.assert_not_called()
+
+        state = self.guard()
+        state.state, state.gamepad_mode = 'running', True
+        state.health = MethodType(Guard.health, state)
+        state.model.check_feedback.side_effect = ValueError('关节角超出模型限位')
+        state.on_trajectory(trajectory)
+        self.assertIn('实测反馈', state.reason)
+        state.trajectory_tail.publish.assert_not_called()
 
     def test_native_pause_cause_survives_status_updates_and_stop_clears_it(self):
         state = self.guard()

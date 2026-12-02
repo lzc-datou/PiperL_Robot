@@ -1,0 +1,21 @@
+<?xml version='1.0' encoding='utf-8'?>
+<robot name="tool_collision">
+  <collision name="slotted_camera_plate">
+    <origin xyz="0 0.002 0" />
+    <geometry>
+      <box size="0.0363 0.0048 0.0658" />
+    </geometry>
+  </collision>
+  <collision name="left_hinge_ear">
+    <origin xyz="-0.01575 0.002 0.0425" />
+    <geometry>
+      <box size="0.0048 0.0258 0.0408" />
+    </geometry>
+  </collision>
+  <collision name="right_hinge_ear">
+    <origin xyz="0.01575 0.002 0.0425" />
+    <geometry>
+      <box size="0.0048 0.0258 0.0408" />
+    </geometry>
+  </collision>
+</robot>

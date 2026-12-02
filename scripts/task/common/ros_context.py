@@ -1,5 +1,4 @@
 """ROS service plumbing; constructing this object never creates a CAN/SDK driver."""
-import hashlib
 import threading
 import time
 import uuid
@@ -10,6 +9,7 @@ from rclpy.node import Node
 from rcl_interfaces.srv import GetParameters
 from moveit_msgs.srv import GetPositionFK
 from moveit_msgs.msg import RobotState
+from scripts.piperl.robot_model import model_hash
 from .schema import JOINTS, quaternion, vector
 
 
@@ -39,9 +39,6 @@ def fk_value(response, frame, tcp):
     return dict(frame_id=frame, position_m=vector([p.x,p.y,p.z],3,'FK position_m'),
                 orientation_xyzw=quaternion([q.x,q.y,q.z,q.w]))
 
-
-def model_hash(urdf, srdf):
-    return hashlib.sha256((urdf+'\n'+srdf).encode()).hexdigest()
 
 class RosContext:
     def __init__(self, prefix='piper_task'):

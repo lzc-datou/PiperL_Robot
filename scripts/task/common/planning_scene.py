@@ -41,6 +41,13 @@ def fingerprint(scene):
         transform['header']['stamp'] = {'sec':0,'nanosec':0}
     return hashlib.sha256(json.dumps(selected,sort_keys=True).encode()).hexdigest()
 
+
+def snapshot_request():
+    request = GetPlanningScene.Request()
+    request.components.components = 1|4|16|32|64|128|256
+    return request
+
+
 class PlanningScene:
     def __init__(self, context, prefix=PREFIX):
         self.context = context
@@ -54,9 +61,7 @@ class PlanningScene:
         self.setter = context.node.create_client(ApplyPlanningScene, '/apply_planning_scene')
 
     def get(self):
-        request = GetPlanningScene.Request()
-        request.components.components = 1|4|16|32|64|128|256
-        return self.context.call(self.getter,request,tick=getattr(self.context,'tick',None)).scene
+        return self.context.call(self.getter,snapshot_request(),tick=getattr(self.context,'tick',None)).scene
 
     def apply(self, config):
         before = self.get()

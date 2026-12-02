@@ -20,7 +20,7 @@ python3 scripts/tools/maintenance/audit_project.py --json
 
 ## 检查范围与结果
 
-扫描根目录 `README.md`，以及 `docs/`、`scripts/`、`tests/` 内的 Markdown。遍历时跳过 `external`、`.deps`、`.venv`、`piperl_ws`、`outputs`、`.git`，不跟随目录符号链接。
+扫描根目录 `README.md`，以及 `docs/`、`scripts/`、`tests/` 内的 Markdown。遍历时跳过第三方、构建、输出目录，以及 TCP 标定和手眼标定的本地 `results/`。目录符号链接保持在遍历范围之外。
 
 | 级别 | 检查项 |
 | --- | --- |

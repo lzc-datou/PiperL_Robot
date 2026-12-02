@@ -7,9 +7,13 @@ find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_python REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(trajectory_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
-  "srv/VisionMotion.srv" "srv/PlanJointTarget.srv" "srv/JointPlanCommand.srv" "srv/SelectGamepadControl.srv" "msg/GamepadInput.msg"
-  DEPENDENCIES std_msgs)
+  "srv/VisionMotion.srv" "srv/PlanJointTarget.srv" "srv/JointPlanCommand.srv"
+  "srv/SelectGamepadControl.srv" "srv/SelectGamepadTcp.srv" "srv/GamepadCalibrationReturn.srv" "msg/GamepadInput.msg"
+  "srv/ExecutePreparedPlan.srv"
+  "srv/SelectVisualTarget.srv" "msg/ArucoMarker.msg" "msg/ArucoFrame.msg"
+  DEPENDENCIES std_msgs trajectory_msgs)
 find_package(rclcpp REQUIRED)
 find_package(rviz_common REQUIRED)
 find_package(rviz_default_plugins REQUIRED)
@@ -24,6 +28,8 @@ add_library(piper_servo_panel SHARED rviz_panel/panel.cpp rviz_panel/panel.hpp
 ament_target_dependencies(piper_servo_panel rclcpp rviz_common rviz_default_plugins pluginlib std_msgs std_srvs)
 target_link_libraries(piper_servo_panel Qt5::Widgets
   moveit_ros_visualization::moveit_robot_state_rviz_plugin_core)
+rosidl_get_typesupport_target(servo_panel_typesupport ${PROJECT_NAME} rosidl_typesupport_cpp)
+target_link_libraries(piper_servo_panel "${servo_panel_typesupport}")
 if(rviz_common_VERSION VERSION_EQUAL "14.1.23")
   target_compile_definitions(piper_servo_panel PRIVATE PIPER_RVIZ_NANOSECOND_DELTA)
 endif()

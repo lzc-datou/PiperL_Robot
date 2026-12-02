@@ -22,17 +22,18 @@ from scipy.spatial.transform import Rotation
 import rclpy
 from rclpy.node import Node
 from rcl_interfaces.srv import GetParameters
-from std_msgs.msg import Float64, String
+from std_msgs.msg import Float64, String, UInt64
 from std_srvs.srv import Trigger
 from sensor_msgs.msg import JointState
 from controller_manager_msgs.srv import ListControllers
 from control_msgs.msg import JointJog
 from trajectory_msgs.msg import JointTrajectory
 from piper_servo_tracking.msg import GamepadInput
-from piper_servo_tracking.srv import SelectGamepadControl
+from piper_servo_tracking.srv import GamepadCalibrationReturn, SelectGamepadControl, SelectGamepadTcp
 from scripts.task.servo_tracking.core import JOINTS, RobotModel
 from scripts.tools.gamepad_control.core import CARTESIAN_AXES, CONTROL_MODES
 from scripts.tools.gamepad_control.stack_supervisor import start_stack, stop_stack
+from scripts.tools.gamepad_control.tcp_profiles import FLANGE_TCP, TcpProfile, save_tcp_profile
 
 DOMAIN = os.environ.get('ROS_DOMAIN_ID', '43')
 ZERO = (0.,)*6
@@ -47,6 +48,7 @@ class Probe(Node):
         self.service_clients = {name: self.create_client(Trigger, f'/piper_servo/gamepad/{name}')
                                 for name in ('start', 'end', 'stop', 'recover')}
         self.selection_client = self.create_client(SelectGamepadControl, '/piper_servo/gamepad/select_control')
+        self.tcp_client = self.create_client(SelectGamepadTcp, '/piper_servo/gamepad/select_tcp')
         self.controller_list = self.create_client(ListControllers, '/piper_servo/controller_manager/list_controllers')
         self.parameters = self.create_client(GetParameters, '/piper_servo/gamepad_backend/get_parameters')
         self.backend = {}; self.guard = {}; self.jog = None
@@ -155,10 +157,18 @@ class Probe(Node):
                       self.backend.get('selection_ready'), 5., 'stopped neutral selection barrier')
         self.dwell(.20)
 
+    def select_tcp(self, profile, expect_success=True):
+        result = self.service(self.tcp_client, SelectGamepadTcp.Request(name=profile.name))
+        require(result.success == expect_success, result.message)
+        if expect_success:
+            self.wait_for(lambda: self.backend.get('active_tcp') == profile.as_dict(), 2., 'active TCP')
+
     def activate(self, axes, dpad=(0,)*4):
         self.neutral()
         if self.backend['state'] == 'WAITING':
-            self.call('start'); self.dwell(.25)
+            self.call('start')
+        self.wait_for(lambda: self.backend.get('state') == 'ARMED' and self.backend.get('neutral_seen'),
+                      3., 'backend observed neutral input before the next LB press')
         self.set_input(axes=axes, dpad=dpad, lb=True)
         self.wait_for(lambda: self.backend.get('state') == 'ACTIVE' and
                       self.guard.get('state') == 'running', 10., 'new LB motion permit')
@@ -199,7 +209,7 @@ def audit_mock(probe):
     return RobotModel(urdf), {'hardware_plugins': plugins, 'nodes': names, 'driver_absent': True}
 
 
-def start_mock(probe, logs, config=None):
+def start_mock(probe, logs, config=None, tcp_profiles=None):
     logs.mkdir(parents=True)
     stream = (logs/'stack.log').open('w', encoding='utf-8')
     command = [sys.executable, '/opt/ros/jazzy/bin/ros2', 'launch', 'piper_servo_tracking', 'task.launch.py',
@@ -207,6 +217,8 @@ def start_mock(probe, logs, config=None):
                f'gamepad_config:={ROOT}/scripts/tools/gamepad_control/config/config.yaml']
     if config is not None:
         command.append(f'config:={config}')
+    if tcp_profiles is not None:
+        command.append(f'gamepad_tcp_profiles_file:={tcp_profiles}')
     process, lifeline = start_stack(command, stream, logs)
     return process, lifeline, stream
 
@@ -383,13 +395,123 @@ def boundary_case(probe):
             'initial_joints_rad': initial.tolist(), 'final_joints_rad': probe.joints[-1][1].tolist()}
 
 
-def run_stack(logs, summary, callback, config=None):
+def j6_approach_case(probe, model):
+    probe.neutral(); probe.select('single_axis', 6)
+    probe.speed.publish(Float64(data=.63))
+    probe.wait_for(lambda: probe.backend.get('speed_scale') == .63, 2., 'J6 speed set')
+    probe.activate((0., 1., 0., 0.))
+    started = time.monotonic()
+    low = model.lower[5]
+    probe.wait_for(lambda: probe.joints[-1][1][5] - low < .025, 8., 'J6 approached lower limit')
+    probe.dwell(.65)
+    at_limit = probe.joints[-1][1][5]
+    require(probe.backend['state'] == 'ACTIVE' and probe.backend['joint_bound_limited'],
+            'J6 approach did not stay active and apply outward limiting')
+    samples = [q[5] for stamp, q in probe.joints if stamp >= started]
+    knots = [p.positions[msg.joint_names.index('joint6')] for stamp, msg in probe.trajectories
+             if stamp >= started for p in msg.points]
+    require(samples and knots and min(min(samples), min(knots)) >= low, 'J6 crossed the model limit')
+    probe.set_input(axes=(0., -1., 0., 0.), lb=True)
+    probe.wait_for(lambda: probe.joints[-1][1][5] > at_limit + .015, 3., 'J6 retreated in the same LB press')
+    require(probe.backend['state'] == 'ACTIVE', 'J6 reverse lost active permit')
+    probe.release()
+    return {'speed_scale': .63, 'minimum_measured_rad': float(min(samples)),
+            'minimum_servo_knot_rad': min(knots), 'retreated_without_recovery': True}
+
+
+def tcp_case(probe, model, profile):
+    probe.neutral(); probe.select('cartesian_axis', 6)
+    probe.select_tcp(profile)
+    reading = probe.backend['feedback']
+    q = np.asarray(reading['joints_rad'])
+    flange_pose = model.pose(q)
+    flange_rotation = Rotation.from_quat(flange_pose[3:])
+    offset = flange_rotation.apply(profile.position_m)
+    require(np.allclose(reading['xyz_m'], flange_pose[:3] + offset, atol=1e-9), 'custom TCP position mismatch')
+    expected = flange_rotation * Rotation.from_euler('xyz', profile.rpy_deg, degrees=True)
+    rendered = Rotation.from_euler('xyz', reading['rpy_rad'])
+    require((rendered * expected.inv()).magnitude() < 1e-9, 'custom TCP rotation mismatch')
+
+    probe.activate((0., -.45, 0., 0.))
+    probe.select_tcp(FLANGE_TCP, expect_success=False)
+    jog = np.asarray(probe.jog)
+    flange_twist = model.jacobian(q) @ jog
+    tcp_linear = flange_twist[:3] + np.cross(flange_twist[3:], offset)
+    require(flange_twist[5] > 1e-3 and np.linalg.norm(tcp_linear) < .25 * np.linalg.norm(flange_twist[:3]),
+            f'rotation did not pivot about the custom TCP: {flange_twist}, {tcp_linear}')
+    probe.release()
+    probe.neutral(); probe.select_tcp(FLANGE_TCP)
+    return {'profile': profile.as_dict(), 'stopped_selection': True, 'blocked_during_motion': True,
+            'rotation_about_custom_tcp': True}
+
+
+def calibration_return_case(probe, model):
+    probe.neutral()
+    probe.select('single_axis', 1)
+    reference = probe.joints[-1][1].copy()
+    probe.activate((0., -.80, 0., 0.))
+    probe.dwell(.55)
+    probe.release()
+    probe.neutral()
+    displaced = probe.joints[-1][1].copy()
+    require(np.max(np.abs(displaced-reference)) >= .02, 'fixture must leave its saved reference')
+    probe.call('end')
+    probe.wait_for(lambda: probe.backend.get('state') == 'WAITING' and probe.backend.get('stop_confirmed'),
+                   5., 'hand-control session has ended')
+    probe.neutral()
+
+    client = probe.create_client(GamepadCalibrationReturn, '/piper_servo/gamepad/calibration_return')
+    publisher = probe.create_publisher(UInt64, '/piper_servo/gamepad/calibration_return_heartbeat', 1)
+    request = GamepadCalibrationReturn.Request(request_id=3289, joints=reference.tolist())
+    response = probe.service(client, request)
+    require(response.success, response.message)
+    probe.dwell(.15)
+    require(probe.backend['state'] == 'WAITING', 'return started before the window was confirmed')
+    require(np.max(np.abs(probe.joints[-1][1]-displaced)) < .001, 'staging moved the arm')
+    started = time.monotonic()
+    heartbeat_id = request.request_id
+    timer = probe.create_timer(.1, lambda: publisher.publish(UInt64(data=heartbeat_id)))
+    try:
+        probe.wait_for(lambda: probe.backend.get('calibration_return', {}).get('state') in ('done', 'stopped'),
+                       40., 'click-initiated return completed')
+        status = probe.backend['calibration_return']
+        require(status['state'] == 'done', status['message'])
+        probe.neutral()
+        require(probe.backend['state'] == 'WAITING', 'return enabled hand-control mode')
+        settled = probe.joints[-1][1].copy()
+        joint_error = float(np.rad2deg(np.max(np.abs(settled-reference))))
+        flange_error = float(np.linalg.norm(model.pose(settled)[:3]-model.pose(reference)[:3])*1000.)
+        require(joint_error <= .10, f'saved reference error {joint_error}°')
+        require(not any(status['input_lb'] or status['input_home'] for stamp, status in probe.statuses
+                        if stamp >= started), 'click return relied on a gamepad motion gesture')
+
+        heartbeat_id += 1
+        response = probe.service(client, GamepadCalibrationReturn.Request(
+            request_id=heartbeat_id, joints=displaced.tolist()))
+        require(response.success, response.message)
+        probe.wait_for(lambda: probe.guard.get('state') == 'joint_executing' and
+                       probe.guard.get('target_revision') == heartbeat_id, 15., 'second return in motion')
+        timer.cancel()
+        probe.wait_for(lambda: probe.backend.get('calibration_return', {}).get('state') == 'stopped' and
+                       probe.guard.get('stop_confirmed'), 5., 'calibration window loss stops the return')
+        require(np.max(np.abs(probe.joints[-1][1]-displaced)) > .01, 'abandoned return reached its target')
+        return {'request_id': request.request_id, 'joint_error_deg': joint_error,
+                'position_error_mm': flange_error, 'click_return': True, 'return_from_waiting': True,
+                'window_loss_stops_motion': True,
+                'reference_rad': reference.tolist(), 'displaced_rad': displaced.tolist()}
+    finally:
+        probe.destroy_timer(timer)
+        probe.destroy_publisher(publisher)
+        probe.destroy_client(client)
+
+
+def run_stack(logs, summary, callback, config=None, tcp_profiles=None):
     probe = Probe(); process = lifeline = stream = None
     try:
         probe.dwell(1.)
         require(not any(ns == '/piper_servo' for name, ns in probe.get_node_names_and_namespaces()),
                 'domain already contains /piper_servo; refusing to launch')
-        process, lifeline, stream = start_mock(probe, logs, config)
+        process, lifeline, stream = start_mock(probe, logs, config, tcp_profiles)
         ready(probe); model, audit = audit_mock(probe); summary['mock_audit'] = audit
         callback(probe, model)
     finally:
@@ -415,10 +537,15 @@ def main():
                'scripts/task/servo_tracking/gamepad_backend.py', 'scripts/task/servo_tracking/guard.py',
                'scripts/task/servo_tracking/task.launch.py', 'scripts/task/servo_tracking/core.py']
     summary['source_sha256'] = {name: hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in sources}
+    tcp_profiles = logs/'tcp_profiles.yaml'
+    custom = TcpProfile('仿真测试工具', (0., 0., .12), (5., -4., 12.))
+    save_tcp_profile(custom, tcp_profiles)
     rclpy.init()
     try:
         def exercise(probe, model):
             summary['switching'] = navigation_and_switching(probe)
+            summary['custom_tcp'] = tcp_case(probe, model, custom)
+            summary['calibration_return'] = calibration_return_case(probe, model)
             for joint in range(1, 7):
                 for sign in (1, -1):
                     probe.neutral(); probe.select('single_axis', joint)
@@ -447,15 +574,18 @@ def main():
             summary['boundary_upper'] = probe.backend['joint_limits_rad']['upper'][0]
             probe.call('stop')
             probe.wait_for(lambda: probe.guard.get('stop_confirmed'), 5., 'final stop')
-        run_stack(logs/'directions', summary, exercise)
+        run_stack(logs/'directions', summary, exercise, tcp_profiles=tcp_profiles)
         # Only this generated copy changes the mock start; user task points stay untouched.
         config = yaml.safe_load((ROOT/'scripts/task/servo_tracking/config/config.yaml').read_text())
         config['initial_joints'][0] = summary['boundary_upper']-.014
+        config['initial_joints'][5] = float(np.deg2rad(-150.))
         config['control_config'] = str(ROOT/'scripts/task/servo_tracking/config/control.yaml')
         path = logs/'boundary_task.yaml'; path.write_text(yaml.safe_dump(config))
         boundary = {}; summary['boundary_run'] = boundary
-        run_stack(logs/'boundary', boundary,
-                  lambda probe, model: boundary.update(result=boundary_case(probe)), path)
+        def exercise_bounds(probe, model):
+            boundary['j6_approach'] = j6_approach_case(probe, model)
+            boundary['result'] = boundary_case(probe)
+        run_stack(logs/'boundary', boundary, exercise_bounds, path, tcp_profiles=tcp_profiles)
         summary['passed'] = True
     except BaseException as exc:
         summary['error'] = f'{type(exc).__name__}: {exc}'

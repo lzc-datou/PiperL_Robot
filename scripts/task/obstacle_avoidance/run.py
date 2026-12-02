@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 def main(argv=None, *, client_type=None, runtime_type=None, task_type=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, default=HERE/'config/config.yaml')
-    parser.add_argument('--scene', type=Path, default=HERE/'config/scene.yaml')
+    parser.add_argument('--scene', type=Path, help='场景文件。默认纯虚拟演示使用 D405 场景')
     parser.add_argument('--domain', type=int, default=87, help='Isolated preview domain (default 87)')
     parser.add_argument('--interactive', action='store_true', help='Same-window real-feedback comparison/control panel')
     parser.add_argument('--control-domain', type=int, default=43, help='Interactive control domain (default 43)')
@@ -29,6 +29,9 @@ def main(argv=None, *, client_type=None, runtime_type=None, task_type=None):
     parser.add_argument('--check-config', action='store_true')
     parser.add_argument('--output-dir', type=Path, default=ROOT/'outputs/tasks/obstacle_avoidance')
     args = parser.parse_args(argv)
+    if args.scene is None:
+        d405_demo = not args.interactive and args.config.resolve() == HERE/'config/config.yaml'
+        args.scene = HERE/'config'/('scene_d405.yaml' if d405_demo else 'scene.yaml')
     if not 0 <= args.domain <= 232: parser.error('--domain must be in [0,232]')
     if not 0 <= args.control_domain <= 232: parser.error('--control-domain must be in [0,232]')
     if args.control_domain == args.domain: parser.error('预览域和实机控制域必须不同')

@@ -14,7 +14,7 @@ bash scripts/piperl/run.sh --python-only python scripts/tools/control_panel/run.
 
 ## 窗口布局与离线预览
 
-顶栏显示所选 CAN 端口、连接状态和接口速率。中部显示最近一次操作结果及“机械臂使能”。右侧使用 PiPER-L 本体模型生成的[静态线稿](../../../outputs/generated_images/control_panel/piper_l_sketch.png)，末端为裸法兰。故障信息或较窄窗口会让出图示空间以展示全文。回零与重置位于下方，红色阻尼急停固定在窗口底部。
+顶栏显示所选 CAN 端口、连接状态和接口速率。中部显示最近一次操作结果及“机械臂使能”。右侧读取本机生成的裸法兰线稿 `outputs/generated_images/control_panel/piper_l_sketch.png`。故障信息或较窄窗口会让出图示空间以展示全文。回零与重置位于下方，红色阻尼急停固定在窗口底部。
 
 窗口只保留当前状态和操作入口。将鼠标停在端口或按钮上可看操作说明；连接、回零、重置和停止的完整含义见下文。特别是：CAN 已连接不代表机械臂已使能；回零前确认活动空间，重置前支撑机械臂，软件阻尼急停不代替物理急停。
 
@@ -25,6 +25,8 @@ bash scripts/piperl/run.sh --python-only python scripts/tools/control_panel/prev
 ```
 
 预览使用纯静态数据，不创建真实 Backend、不枚举端口、不打开 CAN、不提交操作。它在 `outputs/generated_images/control_panel/after/` 保存 900 × 720 和 720 × 640 的等待连接、已连接、处理中、长错误示例。这些截图只用于界面检查，不能作为连接、使能或动作证据。
+
+离线预览的 `--label before|after` 选择输出子目录，默认 `after`。`--output-dir <目录>` 指定截图输出根目录。`--source <app.py>` 可加载保存过的面板源码以复现旧布局。
 
 ## 连接与使能
 

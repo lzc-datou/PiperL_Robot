@@ -18,11 +18,11 @@ import yaml
 
 TOOL = Path(__file__).resolve().parent
 ROOT = TOOL.parents[2]
-PREVIEW_ROOT = ROOT / 'outputs/handeye_preview'
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.task.common.process_cleanup import stop_process_group
+from scripts.tools.handeye_calibration.paths import PREVIEW_ROOT, RESULT_ROOT
 
 
 def config():
@@ -310,7 +310,7 @@ def main():
         cfg = {**cfg, 'target': kind, 'marker_pose_topic': pose_topic}
         if not sys.stdin.isatty():
             raise SystemExit('请在交互终端中运行采样。')
-        output = ROOT / 'outputs/handeye' / datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+        output = RESULT_ROOT / datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y%m%d_%H%M%S_%f')
         output.mkdir(parents=True)
         metadata = {**cfg, 'mode': 'eye_in_hand', 'camera_frame': camera_frame,
                     'transform': f"{cfg['end_frame']}_T_{camera_frame}",

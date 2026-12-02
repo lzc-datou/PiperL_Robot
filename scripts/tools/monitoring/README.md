@@ -8,6 +8,7 @@
 | `point_panel.py`          | 本地 FK、可选 MoveIt FK、实时点位显示与冻结保存 |
 | `point_snapshot.py`       | 同一组六轴数据的校验、任务格式转换和快照文件保存                                        |
 | `joint_range_recorder.py` | 配套模块：记录手动活动时观察到的关节极值，保存 JSON/CSV；通过监控入口启用，无需单独运行 |
+| `gamepad_trace.py` | 记录手柄输入、Guard 状态和机械臂反馈，供跟踪和停止问题排查 |
 
 工具被动接收 Linux SocketCAN 反馈。从同一组六轴关节角实时显示关节位置和 TCP 位姿。笛卡尔位姿默认由本地 Python 计算，可在仅有 CAN 反馈的情况下显示。
 
@@ -20,7 +21,6 @@
 ## 实时监控
 
 ```bash
-cd /home/lzc/ROS2_Workspace/PiperL_Robot
 bash scripts/piperl/run.sh --python-only python scripts/tools/monitoring/read_joint_angles.py
 ```
 
@@ -31,7 +31,6 @@ bash scripts/piperl/run.sh --python-only python scripts/tools/monitoring/read_jo
 ## 记录观察范围
 
 ```bash
-cd /home/lzc/ROS2_Workspace/PiperL_Robot
 bash scripts/piperl/run.sh --python-only python scripts/tools/monitoring/read_joint_angles.py \
   --hz 5 --record-dir "outputs/joint_ranges/manual_$(date +%Y%m%d_%H%M%S_%N)"
 ```

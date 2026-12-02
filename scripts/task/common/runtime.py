@@ -9,6 +9,7 @@ import time
 import yaml
 from rcl_interfaces.srv import GetParameters, ListParameters
 from ament_index_python.packages import get_package_share_directory
+from scripts.piperl.robot_model import driver_effector_type
 from .process_cleanup import stop_process_group
 
 class Runtime:
@@ -38,7 +39,7 @@ class Runtime:
     def names(self):
         return {name for name,_ in self.client.node.get_node_names_and_namespaces()}
 
-    def prepare(self,mode,rviz):
+    def prepare(self,mode,rviz,effector_type=None):
         self.acquire()
         time.sleep(1.0) # Bounded ROS discovery before deciding whether to launch.
         names=self.names()
@@ -48,9 +49,11 @@ class Runtime:
         if mode=='start' and existing:
             raise RuntimeError('Robot stack already exists; use --stack attach/auto')
         if not existing and mode in ('auto','start'):
-            self.spawn('official_stack',['bash','scripts/piperl/start_moveit.sh','auto_enable:=false','use_rviz:=false'])
+            arguments = [] if effector_type is None else [f'effector_type:={effector_type}']
+            self.spawn('official_stack',['bash','scripts/piperl/start_moveit.sh',
+                                        'auto_enable:=false','use_rviz:=false', *arguments])
         elif mode=='auto' and 'agx_arm_ctrl_single_node' in names and not ({'move_group','controller_manager'} & names):
-            self.start_planning_for_existing_driver()
+            self.start_planning_for_existing_driver(effector_type)
         elif mode=='attach' or existing:
             print('Using existing official stack; no driver will be launched.',flush=True)
         self.client.connect(timeout=40)
@@ -70,7 +73,7 @@ class Runtime:
         elif has_rviz:
             print('Existing RViz belongs to the operator and will remain open.',flush=True)
 
-    def start_planning_for_existing_driver(self):
+    def start_planning_for_existing_driver(self, effector_type=None):
         """Start only official MoveIt, with the existing driver's actual model parameters."""
         service=self.client.node.create_client(GetParameters,'/agx_arm_ctrl_single_node/get_parameters')
         names=['arm_type','effector_type','revo2_type','tcp_offset']
@@ -81,6 +84,11 @@ class Runtime:
         if len(values)!=4 or any(value.type!=4 for value in values[:3]) or values[3].type!=8:
             raise RuntimeError('Cannot read existing driver model/TCP parameters; no duplicate driver was started')
         parameters=[value.string_value for value in values[:3]]+[str(list(values[3].double_array_value))]
+        if effector_type is not None:
+            arm_type, actual = parameters[:2]
+            if driver_effector_type(arm_type, effector_type) != actual:
+                raise RuntimeError(f'任务末端 {effector_type} 与驱动末端 {actual} 不兼容')
+            parameters[1] = effector_type
         arguments=[f'{key}:={value}' for key,value in zip(names,parameters)]
         print('Existing driver found; starting official MoveIt only.',flush=True)
         self.spawn('official_planning',['bash','scripts/piperl/run.sh','ros2','launch','agx_arm_moveit','demo.launch.py',

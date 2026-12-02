@@ -1,6 +1,25 @@
-# PiPER-L 棋盘格视觉伺服
+# PiPER-L 棋盘格与 ArUco 视觉伺服
 
 手持棋盘移动时，机械臂跟随图案中心，使棋盘中心位于 **TCP +Z 正前方**，目标距离由 `distance_m` 设置。跟踪中心位于 8 × 11 个内角点的中央，默认每格 15 mm。控制器用手眼外参分别计算相机光轴和 TCP +Z。
+
+## 在 RViz 切换跟踪对象
+
+1. 实机先按下文启动 D405 和棋盘检测器，然后启动视觉伺服任务。ArUco 检测器由任务启动，共用同一路 D405 彩色流。仿真可用 `--sim-input image` 查看识别画面。
+2. 在 RViz 面板的 **跟踪对象** 下拉框选择 **棋盘格** 或 **ArUco 码**。选中 ArUco 后可保留 **自动锁定**，或在 **跟踪 ID** 中输入板号并按 Enter。**识别预览**显示当前对象，面板显示可见码及已锁定 ID。
+3. 点击 **开启跟踪**。空画面时原地等待。指定 ID 时等待该码连续 3 帧得到有效位姿。自动模式从连续 3 帧有效的候选中优先选择面积较大的码，面积相同时优先选更居中的码。
+4. 切换对象或板号时先点击 **停止**，等 Guard 确认停稳后选择新目标，再点击 **开启跟踪**。相机与 RViz 可持续运行。切换会清除旧目标，重新启动需要新观测。
+
+同一次 ArUco 跟踪只使用锁定 ID。该码离开画面而其他码还在时，系统沿最后已验证的目标续行，随后等候原码。锁定 ID 重复会请求保持。仅有 ID 但位姿不合格时，面板会提示位姿无效。两种目标共用跟踪距离和限速。ArUco 使用印刷面法线纠倾，码面内滚转不会成为腕部滚转目标。
+
+在 [视觉任务配置](config/config.yaml) 的 `aruco.dictionary` 填写生成实物时使用的字典名。当前 **黑框外沿边长 60 mm**，`marker_size_m` 已设为 `0.060`。字典中的任意 ID 都可跟踪。混用尺寸时，用 `marker_sizes_m` 按 ID 覆盖。若全局边长为 `null`，未填写专用边长的码只能用于识别预览。仿真在字典未填写时使用 `DICT_5X5_1000`。
+
+只读 ArUco 预览可在 D405 彩色流启动后使用以下命令。终端显示识别到的 ID 和有效深度。图像叠加发布到 `/piper_servo/vision/aruco_observe/preview`。
+
+```bash
+bash scripts/piperl/run.sh python scripts/task/visual_servo/run.py --mode observe --observe-target aruco
+```
+
+## 跟踪状态
 
 | 棋盘动作或状态 | 机械臂和界面的响应 |
 | --- | --- |
@@ -30,6 +49,17 @@ bash scripts/piperl/build.sh
 bash scripts/piperl/run.sh python scripts/task/visual_servo/run.py --mode sim --sim-input image
 ```
 
+自动化仿真可加 `--no-rviz`。交互仿真和实机跟踪使用 RViz 面板启停。
+
+默认仿真和实机使用共享伺服配置的裸法兰模型。仿真选用 D405 装配及其碰撞体时，运行以下命令。
+
+```bash
+bash scripts/piperl/run.sh python scripts/task/visual_servo/run.py \
+  --mode sim --sim-input image --effector-type d405_connector
+```
+
+`--effector-type` 适用于 `sim` 和 `real`，只读 `observe` 直接显示相机观测。实机选用 `d405_connector` 时，RViz 显示装配，跟踪检查本体碰撞。两种模式的全零姿态均为支撑杆朝上，视觉定位沿用手眼外参。[末端零位说明](../../../config/terminal_connector/README.md#相机连接杆的全零姿态)
+
 1. RViz 和控制栈就绪后可直接点击 **开启跟踪**。空画面时保持原位，棋盘进入画面后自动跟随。蓝箭头为实测 TCP +Z，绿箭头从棋盘中心指向有向板法线。详情显示 TCP 系横向偏移、图像年龄和 Guard 状态。
 2. 仿真以脚本移动棋盘。独立场景节点读取模拟关节反馈，做正运动学得到当前镜头位置，再以 640 × 480 分辨率生成棋盘图像和内参。项目已有的棋盘检测器发布 PnP 位姿。机械臂每移动一步，下一幅图像都会变化。
 3. 观察位置跟踪、主动纠倾和回到容差三个阶段。点击 **停止** 可随时撤销跟踪并继续观察。省略 `--sim-input image` 时直接生成相机系棋盘位姿，便于单独调试控制。两种仿真均使用模拟关节控制器与测试外参。
@@ -50,7 +80,7 @@ bash scripts/piperl/run.sh ros2 topic pub --once /piper_servo/sim/visible std_ms
 ```bash
 bash scripts/tools/handeye_calibration/run.sh camera --color-only --tracking
 bash scripts/tools/handeye_calibration/run.sh marker --tracking
-bash scripts/piperl/run.sh python scripts/task/visual_servo/run.py --mode observe --handeye-dir outputs/handeye/20261118_124304_059892_combined
+bash scripts/piperl/run.sh python scripts/task/visual_servo/run.py --mode observe --handeye-dir scripts/tools/handeye_calibration/results/20261118_124304_059892_combined
 ```
 
 预览在终端显示棋盘中心、垂直偏差和容差分支。已有唯一的官方 TCP 位姿反馈时，预览也显示基座系候选位姿。省略外参时可以查看相机系中心和深度。运行 `bash scripts/tools/handeye_calibration/run.sh view` 可以看到角点叠图和重投影误差。[手眼标定说明](../../tools/handeye_calibration/README.md)
@@ -64,7 +94,9 @@ bash scripts/piperl/run.sh python scripts/task/visual_servo/run.py --mode observ
 实机沿用现有 Servo 的现场初始化、互斥锁、面板心跳和独立 Guard。确认拍摄整板、轴向和反馈时间正确，并核对任务工作空间后，实机入口如下。启动后先进入预览，点击 **开启跟踪** 后等待有效目标，通过验证后申请运动许可。关节软余量沿用共享配置，初始速度滑块为 30%。
 
 ```bash
-bash scripts/piperl/run.sh python scripts/task/visual_servo/run.py --mode real --handeye-dir outputs/handeye/20261118_124304_059892_combined
+bash scripts/piperl/run.sh python scripts/task/visual_servo/run.py \
+  --mode real --effector-type d405_connector \
+  --handeye-dir scripts/tools/handeye_calibration/results/20261118_124304_059892_combined
 ```
 
 实机六轴为零时，J2 在下限，J3 在上限。连续伺服在每个周期根据实测关节和已验证的目标求关节速度。常规起步方向受限时，求解器同时约束六轴，让边缘关节向内运动。若没有能推进目标且符合边界的首步，面板显示受限方向并等待退回。
@@ -90,10 +122,11 @@ Servo 报告关节限位时会保持全轴，跟踪会话继续观察棋盘。�
 | 对象 | 提交给跟踪器的观测 | TCP 姿态 |
 | --- | --- | --- |
 | 棋盘格 | 由角点原点换算的板中心、板面法线 | 垂直偏差 ≤5° 时保持，大于 5° 时纠偏 |
+| ArUco 码 | 由黑框四角和实际边长估计码中心、外法线及四角位置 | TCP +Z 向印刷面，沿用定距和纠倾容差 |
 | 乒乓球 | 球心三维位置，方向留空 | 保持工具朝向，只跟位置和距离 |
 | 茉莉花苞 | 花苞三维中心，可选可信的接近方向 | 只有中心时跟位置，有方向时可使用配置的角度容差 |
 
-新识别器需提供真实尺度和正确时间戳，接入时指定其唯一发布者和坐标系。当前回归用合成中心与方向验证这三种输入。实物球心、花苞中心和朝向仍需各自验证识别精度、时延与失检行为。
+新识别器需提供真实尺度和正确时间戳，接入时指定其唯一发布者和坐标系。实物球心、花苞中心和朝向仍需各自验证识别精度、时延与失检行为。
 
 ## 配置和运行记录
 
@@ -124,10 +157,12 @@ Servo 报告关节限位时会保持全轴，跟踪会话继续观察棋盘。�
 
 ```bash
 bash scripts/piperl/run.sh python -m unittest tests.test_visual_servo
+bash scripts/piperl/run.sh python -m unittest tests.test_aruco_visual_servo
 bash scripts/piperl/run.sh python -m tests.visual_servo_kinematics
 PIPERL_ROS_DOMAIN_ID=91 bash scripts/piperl/run.sh python -m tests.visual_servo_ros --sim-input image
+PIPERL_ROS_DOMAIN_ID=91 bash scripts/piperl/run.sh python -m tests.visual_servo_ros --sim-input image --aruco
 ```
 
-第二条命令运行单进程关节运动学闭环，结果写入 `outputs/tasks/visual_servo/kinematics.json`。第三条命令自行启动并清理 mock 栈，模拟面板开始操作，检查实际模拟关节移动、滚转、纠偏、到界停稳、反向恢复和遮挡。该命令需在支持本机 DDS 通信的 ROS 环境运行，使用专用 Domain 91。使用 `--replay-start <旧会话的 tracking.jsonl>` 可在位姿输入模式重放旧版规划会话的实测起点和前 12 秒板中心、法线，随后保持最后一个目标并检查模拟 TCP 的跟踪误差。
+`visual_servo_kinematics` 运行单进程关节运动学闭环，结果写入 `outputs/tasks/visual_servo/kinematics.json`。两个 ROS 验收命令各自启动并清理 mock 栈，需在支持本机 DDS 的环境使用专用 Domain 91，依次运行。棋盘格用例覆盖滚转、纠偏、到界停稳、反向恢复和遮挡。ArUco 用例覆盖指定 ID、识别并跟踪新 ID、丢码续行、同码恢复、重复 ID 保持和停稳后切回棋盘格。使用 `--replay-start <旧会话的 tracking.jsonl>` 可在位姿输入模式重放旧版规划会话的实测起点和前 12 秒板中心、法线。
 
-本次运行记录、已经验证的指标及仍需现场验证的项目见[验收记录](../../../outputs/tasks/visual_servo/VALIDATION.md)。设计约定和验收矩阵见[开发文档](DEVELOPMENT.md)。
+设计约定和验收矩阵见[开发文档](DEVELOPMENT.md#7-验收场景)。本机历史报告位于 `outputs/tasks/visual_servo/VALIDATION.md`，新检出的工作区可用上面的验收命令重新生成运行证据。

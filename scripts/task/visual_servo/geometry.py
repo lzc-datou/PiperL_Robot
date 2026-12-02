@@ -8,6 +8,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 import yaml
 
+from scripts.tools.handeye_calibration.paths import result_directory
 from scripts.tools.handeye_calibration.quality import checked_transform
 
 DEFAULT = Path(__file__).with_name('config') / 'config.yaml'
@@ -130,6 +131,7 @@ def settings(path=DEFAULT):
         raise ValueError('检测器须配置为棋盘格')
     pattern, size = board_settings(board['chessboard'])
     cfg.update(pattern=pattern, size=size, frame=board['camera_name']+'_color_optical_frame',
+               color_topic=f"/{board['camera_namespace']}/{board['camera_name']}/color",
                board=board['chessboard'])
     return cfg
 
@@ -142,7 +144,7 @@ def calibration(cfg, directory, sim=False):
         return t, SIM_FRAME, {'source': 'sim fixture', 'matrix': t.tolist()}
     if not directory:
         raise ValueError('请选择当前 TCP 与相机支架对应的 --handeye-dir')
-    path = Path(directory).resolve()
+    path = result_directory(directory)
     metadata = json.loads((path / 'session.json').read_bytes())
     expected = dict(mode='eye_in_hand', end_frame='tcp_link', base_frame='base_link',
                     camera_frame=cfg['frame'], transform='tcp_link_T_'+cfg['frame'])

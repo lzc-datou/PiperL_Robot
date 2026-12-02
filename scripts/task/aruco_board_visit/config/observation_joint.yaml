@@ -1,0 +1,8 @@
+# Replace this template with joint.yaml from the monitoring point snapshot.
+version: 1
+settings:
+  frame_id: base_link
+  tcp_link: tcp_link
+capture:
+  valid_at_capture: false
+points: []

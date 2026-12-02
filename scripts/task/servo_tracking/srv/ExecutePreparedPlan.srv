@@ -1,0 +1,11 @@
+uint64 guard_epoch
+uint64 stop_generation
+string scene_fingerprint
+float64[6] start_joints
+float64[6] goal_joints
+float64 speed_scale
+trajectory_msgs/JointTrajectory trajectory
+---
+bool success
+string message
+string plan_id

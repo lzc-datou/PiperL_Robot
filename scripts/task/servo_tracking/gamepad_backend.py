@@ -1,4 +1,5 @@
 """Backend-owned joint and base-frame TCP velocity teleoperation."""
+from dataclasses import dataclass
 import json
 import os
 import sys
@@ -10,13 +11,15 @@ import rclpy
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Float64, String
+from std_msgs.msg import Float64, String, UInt64
 from std_srvs.srv import Trigger, SetBool
 from moveit_msgs.srv import ServoCommandType
 from control_msgs.msg import JointJog
 from piper_servo_tracking.msg import GamepadInput
-from piper_servo_tracking.srv import SelectGamepadControl, PlanJointTarget
-from .core import JOINTS, FreshJoints, RobotModel, load_config, damped_joint_velocity, joint_speed_limits
+from piper_servo_tracking.srv import GamepadCalibrationReturn, SelectGamepadControl, SelectGamepadTcp, PlanJointTarget
+from .core import (JOINTS, SERVO_MAX_EXPECTED_LATENCY_S, FreshJoints, RobotModel, load_config,
+                   damped_joint_velocity, joint_speed_limits, vector)
+from .joint_motion import CALIBRATION_RETURN, CALIBRATION_RETURN_LEASE_S
 from .stop_observer import StopObserver
 from scripts.tools.gamepad_control.core import (
     CONTROL_MODE_LABELS, CONTROL_MODES, SELECTABLE_AXES,
@@ -25,6 +28,7 @@ from scripts.tools.gamepad_control.core import (
     home_input_neutral)
 from scripts.tools.gamepad_control.motion import limit_joint_velocity
 from scripts.tools.gamepad_control.settings import load_tool_config
+from scripts.tools.gamepad_control.tcp_profiles import TCP_PROFILES_PATH, builtin_tcp_profiles, load_tcp_profiles
 
 
 HOME_STATES = ('HOME_ARMING', 'HOME_PLANNING', 'HOMING')
@@ -32,10 +36,21 @@ HOME_HOLD_SECONDS = 1.0
 HOME_SPEED_SCALE = .10
 
 
+@dataclass
+class CalibrationReturn:
+    request_id: int
+    joints: tuple
+    received: float
+    resume_phase: str
+    state: str = 'waiting'
+    message: str = '正在准备回到记录点'
+
+
 class GamepadBackend(Node):
     def __init__(self):
         super().__init__('gamepad_backend')
-        for name, default in (('config_file',''),('robot_description',''),('mode','sim'),('gamepad_config','')):
+        for name, default in (('config_file',''),('robot_description',''),('mode','sim'),('gamepad_config',''),
+                              ('tcp_profiles_file', str(TCP_PROFILES_PATH))):
             self.declare_parameter(name, default)
         self.mode = self.get_parameter('mode').value
         self.config = load_config(self.get_parameter('config_file').value)
@@ -48,8 +63,13 @@ class GamepadBackend(Node):
         self.selection = ControlSelection(speed_scales={
             name: self.gp['default_speed_scale'] for name in CONTROL_MODES})
         self.selection_observer = StopObserver(self.gp['stop_settle_window_s'], self.gp['stop_joint_span_rad'])
-        self.model = RobotModel(self.get_parameter('robot_description').value)
+        self.robot_description = self.get_parameter('robot_description').value
+        self.tcp_profiles_file = self.get_parameter('tcp_profiles_file').value
+        self.builtin_tcps = builtin_tcp_profiles(self.config['tcp_offset'])
+        self.active_tcp = self.builtin_tcps[-1]
+        self.model = self._tcp_model(self.active_tcp)
         self.feedback = FreshJoints()
+        self.queued_motion = None
         self.input_gate = InputGate(self.gp['input_timeout_s'])
         self.control = ControlState(self.gp['neutral_dwell_s'], self.gp['deadzone'])
         self.input = None; self.input_seen = 0.; self.input_error = '等待手柄输入'
@@ -67,6 +87,7 @@ class GamepadBackend(Node):
         self.home_future = None
         self.home_requested_at = 0.
         self.home_guard_seen = False
+        self.calibration_return = None
         self.velocity_config = dict(self.config)
         # The launch file already merged task/gamepad limits. Do not replace
         # that effective minimum with the raw tool setting here.
@@ -80,14 +101,18 @@ class GamepadBackend(Node):
         self.servo_switched = False
         self.create_subscription(GamepadInput, 'gamepad/input', self.on_input, 10)
         self.create_subscription(JointState, 'feedback/joint_states' if self.mode == 'real' else 'commanded_joint_states', self.on_feedback, 1)
+        self.create_subscription(JointState, 'guard/trajectory_tail', self.on_trajectory_tail, 1)
         self.create_subscription(String, 'guard/status', self.on_guard, 1)
         self.create_subscription(Float64, 'gamepad/ui_heartbeat', self.on_ui_heartbeat, 1)
         self.create_subscription(Float64, 'gamepad/speed_scale', self.on_speed, 1)
+        self.create_subscription(UInt64, 'gamepad/calibration_return_heartbeat', self.on_calibration_return_heartbeat, 1)
         self.create_service(Trigger, 'gamepad/start', self.start_session)
         self.create_service(Trigger, 'gamepad/end', self.end_session)
         self.create_service(Trigger, 'gamepad/stop', self.stop_session)
         self.create_service(Trigger, 'gamepad/recover', self.recover_session)
         self.create_service(SelectGamepadControl, 'gamepad/select_control', self.select_control)
+        self.create_service(SelectGamepadTcp, 'gamepad/select_tcp', self.select_tcp)
+        self.create_service(GamepadCalibrationReturn, 'gamepad/calibration_return', self.set_calibration_return)
         self.create_timer(1./self.gp['control_rate_hz'], self.tick)
         self.create_timer(.1, self.publish_status)
 
@@ -97,6 +122,32 @@ class GamepadBackend(Node):
         self.feedback.update(msg.name, msg.position, stamp)
         if self.feedback.stamp > previous and not self.feedback.error:
             self.selection_observer.observe(self.feedback.stamp, self.feedback.received, self.feedback.q)
+
+    def on_trajectory_tail(self, msg):
+        if self.phase != 'ACTIVE' or self.guard_state != 'running' or list(msg.name) != JOINTS:
+            return
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec*1e-9
+        timeout = self.config['command_timeout']
+        if (not -timeout <= time.time() - stamp <= timeout or
+                (self.queued_motion is not None and stamp <= self.queued_motion[2])):
+            return
+        try:
+            position = self.model.check_joints(msg.position)
+            velocity = vector(msg.velocity, len(JOINTS))
+        except ValueError:
+            return
+        self.queued_motion = position, velocity, stamp, time.monotonic()
+
+    def _queued_braking(self, now):
+        if self.queued_motion is None:
+            return None
+        position, velocity, _, received = self.queued_motion
+        # Include Servo's unpublished knot and the next gamepad command tick.
+        # An old sample can only make this bound more restrictive until a
+        # fresh sample or a new control session replaces it.
+        delay = (2. / self.config['rate'] + 1. / self.gp['control_rate_hz'] +
+                 min(now - received, self.config['command_timeout']))
+        return position, velocity, delay
 
     @property
     def speed_scale(self):
@@ -115,9 +166,11 @@ class GamepadBackend(Node):
         except ValueError:
             return
 
-    def _selection_ready(self, allow_navigation=False):
+    def _selection_ready(self, allow_navigation=False, *, during_return=False):
         now = time.monotonic()
-        if (self.phase not in ('WAITING', 'ARMED') or not self._healthy() or
+        if (self.phase not in ('WAITING', 'ARMED') or
+                (not during_return and self._active_calibration_return() is not None) or
+                not self._healthy() or
                 not self._fresh_input() or not input_is_neutral(
                     self.input, self.gp['deadzone'], allow_navigation) or
                 not self.ui_seen or now - self.ui_seen > self.gp['gui_timeout_s'] or
@@ -141,6 +194,13 @@ class GamepadBackend(Node):
                 return True, '当前选择已生效'
         except ValueError as exc:
             return False, str(exc)
+        self._reset_selection_motion()
+        axes = SELECTABLE_AXES.get(control_mode)
+        axis_label = axes[axis_index-1] if axes else '基座坐标系'
+        self.reason = f'{CONTROL_MODE_LABELS[control_mode]} · {axis_label}。松开方向键并回中后重新按 LB'
+        return True, self.reason
+
+    def _reset_selection_motion(self):
         self.epoch += 1
         self._publish_zero()
         # A selection never opens the guard. Its next enable must execute the
@@ -148,10 +208,6 @@ class GamepadBackend(Node):
         self.control.start()
         if self.phase == 'WAITING':
             self.control = ControlState(self.gp['neutral_dwell_s'], self.gp['deadzone'])
-        axes = SELECTABLE_AXES.get(control_mode)
-        axis_label = axes[axis_index-1] if axes else '基座坐标系'
-        self.reason = f'{CONTROL_MODE_LABELS[control_mode]} · {axis_label}。松开方向键并回中后重新按 LB'
-        return True, self.reason
 
     def select_control(self, request, response):
         # The existing wire field carries a per-mode 1-based axis index.
@@ -160,11 +216,80 @@ class GamepadBackend(Node):
         self.publish_status()
         return response
 
+    def _tcp_model(self, profile):
+        return RobotModel(self.robot_description, tip='link6', tip_offset=profile.model_offset())
+
+    def select_tcp(self, request, response):
+        response.success = False
+        if not self._selection_ready():
+            response.message = '请等待停稳，松开 LB/B/Y 并让摇杆和方向键回中后切换 TCP'
+            return response
+        try:
+            profile = next((item for item in self.builtin_tcps if item.name == request.name), None)
+            if profile is None:
+                profile = next((item for item in load_tcp_profiles(self.tcp_profiles_file)
+                                if item.name == request.name), None)
+            if profile is None:
+                raise ValueError('未找到该 TCP，请刷新列表')
+            if profile != self.active_tcp:
+                model = self._tcp_model(profile)
+                self.active_tcp, self.model = profile, model
+                self._reset_selection_motion()
+                self.reason = f'TCP 已切换到 {profile.name}。回中后重新按 LB'
+            response.success = True
+            response.message = f'当前 TCP · {profile.name}'
+        except (ValueError, OSError) as exc:
+            response.message = str(exc)
+        self.publish_status()
+        return response
+
+    def _active_calibration_return(self):
+        motion = self.calibration_return
+        return motion if motion is not None and motion.state in ('waiting', 'moving') else None
+
+    def _joint_move_label(self):
+        return '标定回位' if self._active_calibration_return() is not None else '回零'
+
+    def _joint_move_resume_phase(self):
+        motion = self._active_calibration_return()
+        return motion.resume_phase if motion is not None else 'ARMED'
+
+    def on_calibration_return_heartbeat(self, msg):
+        motion = self._active_calibration_return()
+        if motion is not None and msg.data == motion.request_id:
+            motion.received = time.monotonic()
+
+    def set_calibration_return(self, request, response):
+        response.success = False
+        motion = self._active_calibration_return()
+        if request.cancel:
+            if motion is not None and request.request_id == motion.request_id:
+                self._begin_stop(motion.resume_phase, '已取消标定回位')
+            response.success, response.message = True, '已处理取消回位请求'
+        elif motion is not None:
+            response.message = '已有待完成的标定回位请求'
+        elif not request.request_id:
+            response.message = '缺少标定回位请求标识'
+        elif not self.servo_switched or not self._selection_ready() or not self.guard_status.get('can_plan'):
+            response.message = '松开 LB/B/Y 并回中，等机械臂停稳和 Guard 就绪后再回位'
+        else:
+            try:
+                goal = self.model.check_joints(request.joints)
+                self.calibration_return = CalibrationReturn(request.request_id, tuple(goal),
+                                                            time.monotonic(), self.phase)
+                response.success, response.message = True, self.calibration_return.message
+            except ValueError as exc:
+                response.message = f'选中记录点不可用于关节规划：{exc}'
+        self.publish_status()
+        return response
+
     def on_guard(self, msg):
         try: self.guard_status = json.loads(msg.data)
         except (ValueError, TypeError): return
         self.guard_seen=time.monotonic()
         self.guard_state = self.guard_status.get('state','unknown')
+        if self.guard_state != 'running':
+            self.queued_motion = None
         if self.phase in ('HOME_PLANNING', 'HOMING'):
             self._observe_home_status()
         if self.phase == 'PREPARING' and self.guard_state == 'running':
@@ -236,6 +361,7 @@ class GamepadBackend(Node):
 
     def on_input(self, msg):
         now = time.monotonic()
+        motion = self._active_calibration_return()
         dpad_was_released = self._fresh_input() and not any(self.input.dpad)
         try:
             frame = InputFrame(msg.guid, int(msg.generation), int(msg.sequence), now,
@@ -252,30 +378,34 @@ class GamepadBackend(Node):
             if '连接已变化' in str(exc):
                 self.input = frame
                 self.input_seen = now
-            if self.phase in ('ACTIVE','PREPARING','ARMED','STOPPING','STOP_UNKNOWN') + HOME_STATES:
+            if motion is not None or self.phase in ('ACTIVE','PREPARING','ARMED','STOPPING','STOP_UNKNOWN') + HOME_STATES:
                 self._begin_stop('LOCKED', self.input_error)
             return
         if self.mode == 'real' and (msg.source == 'fixture' or not msg.link_verified or not msg.mapping_verified):
-            if self.phase in ('ACTIVE','PREPARING','ARMED','STOPPING','STOP_UNKNOWN') + HOME_STATES:
+            if motion is not None or self.phase in ('ACTIVE','PREPARING','ARMED','STOPPING','STOP_UNKNOWN') + HOME_STATES:
                 self._begin_stop('LOCKED','该输入链路未通过实机失联验证')
             return
         if frame.b:
             self._begin_stop('LOCKED','手柄 B 停止锁定')
             return
+        if motion is not None:
+            if not input_is_neutral(frame, self.gp['deadzone']):
+                self._begin_stop(motion.resume_phase, '检测到手柄操作，已取消标定回位')
+            return
         if self.phase in HOME_STATES or (self.phase == 'STOPPING' and self.after_stop == 'HOME_ARMING'):
             if not self._home_permit():
-                self._begin_stop('ARMED', '回零已取消；松开 LB/Y 并回中后重新操作')
+                self._begin_stop('ARMED', '回零已取消，松开 LB/Y 并回中后重新操作')
             return
         if frame.home:
             # Y consumes the input before Jog. Holding it never starts ordinary
             # motion, and a canceled/completed home needs a new neutral cycle.
             if self.phase in ('ARMED', 'ACTIVE', 'PREPARING'):
                 if not home_input_neutral(frame, self.gp['deadzone']):
-                    self._begin_stop('ARMED', '回零需要摇杆和方向键回中；请松开 LB/Y 后重试')
+                    self._begin_stop('ARMED', '回零需要摇杆和方向键回中，请松开 LB/Y 后重试')
                 elif frame.lb and self.control.neutral_seen:
                     self._begin_stop('HOME_ARMING', '等待停稳，随后保持 LB + Y 1 秒回零')
                 elif not frame.lb and self.control.neutral_seen:
-                    self.reason = '保持 Y 并按住 LB 1 秒回零；回零速度 10%'
+                    self.reason = '保持 Y 并按住 LB 1 秒回零 · 速度 10%'
                 else:
                     self.reason = '请先松开 LB/Y 并让摇杆回中，再按住 LB + Y'
             return
@@ -318,6 +448,7 @@ class GamepadBackend(Node):
             self.reason = '独立看门狗服务尚未就绪'
             return
         self.phase, self.reason = 'PREPARING','正在同步控制器；不会重放旧输入'
+        self.queued_motion = None
         self.intent_filter.reset()
         self.selection_observer.reset()
         self.epoch += 1; epoch=self.epoch
@@ -357,25 +488,29 @@ class GamepadBackend(Node):
         return None
 
     def _home_permit(self):
+        if self._active_calibration_return() is not None:
+            return self._fresh_input() and input_is_neutral(self.input, self.gp['deadzone'])
         return (self._current_permit() and self.input.home and
                 home_input_neutral(self.input, self.gp['deadzone']))
 
     def _tick_home(self, now):
+        label = self._joint_move_label()
         if not self._fresh_input():
-            self._begin_stop('LOCKED', '回零输入超时或手柄断开')
+            self._begin_stop('LOCKED', f'{label}期间手柄输入超时或断开')
         elif not self._healthy():
-            self._begin_stop('LOCKED', '回零关节反馈缺失或超时')
+            self._begin_stop('LOCKED', f'{label}期间关节反馈缺失或超时')
         elif not self.guard_seen or now-self.guard_seen > .35:
-            self._begin_stop('LOCKED', '回零独立 guard 状态中断')
+            self._begin_stop('LOCKED', f'{label}期间独立 Guard 状态中断')
         elif not self.ui_seen or now-self.ui_seen > self.gp['gui_timeout_s']:
-            self._begin_stop('LOCKED', '回零界面心跳中断')
+            self._begin_stop('LOCKED', f'{label}期间手柄界面心跳中断')
         elif self.mode == 'real' and (not self.input.link_verified or
                 not self.input.mapping_verified or self.input_source == 'fixture'):
-            self._begin_stop('LOCKED', '回零输入链路或映射未通过实机验证')
+            self._begin_stop('LOCKED', f'{label}的输入链路或映射未通过实机验证')
         elif self.input.b:
             self._begin_stop('LOCKED', '手柄 B 停止锁定')
         elif not self._home_permit():
-            self._begin_stop('ARMED', '回零已取消；松开 LB/Y 并回中后重新操作')
+            reason = '检测到手柄操作，已取消标定回位' if self._active_calibration_return() else '回零已取消'
+            self._begin_stop(self._joint_move_resume_phase(), reason)
         elif self.phase == 'HOME_ARMING':
             ready = (self.guard_status.get('gate_closed') and
                      'epoch' in self.guard_status and
@@ -389,29 +524,34 @@ class GamepadBackend(Node):
                 if self.home_hold_started is None:
                     self.home_hold_started = now
                 remaining = max(0., HOME_HOLD_SECONDS-(now-self.home_hold_started))
-                self.reason = f'保持 LB + Y {remaining:.1f} 秒后回零 · 回零速度 10%'
+                self.reason = f'保持 LB + Y {remaining:.1f} 秒后{label} · 速度 10%'
                 if remaining == 0.:
                     self._begin_home_plan(now)
         elif self.phase in ('HOME_PLANNING', 'HOMING'):
             if self.home_future is not None and not self.home_future.done() and now-self.home_requested_at > 3.:
-                self._begin_stop('LOCKED', '回零请求响应超时，已撤销执行许可')
+                self._begin_stop('LOCKED', f'{label}请求响应超时，已撤销执行许可')
             elif (self.home_plan_id and not self.home_guard_seen and
                   now-self.home_requested_at > 1.):
-                self._begin_stop('LOCKED', '未收到本次回零计划状态，已撤销执行许可')
+                self._begin_stop('LOCKED', f'未收到本次{label}计划状态，已撤销执行许可')
 
     def _begin_home_plan(self, now):
+        motion = self._active_calibration_return()
+        label = self._joint_move_label()
         if not self.home_client.service_is_ready():
-            self._begin_stop('ARMED', '回零规划服务未就绪；松开 LB/Y 后重试')
+            self._begin_stop(self._joint_move_resume_phase(), f'{label}规划服务未就绪')
             return
         self.epoch += 1
         epoch = self.epoch
-        self.phase, self.reason = 'HOME_PLANNING', '正在规划回零路径；请保持 LB + Y'
+        self.phase, self.reason = 'HOME_PLANNING', f'正在规划{label}路径'
         self.home_requested_at = now
         self.home_plan_id, self.home_guard_seen = '', False
         self._publish_zero()
         self.selection_observer.reset()
-        request = PlanJointTarget.Request(joints=[0.]*6, speed_scale=HOME_SPEED_SCALE,
-            purpose='home', target_revision=epoch, auto_execute=True,
+        if motion is not None:
+            motion.state = 'moving'
+        request = PlanJointTarget.Request(joints=list(motion.joints) if motion else [0.]*6,
+            speed_scale=HOME_SPEED_SCALE, purpose=CALIBRATION_RETURN if motion else 'home',
+            target_revision=motion.request_id if motion else epoch, auto_execute=True,
             guard_epoch=int(self.guard_status['epoch']))
         self.home_future = self.home_client.call_async(request)
         self.home_future.add_done_callback(lambda f, e=epoch: self._home_planned(f, e))
@@ -424,47 +564,58 @@ class GamepadBackend(Node):
             except Exception:
                 pass
             return
+        label = self._joint_move_label()
         try:
             response = future.result()
             if not response.success:
-                self._begin_stop('ARMED', '回零规划请求被拒绝：'+response.message)
+                self._begin_stop(self._joint_move_resume_phase(), f'{label}规划请求被拒绝：'+response.message)
                 return
             if not response.plan_id:
-                raise ValueError('缺少回零计划身份')
+                raise ValueError(f'缺少{label}计划身份')
             self.home_plan_id = response.plan_id
             self._observe_home_status()
         except Exception as exc:
-            self._begin_stop('LOCKED', f'回零规划请求失败：{exc}')
+            self._begin_stop('LOCKED', f'{label}规划请求失败：{exc}')
 
     def _observe_home_status(self):
         if self.phase not in ('HOME_PLANNING', 'HOMING'):
             return
+        motion = self._active_calibration_return()
+        label = self._joint_move_label()
         state = self.guard_state
         if state == 'paused' and self.guard_status.get('pause_cause') == 'gamepad_home_canceled':
-            self._begin_stop('ARMED', '回零已取消；松开 LB/Y 并回中后重新操作',
+            self._begin_stop(self._joint_move_resume_phase(), str(self.guard_status.get('reason') or f'{label}已取消'),
                              guard_already_stopped=True)
             return
         if state in ('fault', 'paused', 'holding'):
-            self._begin_stop('LOCKED', '回零许可已撤销：'+str(self.guard_status.get('reason', state)),
+            self._begin_stop('LOCKED', f'{label}许可已撤销：'+str(self.guard_status.get('reason', state)),
                              guard_already_stopped=True)
             return
         if not self.home_plan_id:
             return
         if (self.guard_status.get('plan_id') == self.home_plan_id and
-                self.guard_status.get('purpose') == 'home' and
-                int(self.guard_status.get('target_revision', -1)) == self.epoch):
+                self.guard_status.get('purpose') == (CALIBRATION_RETURN if motion else 'home') and
+                int(self.guard_status.get('target_revision', -1)) == (motion.request_id if motion else self.epoch)):
             self.home_guard_seen = True
             if state == 'joint_done':
                 # Normalize Guard back to idle and wait a new stop generation;
                 # joint_done alone cannot authorize a new Jog session.
-                self._begin_stop('ARMED', '已回零；松开 LB/Y 并回中后重新操作')
+                if motion is not None:
+                    motion.state, motion.message = 'done', '已到达选中记录点'
+                    self._begin_stop(motion.resume_phase, motion.message)
+                else:
+                    self._begin_stop('ARMED', '已回零，松开 LB/Y 并回中后重新操作')
             elif state.startswith('joint_'):
                 self.phase = 'HOMING' if state in ('joint_executing', 'joint_settling', 'joint_finishing') else 'HOME_PLANNING'
-                self.reason = str(self.guard_status.get('reason', '回零处理中'))+'；请保持 LB + Y'
+                reason = str(self.guard_status.get('reason', f'{label}处理中'))
+                self.reason = reason if motion else reason+' · 请保持 LB + Y'
         elif self.home_guard_seen or (self.guard_status.get('plan_id') and state.startswith('joint_')):
-            self._begin_stop('LOCKED', '回零计划身份发生变化，已撤销执行许可')
+            self._begin_stop('LOCKED', f'{label}计划身份发生变化，已撤销执行许可')
 
     def _begin_stop(self, destination, reason, guard_already_stopped=False):
+        motion = self._active_calibration_return()
+        if motion is not None and destination != 'HOME_ARMING':
+            motion.state, motion.message = 'stopped', reason
         if self.phase == 'WAITING' and destination == 'WAITING': return
         if self.phase == 'LOCKED':
             generation = int(self.guard_status.get('stop_generation', 0))
@@ -481,6 +632,7 @@ class GamepadBackend(Node):
             return
         self.epoch += 1
         self.phase, self.reason, self.after_stop = 'STOPPING', reason, destination
+        self.queued_motion = None
         self.stop_reason = reason
         self.home_hold_started = None
         self.home_plan_id, self.home_guard_seen = '', False
@@ -504,6 +656,9 @@ class GamepadBackend(Node):
         self.jog_pub.publish(msg)
 
     def start_session(self, request, response):
+        if self._active_calibration_return() is not None:
+            response.success, response.message = False, '标定回位处理中'
+            return response
         if self.phase != 'WAITING': response.success=False; response.message='当前已有会话或停止锁定'; return response
         if not self._fresh_input(): response.success=False; response.message='等待手柄连接和有效输入'; return response
         if not self.servo_switched: response.success=False; response.message='等待 MoveIt Servo 切换至 JOINT_JOG'; return response
@@ -513,7 +668,9 @@ class GamepadBackend(Node):
         response.success=True; response.message=self.reason; return response
 
     def end_session(self, request, response):
-        if self.phase == 'WAITING': response.success=True; response.message='没有活动会话'; return response
+        if self.phase == 'WAITING' and self._active_calibration_return() is None:
+            response.success, response.message = True, '没有活动会话'
+            return response
         self._begin_stop('WAITING','正在结束会话并确认停止')
         response.success=True; response.message=self.reason; return response
 
@@ -539,6 +696,15 @@ class GamepadBackend(Node):
     def tick(self):
         now=time.monotonic()
         self.heartbeat.publish(Float64(data=time.time()))
+        motion = self._active_calibration_return()
+        if motion is not None:
+            if now-motion.received > CALIBRATION_RETURN_LEASE_S:
+                self._begin_stop(motion.resume_phase, '标定窗口回位许可已撤销')
+            elif motion.state == 'waiting' and self.guard_status.get('calibration_return_lease_id') == motion.request_id:
+                if self._selection_ready(during_return=True) and self.guard_status.get('can_plan'):
+                    self._begin_home_plan(now)
+                else:
+                    self._begin_stop(motion.resume_phase, '回位准备条件已改变，请停稳后重新点击')
         if not self.servo_switched:
             if self.servo_switch_future is None and self.servo_switch.service_is_ready():
                 self.servo_switch_future = self.servo_switch.call_async(ServoCommandType.Request(
@@ -603,7 +769,8 @@ class GamepadBackend(Node):
                     velocity=damped_joint_velocity(q, twist, self.model, self.velocity_config, self.speed_scale)
                 velocity, self.bound_scale = limit_joint_velocity(q, velocity, self.model.lower,
                     self.model.upper, self.config['joint_acceleration'], self.config['joint_margin'],
-                    .08 + self.gp['input_filter_time_constant_s'] + 1./self.gp['control_rate_hz'])
+                    SERVO_MAX_EXPECTED_LATENCY_S + self.gp['input_filter_time_constant_s'] + 1./self.gp['control_rate_hz'],
+                    queued=self._queued_braking(now))
                 msg=JointJog(); msg.header.stamp=self.get_clock().now().to_msg()
                 msg.joint_names=JOINTS; msg.velocities=list(velocity)
                 msg.duration=float(self.gp['command_timeout_s'])
@@ -618,6 +785,7 @@ class GamepadBackend(Node):
             'control_mode':self.selection.control_mode,'selected_joint':self.selection.joint_index,
             'selected_cartesian_axis':self.selection.cartesian_axis_index,
             'selection_revision':self.selection.revision,'selection_ready':self._selection_ready(),
+            'active_tcp':self.active_tcp.as_dict(), 'builtin_tcps':[profile.as_dict() for profile in self.builtin_tcps],
             'speed_scales':dict(self.selection.speed_scales),'dpad_scale':self.gp['dpad_scale'],
             'joint_limits_rad':{'lower':self.model.lower.tolist(),'upper':self.model.upper.tolist()},
             'servo_switched':self.servo_switched,
@@ -647,6 +815,10 @@ class GamepadBackend(Node):
             'requested_joint_velocity':list(self.requested_joint_velocity),
             'filtered_joint_velocity':list(self.filtered_joint_velocity),
             'speed_scale':self.speed_scale,'feedback':None}
+        motion = self.calibration_return
+        if motion is not None:
+            data['calibration_return'] = {'request_id': motion.request_id, 'state': motion.state,
+                                          'message': motion.message}
         try:
             q=self.feedback.get(self.config['feedback_timeout']); pose=self.model.pose(q)
             from scipy.spatial.transform import Rotation

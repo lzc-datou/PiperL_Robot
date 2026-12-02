@@ -1,4 +1,5 @@
 # 单位：m、rad、s。工作空间仅用于显示，不作为运动授权依据。
+effector_type: none
 rate: 100.0
 # 笛卡尔算法、速度、增益和跟踪容差见同目录 control.yaml。
 # 任务关节标称软件上限；各轴仍取与下方官方最高速度的较小值。
@@ -33,6 +34,8 @@ workspace_samples: 262144
 workspace_resolution: 0.04
 workspace_alpha: 0.18
 tcp_offset: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+# 旧配置和下列参考姿态使用原始关节坐标，仿真启动时自动换算。
+simulation_joint_coordinates: nominal
 # 仅纯仿真初始关节角；实机启动和恢复始终读取真实反馈。
 initial_joints: [0.0, 1.40, -1.20, 0.30, 1.00, 0.0]
 # 逆解候选分支的参考姿态；不因条件数自动前往准备位。单位 rad。

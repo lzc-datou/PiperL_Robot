@@ -29,7 +29,8 @@ class PreviewRuntime(Runtime):
         names = self.names()
         if names - {self.client.node.get_name()}:
             raise RuntimeError('演示需要空闲 ROS 域，请退出该域节点或改用 --domain；不会接管已有链路')
-        arguments = ['arm_type:=piper_l', 'effector_type:=none', 'follow:=false',
+        effector_type = self.client.settings.get('effector_type') or 'none'
+        arguments = ['arm_type:=piper_l', f'effector_type:={effector_type}', 'follow:=false',
                      'control_topic:=/obstacle_avoidance/demo_joint_states']
         self.spawn('planner', self.command('ros2','launch','agx_arm_moveit','move_group.launch.py',
             *arguments, 'allow_trajectory_execution:=false',

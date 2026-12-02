@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from paths import result_directory
 from quality import checked_transform, check_observability, interpolate_transform, stationary_window
 
 
@@ -15,7 +16,7 @@ GEOMETRY_FIELDS = ('mode', 'target', 'chessboard', 'base_frame', 'end_frame',
 
 
 def dataset(path, require_result=False):
-    folder = Path(path).resolve()
+    folder = result_directory(path)
     samples = json.loads((folder / 'samples.json').read_text())
     metadata = json.loads((folder / 'session.json').read_text())
     if not isinstance(samples, list) or len(samples) < 2:

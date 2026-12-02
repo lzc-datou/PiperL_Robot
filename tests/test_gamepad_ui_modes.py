@@ -3,11 +3,14 @@ import os
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 from PyQt5 import QtCore, QtTest, QtWidgets
 from scripts.tools.gamepad_control.app import GamepadWindow
 from scripts.tools.gamepad_control.preview import PreviewBridge
+from scripts.tools.gamepad_control.tcp_profiles import FLANGE_TCP, TcpProfile, load_tcp_profiles, save_tcp_profile
 
 
 class UiBridge(PreviewBridge):
@@ -17,6 +20,7 @@ class UiBridge(PreviewBridge):
         self.requests = []
         self.speeds = []
         self.selection_callback = None
+        self.tcp_requests = []
 
     def select_control(self, control_mode, joint_index, callback=None):
         self.selections.append((control_mode, joint_index))
@@ -25,6 +29,11 @@ class UiBridge(PreviewBridge):
 
     def request(self, name, callback=None):
         self.requests.append(name)
+        return object()
+
+    def select_tcp(self, name, callback=None):
+        self.tcp_requests.append(name)
+        self.selection_callback = callback
         return object()
 
     def set_speed(self, value):
@@ -43,7 +52,10 @@ class GamepadUiModeTests(unittest.TestCase):
 
     def setUp(self):
         self.bridge = UiBridge()
-        self.window = GamepadWindow('sim', bridge=self.bridge)
+        profile_directory = TemporaryDirectory()
+        self.addCleanup(profile_directory.cleanup)
+        self.tcp_path = Path(profile_directory.name) / 'tcp_profiles.yaml'
+        self.window = GamepadWindow('sim', bridge=self.bridge, tcp_profiles_file=self.tcp_path)
         self.window.timer.stop()
         self.window.resize(1000, 760)
         self.window.show()
@@ -149,9 +161,11 @@ class GamepadUiModeTests(unittest.TestCase):
         self.assertEqual([v.text() for v in self.window.pose_values],
                          ['250.0', '0.0', '300.0', '0.0', '0.0', '0.0'])
         page = self.window.motion_panel.currentWidget()
+        self.assertIn('位置（mm）', [label.text() for label in page.findChildren(QtWidgets.QLabel)])
         self.assertFalse(page.findChildren(QtWidgets.QAbstractButton))
         self.assertTrue(all(page.isAncestorOf(v) for v in self.window.pose_values))
-        self.assertIn('base_link', self.window.frame_label.text())
+        self.assertTrue(self.window.frame_label.isHidden())
+        self.assertTrue(self.window.tcp_picker.isVisible())
         self.assertFalse(self.window.mapping.single)
         tip = self.window.speed_label.toolTip()
         for unit in ('mm/s', '°/s', '35%'):
@@ -172,6 +186,8 @@ class GamepadUiModeTests(unittest.TestCase):
         self.assertTrue(self.window.cartesian_axis_buttons[0].isChecked())
         self.assertEqual([v.text() for v in self.window.cartesian_axis_values],
                          ['250.0', '0.0', '300.0', '0.0', '0.0', '0.0'])
+        labels = self.window.cartesian_axis_buttons[0].findChildren(QtWidgets.QLabel)
+        self.assertIn('mm', [label.text().strip() for label in labels])
         self.assertTrue(self.window.mapping.single)
         self.assertIn('X · 按住 LB', self.window.mapping.permission.text())
         self.assertIn('60 mm/s', self.window.speed_label.toolTip())
@@ -190,6 +206,71 @@ class GamepadUiModeTests(unittest.TestCase):
         self.bridge.status['feedback']['age_s'] = 1.
         self.refresh()
         self.assertTrue(all(v.text() == '—' for v in self.window.cartesian_axis_values))
+
+    def test_tcp_save_browse_and_selection_use_the_same_catalog_across_both_modes(self):
+        self.refresh(control_mode='cartesian')
+        window = self.window
+        self.assertEqual(window.findChild(QtWidgets.QLabel, 'title').text(), 'PIPER-L手柄控制')
+        self.assertEqual(window.tcp_picker.currentText(), FLANGE_TCP.name)
+        window.new_tcp.click()
+        dialog = window.tcp_dialog
+        profile = TcpProfile('圆孔中心', (.035125, -.015, .11), (3., -5., 7.))
+        xyz_mm = (35.125, -15., 110.)
+        dialog.name.setText(profile.name)
+        for field, value in zip(dialog.fields, xyz_mm + profile.rpy_deg):
+            field.setText(str(value))
+        dialog._save()
+        self.assertIsNone(window.tcp_dialog)
+        self.assertEqual(load_tcp_profiles(self.tcp_path), (profile,))
+        self.assertEqual(window.tcp_picker.currentText(), FLANGE_TCP.name)
+
+        window.new_tcp.click()
+        duplicate = window.tcp_dialog
+        duplicate.name.setText(profile.name)
+        duplicate._save()
+        self.assertIn('已有同名', duplicate.error.text())
+        self.assertEqual(load_tcp_profiles(self.tcp_path), (profile,))
+        duplicate.close()
+
+        window.tcp_picker.activated[int].emit(window.tcp_picker.count() - 1)
+        details = window.tcp_dialog
+        details.name.setCurrentText(profile.name)
+        self.assertIn('平移 XYZ（mm）', [label.text() for label in details.findChildren(QtWidgets.QLabel)])
+        self.assertEqual(tuple(float(field.text()) for field in details.fields),
+                         xyz_mm + profile.rpy_deg)
+        self.assertTrue(all(field.isReadOnly() for field in details.fields))
+        self.assertEqual(self.bridge.tcp_requests, [])
+        details.close()
+
+        self.refresh(state='ACTIVE')
+        index = window.tcp_picker.findData(profile.name)
+        self.assertFalse(window.tcp_picker.model().item(index).isEnabled())
+        window.tcp_picker.activated[int].emit(index)
+        self.assertEqual(self.bridge.tcp_requests, [])
+        self.refresh(state='ARMED')
+        window.tcp_picker.activated[int].emit(index)
+        self.assertEqual(self.bridge.tcp_requests, [profile.name])
+        self.assertEqual(window.tcp_picker.currentText(), FLANGE_TCP.name)
+        self.bridge.complete_selection()
+        self.refresh(active_tcp=profile.as_dict(), builtin_tcps=[FLANGE_TCP.as_dict()])
+        self.assertEqual(window.tcp_picker.currentText(), profile.name)
+        self.refresh(control_mode='cartesian_axis')
+        self.assertEqual(window.tcp_picker.currentText(), profile.name)
+
+        updated = TcpProfile(profile.name, (.04, -.02, .13), (3., -5., 7.))
+        save_tcp_profile(updated, self.tcp_path, replace_existing=profile)
+        window.tcp_picker.activated[int].emit(window.tcp_picker.count() - 1)
+        details = window.tcp_dialog
+        self.assertEqual(details.profiles[profile.name], updated)
+        self.assertEqual(window.active_tcp, profile)
+        self.assertIn('重新选择', window.tcp_picker.toolTip())
+        self.assertEqual(self.bridge.tcp_requests, [profile.name])
+        details.close()
+        window.tcp_picker.activated[int].emit(window.tcp_picker.findData(profile.name))
+        self.assertEqual(self.bridge.tcp_requests, [profile.name, profile.name])
+        self.bridge.complete_selection()
+        self.refresh(active_tcp=updated.as_dict())
+        self.assertEqual(window.active_tcp, updated)
 
     def test_home_speed_is_separate_from_the_jog_setting(self):
         self.refresh(state='HOME_ARMING', home_hold_progress=.56)

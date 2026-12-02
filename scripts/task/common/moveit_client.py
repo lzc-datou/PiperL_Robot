@@ -17,6 +17,7 @@ from std_srvs.srv import SetBool
 from rclpy.action import ActionClient
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from visualization_msgs.msg import Marker, MarkerArray
+from scripts.piperl.robot_model import check_planning_effector
 from .schema import JOINTS
 from .pose import pose_errors
 from .robot_feedback import Feedback, StableWindow, FeedbackUnavailableError
@@ -103,6 +104,7 @@ class MoveItClient(RosContext):
         self.urdf,self.srdf=self.model()
         self.model_sha256=model_hash(self.urdf,self.srdf)
         urdf,srdf=ET.fromstring(self.urdf),ET.fromstring(self.srdf)
+        check_planning_effector(urdf,self.settings.get('effector_type'))
         links={link.get('name') for link in urdf.findall('link')}
         if not {self.settings['frame_id'],self.settings['tcp_link']}<=links:
             raise RuntimeError('Configured reference frame/TCP absent from running model')

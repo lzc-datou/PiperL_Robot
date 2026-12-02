@@ -23,6 +23,12 @@ stationary_angle_deg: 0.35
 frozen_progress_window_s: 1.5
 view_margin_px: 14.0
 view_prediction_s: 0.20
+aruco:
+  # 实机填写打印码使用的 OpenCV 字典，例如 DICT_5X5_1000。
+  dictionary: null
+  marker_size_m: 0.060
+  marker_sizes_m: {}
+  max_reprojection_px: 2.0
 workspace_min_m: [-0.7, -0.7, -0.2]
 workspace_max_m: [0.7, 0.7, 0.85]
 board_config: ../../../tools/handeye_calibration/config/config.yaml

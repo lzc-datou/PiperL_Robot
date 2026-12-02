@@ -97,10 +97,20 @@ bash scripts/piperl/run.sh python scripts/task/obstacle_avoidance/run.py
 
 所有配置集中在 `config/`：
 
-| 点位文件                      | 配套场景                     | 用途                        |
-| ----------------------------- | ---------------------------- | --------------------------- |
-| `config/config.yaml`        | `config/scene.yaml`        | 当前默认点位与障碍物场景    |
-| `config/config_simple.yaml` | `config/scene_simple.yaml` | 保留原 A/B 两点、单箱体演示 |
+| 点位文件                      | 配套场景                     | 用途                                     |
+| ----------------------------- | ---------------------------- | ---------------------------------------- |
+| `config/config.yaml`        | `config/scene_d405.yaml`   | 默认 A–I 仿真，包含连接件和 D405 碰撞体 |
+| `config/config_simple.yaml` | `config/scene_simple.yaml` | 裸法兰 A/B 两点、单箱体演示              |
+
+通过 `--config` 选择点位文件，在文件现有的 `settings` 中设置 `effector_type: d405_connector`。这就是避障任务选用 D405 装配的方式，对应伺服入口的 `--effector-type d405_connector`。默认 A–I 配置已选用它，省略 `--config` 的纯虚拟演示会检查连接件和相机碰撞。
+
+```bash
+bash scripts/piperl/run.sh python scripts/task/obstacle_avoidance/run.py \
+  --config scripts/task/obstacle_avoidance/config/config.yaml \
+  --scene scripts/task/obstacle_avoidance/config/scene_d405.yaml
+```
+
+旧关节点的 J6 自动换算到仿真坐标。仿真停在演示起点 A 时的姿态取决于点位文件。实机交互也读取点位文件中的末端，环境从 `config/scene.yaml` 或 `--scene` 指定的文件加载。实机复用已有 MoveIt 时，运行模型需与选定末端匹配。[多点配置说明](../multi_point/README.md#末端选择) · [末端零位说明](../../../config/terminal_connector/README.md#相机连接杆的全零姿态)
 
 使用原简单场景：
 
@@ -132,9 +142,9 @@ bash scripts/piperl/run.sh --python-only python scripts/task/obstacle_avoidance/
 bash scripts/piperl/run.sh python scripts/task/obstacle_avoidance/run.py --no-rviz --once --self-test
 ```
 
-域 87 已有节点时拒绝启动，使用 `--domain 97` 等空闲域；对比阶段不接入实机域 43。格式检查不证明可达或无碰撞。
+纯虚拟预览默认启用 `--rviz`。按需使用 `--no-rviz` 做终端验证，交互控制使用 RViz。域 87 已有节点时可用 `--domain 97` 等空闲域，预览域需不同于实机控制域。格式检查仅验证输入文件。
 
-日志：`outputs/tasks/obstacle_avoidance/<会话>/rounds/<轮次>/`。
+默认输出根目录为 `outputs/tasks/obstacle_avoidance/`，可用 `--output-dir <目录>` 指定。纯虚拟预览写入 `<会话>/rounds/<轮次>/`，交互控制写入根目录下的 `control/`。
 
 - `result.json`：点序、段数、各段碰撞检查及采样数、接触连杆和障碍物；`--self-test` 另记录碰撞目标拒绝结果。
 - `baseline_trajectory.json` / `avoidance_trajectory.json`：多点模式包含 `point_names` 和有序 `trajectories`；两点模式保留原单条 RobotTrajectory 格式。

@@ -30,7 +30,7 @@
 | 显示项 | 含义 |
 | --- | --- |
 | 单轴模式 J1–J6 角度 | 六轴当前反馈角度，单位为度，保留三位小数；关节选择只决定左摇杆控制哪一轴，无实测速率列 |
-| 笛卡尔模式 X/Y/Z | `base_link` 下 TCP 的当前位置，单位为 mm，保留一位小数 |
+| 笛卡尔模式 X/Y/Z | `base_link` 下当前选用 TCP 的位置，显示单位为 mm，保留一位小数。反馈和解算使用 m |
 | 笛卡尔模式 Roll/Pitch/Yaw | TCP 相对 `base_link` 的当前绝对姿态，单位为度，保留一位小数；不是累计点动量或目标角度 |
 | 速度百分比 | 三种模式各自记住本次运行的点动比例。规划回零使用独立的 10% 比例 |
 | 状态 | 固定底栏第一行显示控制阶段，第二行显示回中条件、错误或恢复操作。点击状态可阅读完整原因 |
@@ -85,7 +85,13 @@
 
 摇杆先做死区和连续曲线映射，再使用 **40 ms 时间常数**的输入低通。下游 Servo 继续应用关节加速度平滑。停止、故障、模式切换或选轴时清除旧滤波历史。笛卡尔单轴在左摇杆纵向回到死区时也清除历史并发出零速度指令。
 
-关节边界根据当前位置与制动距离收紧向外速度，用共同缩放因子限制整组请求。笛卡尔模式优先保留解算方向，无法继续时整组速度可能为零。Servo 最后一级仍可整体阻断，边界警告不单独锁住会话，反向请求可以退回。该软件约束不是经认证的安全停止。
+关节边界同时考虑关节反馈和 Guard 已校验的轨迹尾点。后端以尾点速度估计排队指令的剩余制动行程，并依据软限余量限制向外的速度。六轴使用共同的速度比例，以保留笛卡尔请求的解算方向。保持 LB 可以在同一个会话中反向退回。真实超限仍触发 Guard 停止，日志可区分 Servo 轨迹目标、控制器插值指令和实测反馈。
+
+### TCP 配置
+
+两种笛卡尔模式共用当前 TCP。工具点由法兰 `link6` 到 TCP 的固定变换定义。界面回显和速度逆解共同使用选中的变换，笛卡尔平移方向与旋转轴继续沿基座轴解算。RViz 的 `tcp_link` 来自启动时的模型配置。
+
+每条 TCP 记录包含 `name`、`position_m`（m）和 `rpy_deg`（°）。新建与查看窗口中的 XYZ 使用 mm。在主面板下拉框中选择工具点即可启用。 [config/tcp_profiles.yaml](config/tcp_profiles.yaml)
 
 ## 主要命令参数
 
@@ -135,7 +141,7 @@
 
 启动日志和进程清理记录位于本机 `outputs/gamepad_control/<时间>_<环境>_d<Domain>_<PID>/`。`stack.log` 记录后台，`stack_process.json` 记录进程身份，`stack_cleanup.json`、`cleanup.json` 记录回收；`remaining_pids: []` 只表示检查时该进程组没有存活成员，不是物理停稳证明。
 
-界面示例可通过 `bash scripts/piperl/run.sh --python-only python scripts/tools/gamepad_control/preview.py` 生成。截图使用示例数据，不能作为动作、断线或实机验收结果。
+界面示例可通过 `bash scripts/piperl/run.sh --python-only python scripts/tools/gamepad_control/preview.py` 生成，默认输出在 `outputs/generated_images/gamepad_control/`，可通过 `--output-dir <目录>` 指定。截图使用示例数据，只用于界面检查。后台监督进程的 `--lifeline-fd` 和 `--logs` 由 `run.py` 传入，分别用于跟随窗口生命周期和指定日志目录。
 
 ## 开发接口
 

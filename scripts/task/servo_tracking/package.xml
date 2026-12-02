@@ -17,7 +17,7 @@
   <exec_depend>python3-numpy</exec_depend><exec_depend>python3-scipy</exec_depend>
   <exec_depend>python3-skimage</exec_depend>
   <exec_depend>python3-yaml</exec_depend><exec_depend>diagnostic_msgs</exec_depend>
-  <exec_depend>visualization_msgs</exec_depend><exec_depend>trajectory_msgs</exec_depend>
+  <exec_depend>visualization_msgs</exec_depend><depend>trajectory_msgs</depend>
   <exec_depend>action_msgs</exec_depend>
   <exec_depend>control_msgs</exec_depend><exec_depend>unique_identifier_msgs</exec_depend>
   <export><build_type>ament_cmake</build_type></export>

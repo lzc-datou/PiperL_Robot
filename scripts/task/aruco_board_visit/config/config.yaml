@@ -1,0 +1,62 @@
+# Paths are relative to the directory of this file. Fill real calibration and scene on site.
+effector_type: d405_connector
+ids: [100, 200, 300, 400]
+dictionary: null
+# Edge length of the black ArUco square. Measure it before a real run.
+marker_size_m: null
+global_camera:
+  image_topic: null
+  info_topic: null
+  frame_id: null
+  reference_frame: base_link
+  extrinsic_file: null
+  aligned_depth_topic: null
+  depth_scale_m: 0.001
+  depth_range_m: [0.070, 2.000]
+  max_reprojection_error_px: 2.0
+# Translation (m) and fixed-axis roll, pitch, yaw (rad) in base_link.
+# Null fixes the virtual global camera just beside the wrist at the observation pose.
+sim_global_pose: null
+# Marker centres in base_link. Local +Z points out of the printed face.
+sim_boards:
+  - {id: 100, position_m: [0.44477315, -0.05720922, 0.17561710], rpy_deg: [-18.3186175, 21.9019248, 153.4748012]}
+  - {id: 200, position_m: [0.44832806, 0.00989924, 0.17561710], rpy_deg: [-18.3186175, 21.9019248, 162.0691681]}
+  - {id: 300, position_m: [0.38542971, 0.23186762, 0.16231861], rpy_deg: [-18.0034569, 20.2083992, -168.0237873]}
+  - {id: 400, position_m: [0.41985609, 0.15894432, 0.17118894], rpy_deg: [-18.2127621, 21.3374813, -178.4112646]}
+handeye_file: null
+tcp_file: null
+servo_config: null
+observation_file: null
+scene_file: null
+camera_topic: /handeye/handeye_d405
+camera_frame: handeye_d405_color_optical_frame
+depth_scale_m: 0.001
+depth_range_m: [0.070, 0.500]
+rgbd_slop_s: 0.012
+vision_timeout_s: 0.25
+max_feedback_gap_s: 0.05
+min_depth_points: 40
+plane_residual_m: 0.003
+plane_inlier_fraction: 0.60
+confirm_window_frames: 5
+confirm_min_frames: 3
+confirm_max_span_s: 0.30
+confirm_position_m: 0.020
+confirm_angle_deg: 14.0
+filter_s: 0.12
+refine_position_m: 0.030
+refine_normal_deg: 14.0
+local_position_deadband_m: 0.0015
+local_angle_deadband_deg: 0.7
+local_reference_acceleration_mps2: 0.12
+local_reference_angular_acceleration_deg_s2: 90.0
+target_distance_m: 0.200
+approach_distance_m: 0.270
+distance_tolerance_m: 0.005
+lateral_tolerance_m: 0.005
+angle_tolerance_deg: 5.0
+speed_scale: 0.20
+settle_s: 0.30
+observation_wait_s: 1.0
+local_timeout_s: 12.0
+view_margin_px: 14.0

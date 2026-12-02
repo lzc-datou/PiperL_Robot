@@ -8,6 +8,7 @@
 | --- | --- |
 | schema.py | 校验任务和监控快照，将米制位置和 RPY 或四元数归一为 MoveIt 目标 |
 | pose.py | 固定轴 RPY 与四元数互转、笛卡尔位置和姿态误差 |
+| aruco.py | ArUco 字典解码、角点细化、相机投影及方形码的 PnP 位姿候选 |
 | joint_bounds.py | 从当前 URDF 读取六轴位置限位并验证关节值 |
 | ros_context.py | ROS 生命周期、服务请求和正运动学；无 SDK/CAN 初始化 |
 | robot_feedback.py | 真实反馈新鲜度、ROS 诊断等级/使能和位置稳定性判断 |
@@ -36,6 +37,8 @@ RViz 面板调用 `piper_ui::apply(widget)`，共享 QRC 编入插件。`Adaptiv
 新窗口的 **窗口 → 移到主屏幕** 可重新定位并适配系统主屏；**窗口 → 适应当前屏幕** 则保留所在屏幕调整大小。主屏由桌面的“设置 → 显示器”指定，外接屏需在那里设为主显示器。首次适配只执行一次，后续移动不会被状态刷新拉回；不设置永久最大尺寸。官方 MotionPlanning 的最小尺寸若阻止窗口缩小，在外层提供滚动区。
 
 `PlanningScene(context, prefix=...)` 仅增删指定前缀物体，默认 `multi_point/`。纯规划任务可复用 `connect_model` 加载模型；实机任务仍通过 `connect` 检查真实反馈发布者。
+
+ArUco 多点任务与 Guard 共用 `snapshot_request` 和 `fingerprint`。场景指纹覆盖碰撞几何、附着物、固定变换和碰撞配置，供后台轨迹交接时复核。
 
 持续会话和命令队列位于 `multi_point/session.py`，RViz 服务在 `session_ros.py`；单点控制仍由官方 MotionPlanning 提供。
 

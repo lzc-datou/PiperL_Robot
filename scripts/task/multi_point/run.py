@@ -9,6 +9,7 @@ import sys
 ROOT=Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(ROOT))
 from scripts.task.common.schema import load_config,load_scene,DEFAULTS
+DEFAULT_CONFIG = Path(__file__).parent/'config/config.yaml'
 
 def main(argv=None, *, client_type=None, session_factory=None):
     parser=argparse.ArgumentParser(description=__doc__)
@@ -29,14 +30,21 @@ def main(argv=None, *, client_type=None, session_factory=None):
         config=dict(settings=deepcopy(DEFAULTS))
         scene=None
         try:
+            effector_type = load_config(args.config or DEFAULT_CONFIG)['settings'].get('effector_type')
+        except (OSError,ValueError) as exc:
+            parser.error(str(exc))
+        if args.config is not None and effector_type is not None:
+            config['settings']['effector_type'] = effector_type
+        try:
             from piper_multi_point_rviz.srv import TaskCommand
         except ImportError:
             parser.error('Build the task panel first: bash scripts/piperl/build.sh')
     else:
-        args.config=args.config or Path(__file__).parent/'config/config.yaml'
+        args.config=args.config or DEFAULT_CONFIG
         try:
             config=load_config(args.config)
             scene=load_scene(args.scene,config['settings']['frame_id'])
+            effector_type = config['settings'].get('effector_type')
         except (OSError,ValueError) as exc:
             parser.error(str(exc))
     if args.check_config:
@@ -63,7 +71,7 @@ def main(argv=None, *, client_type=None, session_factory=None):
         if shutdown.is_set(): raise InterruptedError('Startup cancelled')
         runtime=Runtime(client,ROOT,log.directory)
         runtime.session_panel=args.interactive
-        runtime.prepare(args.stack,args.rviz)
+        runtime.prepare(args.stack,args.rviz,effector_type)
         if args.interactive:
             from scripts.task.multi_point.console import run_session
             if session_factory is None:

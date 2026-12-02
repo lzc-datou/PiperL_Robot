@@ -12,16 +12,17 @@ import numpy as np
 import rclpy
 from geometry_msgs.msg import Pose
 from moveit_msgs.msg import ServoStatus
-from piper_servo_tracking.srv import VisionMotion
+from piper_servo_tracking.srv import SelectVisualTarget, VisionMotion
 from rclpy.node import Node
 from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool, Float64, String
+from std_msgs.msg import Bool, Float64, Int32MultiArray, String
 from std_srvs.srv import Trigger
 import yaml
 
 from servo_tracking.core import JOINTS, RobotModel, load_config
 from servo_tracking.node import pose_message
+from scripts.piperl.simulation_zero import simulated_joints, simulation_joint6_offset
 from scripts.task.visual_servo.geometry import DEFAULT, matrix, settings
 from tests.visual_servo_kinematics import ROOT, URDF
 
@@ -31,18 +32,23 @@ class Probe(Node):
         super().__init__('visual_servo_sim_test')
         self.child = child
         self.status, self.guard = {}, {}
+        self.servo_status = None
         self.q = None
         self.owns = False
         ns = '/piper_servo/'
         self.create_subscription(String, ns+'status', self.status_received, 1)
         self.create_subscription(String, ns+'guard/status', self.guard_received, 1)
+        self.create_subscription(ServoStatus, ns+'servo_node/status', self.servo_received, 1)
         self.create_subscription(JointState, ns+'commanded_joint_states', self.joints, 1)
         self.beat = self.create_publisher(Float64, ns+'panel/heartbeat', 1)
         self.board = self.create_publisher(Pose, ns+'sim/board_offset', 1)
         self.visible = self.create_publisher(Bool, ns+'sim/visible', 1)
+        self.aruco_ids = self.create_publisher(Int32MultiArray, ns+'sim/aruco_ids', 1)
         self.start = self.create_client(Trigger, ns+'start')
         self.stop = self.create_client(Trigger, ns+'stop')
         self.vision_motion = self.create_client(VisionMotion, ns+'guard/vision_motion')
+        self.select_target = self.create_client(SelectVisualTarget, ns+'vision/select_target')
+        self.marker_list = None
         self.recording = None
         self.motion_started = None
         self.goal = None
@@ -55,6 +61,9 @@ class Probe(Node):
     def guard_received(self, msg):
         self.guard = json.loads(msg.data)
 
+    def servo_received(self, msg):
+        self.servo_status = {'code': msg.code, 'message': msg.message}
+
     def joints(self, msg):
         self.q = np.array([msg.position[msg.name.index(n)] for n in JOINTS])
 
@@ -64,6 +73,8 @@ class Probe(Node):
                 raise RuntimeError('当前模拟执行栈身份发生变化')
             self.beat.publish(Float64(data=time.time()))
             self.visible.publish(Bool(data=self.show))
+            if self.marker_list is not None:
+                self.aruco_ids.publish(Int32MultiArray(data=self.marker_list))
             if self.recording is not None:
                 times, poses, since = self.recording
                 idx = np.searchsorted(times, time.monotonic()-since, side='right') - 1
@@ -80,7 +91,7 @@ class Probe(Node):
             rclpy.spin_once(self, timeout_sec=.03)
             if condition():
                 return
-        raise RuntimeError(f'{label} 超时或执行栈退出，状态 {self.status} / Guard {self.guard}')
+        raise RuntimeError(f'{label} 超时或执行栈退出，状态 {self.status} / Guard {self.guard} / Servo {self.servo_status}')
 
     def set_pose(self, xyz, tilt, roll=0.):
         orientation = Rotation.from_euler('x', tilt, degrees=True)*Rotation.from_euler('z', roll, degrees=True)
@@ -123,10 +134,83 @@ class Probe(Node):
                   8, '反向移板恢复实际运动')
         assert self.guard['stop_generation'] == generation
 
+    def call(self, client, request):
+        self.wait(client.service_is_ready, 3, '测试服务存在')
+        future = client.call_async(request)
+        self.wait(future.done, 3, '测试服务应答')
+        return future.result()
+
+    def check_aruco(self, results):
+        self.show = True
+        self.set_pose([.015, 0., 0.], 3)
+        self.marker_list = [200]
+        self.wait(lambda: self.status.get('visual_target_selectable'), 5, '允许选择目标')
+        result = self.call(self.select_target, SelectVisualTarget.Request(target_type='aruco', marker_id=100))
+        assert result.success, result.message
+        self.wait(lambda: self.status.get('visual_detected_ids') == [200], 8, '相机识别到干扰码')
+        q0 = self.q.copy()
+        assert self.call(self.start, Trigger.Request()).success
+        deadline = time.monotonic()+.6
+        self.wait(lambda: time.monotonic() > deadline and self.status['active'], 2, '等待指定板号')
+        assert self.status['visual_locked_id'] is None and self.guard['gate_closed']
+        assert np.max(abs(self.q-q0)) < .003
+        results.append('explicit_id_waits_in_place')
+        self.marker_list = [100, 200]
+        self.wait(lambda: self.status.get('visual_locked_id') == 100 and self.guard.get('state') == 'running'
+                  and np.max(abs(self.q-q0)) > .005, 8, '锁定指定码并有实际关节运动')
+        result = self.call(self.select_target, SelectVisualTarget.Request(target_type='chessboard', marker_id=-1))
+        assert not result.success
+        results.append('reject_switch_while_active')
+        self.set_pose([.040, 0., 0.], 3)
+        self.wait(lambda: (self.status.get('position_error_mm') or 0.) > 15., 5, '移码后产生待跟踪误差')
+        self.marker_list = [200]
+        self.wait(lambda: self.status.get('frozen_target') and self.status['visual_detected_ids'] == [200],
+                  4, '目标出画时冻结最后目标且仍看到干扰码')
+        q_lost = self.q.copy()
+        self.wait(lambda: self.guard.get('stop_confirmed') and self.guard.get('gate_closed')
+                  and self.status.get('waiting_for_target'), 12, '丢码续行并停稳')
+        assert self.status['active'] and self.status['visual_locked_id'] == 100
+        assert np.max(abs(self.q-q_lost)) > .003
+        results.append('lost_id_finishes_without_handoff')
+        self.set_pose([.010, -.006, 0.], 3)
+        self.marker_list = [100, 200]
+        self.wait(lambda: self.guard['state'] == 'running' and not self.status.get('waiting_for_target'),
+                  10, '同一码重现并恢复')
+        self.marker_list = [100, 100, 200]
+        self.wait(lambda: self.guard.get('stop_confirmed') and self.guard.get('gate_closed')
+                  and '重复' in self.status.get('input_detail', ''), 8, '重复 ID 时停稳')
+        assert self.status['active'] and self.status['visual_locked_id'] == 100
+        results.append('same_id_recovers_duplicate_holds')
+        assert self.call(self.stop, Trigger.Request()).success
+        self.wait(lambda: self.status.get('visual_target_selectable'), 5, '停止后允许改选自动锁定')
+        assert self.call(self.select_target, SelectVisualTarget.Request(target_type='aruco', marker_id=-1)).success
+        self.marker_list = [73]
+        self.set_pose([-.018, .012, 0.], 3)
+        q_new = self.q.copy()
+        assert self.call(self.start, Trigger.Request()).success
+        self.wait(lambda: self.status.get('visual_locked_id') == 73 and self.guard['state'] == 'running'
+                  and np.max(abs(self.q-q_new)) > .005, 8, '自动跟随新 ID')
+        results.append('automatic_unlisted_id')
+        assert self.call(self.stop, Trigger.Request()).success
+        self.wait(lambda: self.status.get('visual_target_selectable'), 5, '停稳后允许切回棋盘格')
+        assert self.call(self.select_target, SelectVisualTarget.Request(target_type='chessboard', marker_id=-1)).success
+        self.wait(lambda: self.status.get('visual_target_type') == 'chessboard' and
+                  self.status.get('angle_deg') is not None, 8, '恢复棋盘格图像识别')
+        assert not self.status['active'] and self.guard['gate_closed']
+        q_board = self.q.copy()
+        self.set_pose([.018, 0., 0.], 3)
+        assert self.call(self.start, Trigger.Request()).success
+        self.wait(lambda: self.guard['state'] == 'running' and np.max(abs(self.q-q_board)) > .005,
+                  8, '重新开启并跟随棋盘格')
+        assert self.call(self.stop, Trigger.Request()).success
+        self.wait(lambda: self.status.get('visual_target_selectable'), 5, '最终停稳')
+        results.append('switch_back_and_track_chessboard')
+
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--sim-input', choices=('pose', 'image'), default='pose')
+    parser.add_argument('--aruco', action='store_true', help='验收 ArUco 与棋盘格在同一会话切换')
     parser.add_argument('--replay-start', type=Path, help='实机 tracking.jsonl，用模拟关节重放起步时的板中心与法线')
     args = parser.parse_args()
     if os.environ.get('ROS_DOMAIN_ID') != '91':
@@ -138,7 +222,8 @@ def main():
     # during boundary entry. All other limits remain the production limits.
     data = yaml.safe_load(DEFAULT.read_text())
     data.update(servo_config=cfg['servo_config'], board_config=cfg['board_config'])
-    data['workspace_max_m'][0] = float(home[0, 3]+.04)
+    if not args.aruco:
+        data['workspace_max_m'][0] = float(home[0, 3]+.04)
     directory = ROOT/'outputs/tasks/visual_servo'/f'ros_test_{time.time_ns()}'
     directory.mkdir(parents=True)
     recording = None
@@ -149,6 +234,7 @@ def main():
         servo = yaml.safe_load(Path(cfg['servo_config']).read_text())
         servo['control_config'] = load_config(cfg['servo_config'])['control_config']
         servo['initial_joints'] = start['planning_start_rad']
+        servo['simulation_joint_coordinates'] = 'nominal'
         home = matrix(model.pose(servo['initial_joints']))
         servo_path = directory/'servo.yaml'
         servo_path.write_text(yaml.safe_dump(servo))
@@ -189,6 +275,12 @@ def main():
             p.show = recording is not None
             p.owns = True
             p.set_pose([0., 0., 0.], 3)
+            if args.aruco:
+                p.wait(lambda: p.status.get('servo_ready') and p.start.service_is_ready() and
+                       p.count_subscribers('/piper_servo/arm_controller/joint_trajectory') == 1, 12, 'Servo 就绪')
+                p.check_aruco(results)
+                print('通过', ', '.join(results))
+                return
             if recording:
                 p.recording = (*recording, time.monotonic())
             p.wait(lambda: p.status.get('source_ok') and p.status.get('servo_ready')
@@ -213,7 +305,8 @@ def main():
             p.wait(lambda: p.guard.get('state') == 'running', 6, 'Guard 开门')
             generation = p.guard['stop_generation']
             if recording:
-                assert np.max(abs(q_start - servo['initial_joints'])) < .003
+                expected = simulated_joints(servo['initial_joints'], simulation_joint6_offset('piper_l'))
+                assert np.max(abs(q_start - expected)) < .003
                 p.wait(lambda: np.linalg.norm(model.pose(p.q)[:3]-home[:3, 3]) > .02, 8, '实测起点出发')
                 p.wait(lambda: time.monotonic() >= p.recording[2] + 12. and
                        p.status.get('position_error_mm', 999.) < 5 and p.status['active'] and
@@ -350,7 +443,7 @@ def main():
             print('通过', ', '.join(results))
         finally:
             (directory/'results.json').write_text(json.dumps(dict(passed=results, measurements=measurements, status=p.status,
-                guard=p.guard), ensure_ascii=False, indent=2))
+                guard=p.guard, servo_status=p.servo_status), ensure_ascii=False, indent=2))
             child.send_signal(signal.SIGINT)
             try:
                 child.wait(timeout=15)

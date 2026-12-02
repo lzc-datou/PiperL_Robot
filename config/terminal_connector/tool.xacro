@@ -1,0 +1,86 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="agx_arm">
+  <xacro:property name="terminal_config" value="$(find agx_arm_moveit)/config/terminal_connector" />
+  <xacro:property name="terminal_mount" value="${xacro.load_yaml(terminal_config + '/mount.yaml')}" />
+  <xacro:property name="terminal_meshes" value="package://agx_arm_moveit/config/terminal_connector/meshes" />
+  <xacro:property name="terminal_real_zero_deg"
+    value="${terminal_mount.real_joint6_zero_offset_deg if xacro.arg('d405_real_mount') == 'true' else 0.0}" />
+
+  <xacro:macro name="terminal_millimetre_mesh" params="mesh">
+    <geometry>
+      <mesh filename="${terminal_meshes}/${mesh}.stl" scale="0.001 0.001 0.001" />
+    </geometry>
+  </xacro:macro>
+
+  <joint name="terminal_connector_joint" type="fixed">
+    <parent link="link6" />
+    <child link="terminal_connector_link" />
+    <!-- The STEP project's connector +Y points out of the mounting face. -->
+    <origin xyz="0 0 0" rpy="${pi / 2} 0 ${radians(terminal_mount.flange_yaw_deg + terminal_real_zero_deg)}" />
+  </joint>
+  <link name="terminal_connector_link">
+    <visual>
+      <xacro:terminal_millimetre_mesh mesh="connector" />
+      <material name="terminal_connector_gray"><color rgba="0.36 0.41 0.46 1" /></material>
+    </visual>
+    <xacro:if value="$(arg terminal_connector_collision)">
+      <xacro:include filename="${terminal_config}/connector_collision.xacro" />
+    </xacro:if>
+  </link>
+
+  <xacro:if value="$(arg terminal_connector_collision)">
+    <joint name="terminal_mounting_plate_joint" type="fixed">
+      <parent link="terminal_connector_link" />
+      <child link="terminal_mounting_plate_link" />
+    </joint>
+    <link name="terminal_mounting_plate_link">
+      <!-- Both shapes are confined to axial y >= -0.4 mm in the connector frame. -->
+      <collision name="flange_plate">
+        <origin xyz="0 0.00405 0" rpy="${pi / 2} 0 0" />
+        <geometry><cylinder radius="0.0345" length="0.0089" /></geometry>
+      </collision>
+      <collision name="body_plate">
+        <origin xyz="0.009 0.00405 -0.0585" />
+        <geometry><box size="0.069 0.0089 0.094" /></geometry>
+      </collision>
+    </link>
+  </xacro:if>
+
+  <joint name="terminal_camera_plate_joint" type="fixed">
+    <parent link="terminal_connector_link" />
+    <child link="terminal_camera_plate_link" />
+    <!-- The rigid plate pose is taken from the supplied STEP assembly. -->
+    <origin xyz="0.129208170 0.051899137 -0.060" rpy="2.28115770 ${pi / 2} 0" />
+  </joint>
+  <link name="terminal_camera_plate_link">
+    <visual>
+      <xacro:terminal_millimetre_mesh mesh="camera_plate" />
+      <material name="terminal_plate_gray"><color rgba="0.49 0.54 0.60 1" /></material>
+    </visual>
+    <xacro:if value="$(arg terminal_connector_collision)">
+      <xacro:include filename="${terminal_config}/camera_plate_collision.xacro" />
+    </xacro:if>
+  </link>
+
+  <joint name="terminal_d405_joint" type="fixed">
+    <parent link="terminal_camera_plate_link" />
+    <child link="d405_housing_link" />
+    <!-- Rear M3 hole centers are at camera x = +/-10 mm. The front faces plate -Y. -->
+    <origin xyz="0 0 ${(-8 + terminal_mount.d405_slot_offset_mm) / 1000}" rpy="${pi / 2} 0 0" />
+  </joint>
+  <link name="d405_housing_link">
+    <visual>
+      <!-- The official mesh origin is on the front face, 23 mm from the rear. -->
+      <origin xyz="0 0 0.023" />
+      <xacro:terminal_millimetre_mesh mesh="d405" />
+      <material name="d405_aluminum"><color rgba="0.75 0.78 0.81 1" /></material>
+    </visual>
+    <xacro:if value="$(arg terminal_connector_collision)">
+      <collision name="d405_enclosure">
+        <!-- Include the manufacturer's dimensional tolerances. -->
+        <origin xyz="0 0 0.011575" />
+        <geometry><box size="0.0423 0.0423 0.02315" /></geometry>
+      </collision>
+    </xacro:if>
+  </link>
+</robot>

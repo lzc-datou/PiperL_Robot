@@ -1,8 +1,14 @@
-# PiPER-L 棋盘格定距位置跟踪与姿态容差控制
+# PiPER-L 视觉伺服定距跟踪与姿态容差控制
+
+## ArUco 输入与目标切换
+
+ArUco 与棋盘格共享 `CameraTarget` 到 TCP 目标的控制链。ArUco 源对齐 D405 彩色图像、内参与曝光元数据，使用亚像素角点和方形 IPPE PnP 求码心及外法线。近似重投影误差的候选优先选与同 ID 前一帧法线接近的解。独立的检测结果消息将 ID 与曝光绑定，数值检查和唯一发布者检查通过后才向目标处理器提交。
+
+视觉后端持有目标类型、指定 ID 和本次会话锁定 ID。选择服务只在跟踪关闭且 Guard 闭门、确认相应停止代次后接受切换。新会话以开启后的三帧确认锁定，锁定目标消失时仅用其已验证的最后目标续行。含重复锁定 ID 的帧触发保持。处理过的图像未见目标时才提交缺失曝光，图像断流不延长运动有效期。重新选码会清理前馈、IK 和固定目标。RViz 通过独立预览话题显示当前检测器的输出。
 
 2026-11-19 · 已实现的开发规格与验收标准 · 现有工程参考版本 `f1f52a8`
 
-实现和运行命令见[任务首页](README.md)。验收状态见[实测记录](../../../outputs/tasks/visual_servo/VALIDATION.md)。
+实现和运行命令见[任务首页](README.md)。验收命令见[重现验收](README.md#重现验收)，本机历史报告位于 `outputs/tasks/visual_servo/VALIDATION.md`。
 
 ## 1. 操作者应看到什么
 
@@ -28,7 +34,7 @@ PiPER-L 跟随手持棋盘中心移动，使图案中心位于 **TCP +Z 正前�
 | [运动学模型](../../../scripts/task/servo_tracking/core.py) 和 [Servo 后端](../../../scripts/task/servo_tracking/node.py) | `RobotModel.pose(q)` 给出 `base_link` 中的 `tcp_link`。后端用反馈 FK、带碰撞检查的 IK、目标版本和会话编号管理运动 | 视觉输入提交完整 TCP 候选位姿。复用现有验证、控制器、DLS 与 Guard |
 | [Servo 启动器](../../../scripts/task/servo_tracking/run.py)、[launch](../../../scripts/task/servo_tracking/task.launch.py) 和 [控制接口](../../../docs/Servo控制接口.md) | 后端当前由 RViz 交互目标驱动，经 MoveIt Servo 的 JointJog、官方 JTC、Guard 和驱动执行。启动器管理模式、锁、心跳和清理 | 在同一套执行栈内加入视觉目标来源，保留实机面板心跳、控制权互斥和停止路径 |
 
-**本机可供复核的标定结果。** `outputs/handeye/20261118_124304_059892_combined/` 内包含 `T_end_camera.json`、`session.json` 和 `REPORT.md`。报告给出的方向为 `tcp_link_T_handeye_d405_color_optical_frame`，平移单位为米。58 个样本全部参与拟合，两个固定板位置组的位置 RMS 散布分别为 9.88 mm 和 11.96 mm。独立绝对精度仍待测量。该目录属于本机运行输出，新克隆的仓库可能缺少这些文件。实机通过参数显式选择与当前支架、零 TCP 偏移和相机匹配的结果目录。缺文件时报告路径并保留只读预览能力。仿真用版本化测试外参，可在全新检出中运行。
+**本机可供复核的标定结果。** `scripts/tools/handeye_calibration/results/20261118_124304_059892_combined/` 内包含 `T_end_camera.json`、`session.json` 和 `REPORT.md`。报告给出的方向为 `tcp_link_T_handeye_d405_color_optical_frame`，平移单位为米。58 个样本全部参与拟合，两个固定板位置组的位置 RMS 散布分别为 9.88 mm 和 11.96 mm。独立绝对精度仍待测量。该目录属于本机运行输出，新克隆的仓库可能缺少这些文件。实机通过参数显式选择与当前支架、零 TCP 偏移和相机匹配的结果目录。缺文件时报告路径并保留只读预览能力。仿真用版本化测试外参，可在全新检出中运行。
 
 ## 3. 位姿几何与控制目标
 
@@ -57,9 +63,9 @@ PiPER-L 跟随手持棋盘中心移动，使图案中心位于 **TCP +Z 正前�
 
    用目标 TCP 反算，理想棋盘中心在工具系应为 `[0, 0, d]`。面板报告实测 TCP 到中心的直线距离、TCP 系横向偏移和实测 α。
 
-**工具外侧的轴向依据。** 此任务以 `piper_l`、`effector_type=none` 和零 TCP 偏移加载模型。MoveIt 的 `tcp_joint` 将 `tcp_link` 固定在法兰 `link6` 上，两者轴向一致。PiPER-L 的 `joint6` 原点相对 `link5` 位于 `(0, −0.091, 0) m`，绕 X 旋转约 +90°，因此 `link6` 的 +Z 指向从腕部到法兰的外侧。同型号的官方夹爪装配也沿法兰 +Z 将夹爪基座向外平移 4.5 mm。这里选定 `tcp_link` 自身的 **+Z**（蓝色轴）。[任务启动参数](../../../scripts/task/servo_tracking/task.launch.py) · [TCP 固定关节](../../../piperl_ws/src/agx_arm_ros/src/agx_arm_moveit/config/agx_arm.urdf.xacro) · [PiPER-L 裸臂 URDF](../../../piperl_ws/src/agx_arm_ros/src/agx_arm_description/agx_arm_urdf/piper_l/urdf/piper_l_description.urdf) · [官方夹爪装配](../../../piperl_ws/src/agx_arm_ros/src/agx_arm_description/agx_arm_urdf/piper_l/urdf/piper_l_with_gripper_description.xacro)
+**工具外侧的轴向依据。** 此任务使用 `piper_l` 和零 TCP 偏移，末端由伺服配置选择。MoveIt 的 `tcp_joint` 将 `tcp_link` 固定在法兰 `link6` 上，两者轴向一致。PiPER-L 的 `joint6` 原点相对 `link5` 位于 `(0, −0.091, 0) m`，绕 X 旋转约 +90°，因此 `link6` 的 +Z 指向从腕部到法兰的外侧。同型号的官方夹爪装配也沿法兰 +Z 将夹爪基座向外平移 4.5 mm。这里选定 `tcp_link` 自身的 **+Z**（蓝色轴）。[任务启动参数](../../../scripts/task/servo_tracking/task.launch.py) · [TCP 固定关节](../../../piperl_ws/src/agx_arm_ros/src/agx_arm_moveit/config/agx_arm.urdf.xacro) · [PiPER-L 裸臂 URDF](../../../piperl_ws/src/agx_arm_ros/src/agx_arm_description/agx_arm_urdf/piper_l/urdf/piper_l_description.urdf) · [官方夹爪装配](../../../piperl_ws/src/agx_arm_ros/src/agx_arm_description/agx_arm_urdf/piper_l/urdf/piper_l_with_gripper_description.xacro)
 
-**D405 的定距与工具轴的垂直度。** 本机联合标定的相机光轴在 TCP 系下约为 `[0.3222, −0.0155, 0.9466]`，距 TCP +Z 约 **18.82°**。所以镜头正对板面时，若外参与本机安装一致，TCP 的垂直偏差约为 18.82°，应进入姿态纠偏。反过来，当工具轴正对板面时，D405 应以约 18.82° 斜视棋盘，图案在画面内可以偏离主点。调试时分别观察这两种量，并复核 35 cm 附近整板可见。[本机联合标定报告](../../../outputs/handeye/20261118_124304_059892_combined/REPORT.md)
+**D405 的定距与工具轴的垂直度。** 本机联合标定的相机光轴在 TCP 系下约为 `[0.3222, −0.0155, 0.9466]`，距 TCP +Z 约 **18.82°**。所以镜头正对板面时，若外参与本机安装一致，TCP 的垂直偏差约为 18.82°，应进入姿态纠偏。反过来，当工具轴正对板面时，D405 应以约 18.82° 斜视棋盘，图案在画面内可以偏离主点。调试时分别观察这两种量，并复核 35 cm 附近整板可见。[本机联合标定报告](../../../scripts/tools/handeye_calibration/results/20261118_124304_059892_combined/REPORT.md)
 
 ## 4. 数据、控制状态与接入方式
 
@@ -140,7 +146,7 @@ flowchart TD
 ```bash
 bash scripts/piperl/run.sh python scripts/task/visual_servo/run.py --mode observe
 bash scripts/piperl/run.sh python scripts/task/visual_servo/run.py --mode sim
-bash scripts/piperl/run.sh python scripts/task/visual_servo/run.py --mode real --handeye-dir outputs/handeye/20261118_124304_059892_combined
+bash scripts/piperl/run.sh python scripts/task/visual_servo/run.py --mode real --handeye-dir scripts/tools/handeye_calibration/results/20261118_124304_059892_combined
 ```
 
 `observe` 仅观察，建议默认接入现有相机检测流，现成启动命令见[任务首页](../../../scripts/task/visual_servo/README.md)。`sim` 默认使用合成观测和测试外参，按场景脚本移动棋盘。实机模式 `real` 仅接受现场相机和官方实测反馈，启动后仍停在预览。从项目入口继承 ROS Domain，沿用原 Servo 的进程锁、CAN 互斥和停止清理。已有明确归属的相机、检测进程可复用。检测到同名位姿话题有多个发布者时，报告冲突并停留在预览。任务不自动使能机械臂。

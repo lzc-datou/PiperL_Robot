@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="agx_arm">
+  <xacro:arg name="mount_d405_connector" default="false" />
+  <xacro:arg name="terminal_connector_collision" default="true" />
+  <xacro:arg name="d405_real_mount" default="false" />
+  <xacro:include filename="$(find agx_arm_moveit)/config/upstream_agx_arm.urdf.xacro" />
+  <xacro:if value="$(arg mount_d405_connector)">
+    <xacro:include filename="$(find agx_arm_moveit)/config/terminal_connector/tool.xacro" />
+  </xacro:if>
+</robot>

@@ -1,6 +1,8 @@
 # 多点虚拟演示：A → B → C → D；仅规划回放，不用于实机。
 version: 1
 settings:
+  # effector_type: d405_connector
+  effector_type: none
   frame_id: base_link
   tcp_link: tcp_link
   group: arm

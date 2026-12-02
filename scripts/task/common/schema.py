@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import yaml
 from .pose import orientation_error_rad, quaternion_from_rpy_deg
+from scripts.piperl.robot_model import PASSIVE_EFFECTORS
 
 JOINTS = [f'joint{i}' for i in range(1, 7)]
 # Covers the combined rounding of a copied monitor point (6 quaternion and 4 RPY decimals).
@@ -82,7 +83,9 @@ def validate_config(document):
     if type(data.get('version', 1)) is not int or data.get('version', 1) != 1:
         raise ValueError('Only task version 1 is supported')
     settings = deepcopy(DEFAULTS)
-    settings.update(mapping(data.get('settings', {}), 'settings', DEFAULTS))
+    settings.update(mapping(data.get('settings', {}), 'settings', (*DEFAULTS, 'effector_type')))
+    if settings.get('effector_type') not in (None, *PASSIVE_EFFECTORS):
+        raise ValueError('settings.effector_type must be none or d405_connector')
     for field in ('frame_id', 'tcp_link', 'group'):
         if not isinstance(settings[field], str) or not settings[field].strip():
             raise ValueError(f'{field} must be nonempty')

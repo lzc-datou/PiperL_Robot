@@ -1,5 +1,6 @@
 version: 1
 settings:
+  effector_type: none
   frame_id: base_link
   tcp_link: tcp_link
   group: arm

@@ -1,4 +1,5 @@
 """Directional joint braking bounds without ROS, SDK, or hardware access."""
+from collections import deque
 import math
 import unittest
 
@@ -64,6 +65,48 @@ class GamepadJointBoundaryTests(unittest.TestCase):
         result, scale = self.limit((2., 0., 0., 0., 0., 0.), (1., .5, 0., -.3, 0., 0.))
         self.assertEqual(tuple(result), (0.,)*6)
         self.assertEqual(scale, 0.)
+
+    def test_queued_braking_allows_retreat_with_feedback_behind_the_tail(self):
+        lower, upper = (-math.radians(170),)*6, (math.radians(170),)*6
+        for direction in (-1, 1):
+            with self.subTest(direction=direction):
+                actual = (0.,)*5 + (math.radians(direction * 165.057),)
+                tail = (0.,)*5 + (math.radians(direction * 168.5),)
+                tail_velocity = (0.,)*5 + (math.radians(direction * 12),)
+                outward = (0.,)*5 + (direction * .65,)
+                queued = tail, tail_velocity, .03
+                _, measured_only = limit_joint_velocity(actual, outward, lower, upper, 1.5)
+                stopped, scale = limit_joint_velocity(actual, outward, lower, upper, 1.5, queued=queued)
+                self.assertGreater(measured_only, 0.)
+                self.assertEqual((stopped, scale), ((0.,)*6, 0.))
+                inward = tuple(-v for v in outward)
+                self.assertEqual(limit_joint_velocity(actual, inward, lower, upper, 1.5, queued=queued),
+                                 (inward, 1.))
+
+    def test_delayed_measurements_leave_room_for_acceleration_limited_servo(self):
+        lower, upper = (-math.radians(170),)*6, (math.radians(170),)*6
+        acceleration, tick, margin = 1.5, .01, .015
+        zero = (0.,)*5
+
+        def approach(use_tail):
+            position, speed = math.radians(145), 0.
+            feedback = deque([position]*25, maxlen=25)
+            peak = position
+            for _ in range(400):
+                queued = (zero+(position,), zero+(speed,), .03) if use_tail else None
+                request, _ = limit_joint_velocity(zero+(feedback[0],), zero+(.945,), lower, upper,
+                                                  acceleration, margin, queued=queued)
+                target = request[-1]
+                if position + target*tick >= upper[-1] - margin:
+                    target = 0.
+                speed += min(acceleration*tick, max(-acceleration*tick, target-speed))
+                position += speed*tick
+                feedback.append(position)
+                peak = max(peak, position)
+            return peak
+
+        self.assertGreater(approach(False), upper[-1])
+        self.assertTrue(math.radians(169) < approach(True) <= upper[-1])
 
     def test_no_input_has_no_history_or_artificial_motion(self):
         result, scale = self.limit((2., -2., 0., 0., 0., 0.), (0.,)*6)

@@ -11,6 +11,7 @@ import time
 
 ROOT=Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path: sys.path.insert(0,str(ROOT))
+from scripts.piperl.robot_model import PASSIVE_EFFECTORS
 from scripts.tools.gamepad_control.settings import load_tool_config, load_input_profile, TOOL_CONFIG_PATH
 from scripts.tools.gamepad_control.input_adapter import EvdevInput, TRANSPORT_BUSES
 
@@ -117,6 +118,8 @@ def _run_stack(args,parser):
         f'gamepad_link_verified:={str(args.verified_link).lower()}',
         f'gamepad_mapping_verified:={str(args.verified_mapping).lower()}',
         f'gamepad_config:={config_path}']
+    if effector := getattr(args, 'effector_type', None):
+        command.append(f'effector_type:={effector}')
     # An omitted device uses the launch file's default/automatic selection.
     # ROS 2 rejects an explicitly empty CLI argument such as gamepad_device:=.
     if args.device:
@@ -150,6 +153,7 @@ def _run_stack(args,parser):
 def main():
     parser=argparse.ArgumentParser(description='PiPER-L 手柄控制：单轴与基座坐标系笛卡尔速度点动')
     parser.add_argument('--mode',choices=('demo','input','sim','real'),default='demo')
+    parser.add_argument('--effector-type', choices=PASSIVE_EFFECTORS, help='覆盖仿真或实机使用的末端类型')
     parser.add_argument('--device',help='bluetooth 自动查找蓝牙手柄，usb 自动查找 USB 手柄；也可指定 /dev/input/eventN 或 by-id 路径')
     parser.add_argument('--list-devices', action='store_true', help='列出可读的兼容手柄设备并退出，不打开窗口或启动 ROS')
     parser.add_argument('--input-source',choices=('fixture','evdev'),default=None,help='sim 默认使用标记为 fixture 的虚拟中立输入')

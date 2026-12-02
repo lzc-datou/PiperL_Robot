@@ -1,4 +1,4 @@
-"""Chessboard target source for the project's Servo, MoveIt IK and independent Guard."""
+"""Camera target tracking with the project's Servo, MoveIt IK and independent Guard."""
 import json
 from pathlib import Path
 import time
@@ -7,8 +7,10 @@ import numpy as np
 from geometry_msgs.msg import Point, PoseStamped
 from moveit_msgs.msg import MoveItErrorCodes
 from moveit_msgs.srv import GetStateValidity
-from piper_servo_tracking.srv import VisionMotion
-from sensor_msgs.msg import CameraInfo, JointState
+from piper_servo_tracking.msg import ArucoFrame
+from piper_servo_tracking.srv import SelectVisualTarget, VisionMotion
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import CameraInfo, Image, JointState
 from std_msgs.msg import Float64, Header
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -17,6 +19,7 @@ from servo_tracking.core import JOINTS, capped, damped_joint_velocity, joint_spe
 from servo_tracking.node import Backend, main, pose_message
 from scripts.tools.gamepad_control.motion import braking_speed, limit_joint_velocity
 from scripts.tools.handeye_calibration.chessboard import PROJECTION_QOS
+from .aruco import AUTO_ID, FRAME_TOPIC, PREVIEW_TOPIC, ArucoSelection, aruco_settings, camera_target
 from .geometry import (TargetGeometry, WristReach, calibration, joint_boundary, matrix, nearby_poses, pose7,
                        settings, workspace_reason, smooth_center, stabilize_goal, POSE_TOPIC, SIM_TOPIC)
 from .observation import CenterVelocity, Observations, position_feedforward, stamp_seconds
@@ -38,6 +41,7 @@ GUARD_PREPARING = ('pausing', 'syncing', 'resetting', 'prepared')
 
 class VisualBackend(Backend):
     visual_mode = True
+    target_type = 'chessboard'
 
     def __init__(self):
         super().__init__()
@@ -51,7 +55,13 @@ class VisualBackend(Backend):
         self.center_velocity = CenterVelocity(self.visual)
         self.feedforward_samples = {}
         self.linear_feedforward = np.zeros(3)
-        self.topic = SIM_TOPIC if self.mode == 'sim' else POSE_TOPIC
+        self.aruco_options = aruco_settings(self.visual, sim=self.mode == 'sim')
+        self.aruco_selection = ArucoSelection(self.visual['max_age_s'])
+        self.aruco_ids = []
+        self.aruco_stamp = 0.
+        self.guard_received = 0.
+        self.selection_stop_generation = 0
+        self.source_subscriptions = []
         self.view = None
         self.view_source_ok = False
         self.view_margin = None
@@ -99,21 +109,95 @@ class VisualBackend(Backend):
         self.vision_gate = self.create_client(VisionMotion, 'guard/vision_motion')
         self.validity = self.create_client(GetStateValidity, 'check_state_validity')
         self.markers = self.create_publisher(MarkerArray, 'vision/markers', 1)
+        self.preview = self.create_publisher(Image, PREVIEW_TOPIC, qos_profile_sensor_data)
+        self.subscribe_source()
         self.log_dir = Path(self.declare_parameter('visual_log_dir', '').value)
         self.log_dir.mkdir(parents=True, exist_ok=True)
         (self.log_dir/'configuration.json').write_text(json.dumps(dict(
             visual=self.visual, extrinsic=metadata, frame=frame, mode=self.mode,
             tcp_offset=self.config['tcp_offset'], topic=self.topic), ensure_ascii=False, indent=2))
         self.log = (self.log_dir/'tracking.jsonl').open('a', buffering=1)
-        self.create_subscription(PoseStamped, self.topic, self.on_board, 1)
-        self.create_subscription(Header, self.topic + '/not_visible', self.on_miss, 1)
-        self.create_subscription(CameraInfo, self.topic + '/camera_info', self.on_camera_info, PROJECTION_QOS)
+        self.create_service(SelectVisualTarget, 'vision/select_target', self.select_visual_target)
         self.create_subscription(JointState, 'guard/trajectory_tail', self.on_accepted_trajectory, 1)
         self.create_timer(.05, self.check_source)
         self.create_timer(.1, self.diagnostics)
 
     def clock_s(self):
         return self.get_clock().now().nanoseconds * 1e-9
+
+    def subscribe_source(self):
+        for subscription in self.source_subscriptions:
+            self.destroy_subscription(subscription)
+        if self.target_type == 'aruco':
+            self.topic = FRAME_TOPIC
+            preview_topic = FRAME_TOPIC + '/preview'
+            self.source_subscriptions = [self.create_subscription(ArucoFrame, self.topic, self.on_aruco_frame, 1)]
+        else:
+            self.topic = SIM_TOPIC if self.mode == 'sim' else POSE_TOPIC
+            preview_topic = '/piper_servo/sim/result' if self.mode == 'sim' else '/handeye/chessboard/result'
+            self.source_subscriptions = [
+                self.create_subscription(PoseStamped, self.topic, self.on_board, 1),
+                self.create_subscription(Header, self.topic + '/not_visible', self.on_board_miss, 1)]
+        self.source_subscriptions.extend([
+            self.create_subscription(CameraInfo, self.topic + '/camera_info', self.on_camera_info, PROJECTION_QOS),
+            self.create_subscription(Image, preview_topic, self.on_preview, qos_profile_sensor_data)])
+
+    def on_preview(self, image):
+        if stamp_seconds(image) > self.start_after and image.header.frame_id == self.inputs.frame:
+            self.preview.publish(image)
+
+    def can_select_target(self):
+        guard = self.guard_info
+        generation = guard.get('stop_generation', -1)
+        return (not self.active and self.guard_state == 'idle' and guard.get('gate_closed')
+                and time.monotonic()-self.guard_received < .5
+                and generation >= self.selection_stop_generation
+                and (generation == 0 or guard.get('stop_confirmed')))
+
+    def clear_visual_target(self):
+        self.revoke_visual_command()
+        self.inputs.pending = self.inputs.last_delayed = None
+        self.inputs.last_input = 0.
+        self.start_after = self.clock_s()
+        self.miss_stamp = self.miss_received = self.stamp = self.received = self.gap = 0.
+        self.target = self.goal = self.raw_goal = self.preview_q = None
+        self.geometry.reset()
+        self.frozen_revision = None
+        self.frozen_progress.reset()
+        self.aruco_selection.reset()
+        self.aruco_ids, self.aruco_stamp = [], 0.
+
+    def select_visual_target(self, request, response):
+        kind, marker_id = request.target_type, request.marker_id
+        if not self.can_select_target():
+            response.message = '请停止跟踪并等待 Guard 确认停稳'
+        elif kind not in ('chessboard', 'aruco') or (kind == 'chessboard' and marker_id != AUTO_ID):
+            response.message = '视觉目标类型或编号无效'
+        elif kind == 'aruco' and not self.aruco_options[0]:
+            response.message = '请填写视觉任务配置的 aruco.dictionary'
+        elif kind == 'aruco' and not AUTO_ID <= marker_id < self.aruco_options[1]:
+            response.message = 'ID 超出当前 ArUco 字典范围'
+        else:
+            self.clear_visual_target()
+            self.aruco_selection.requested = marker_id
+            if kind != self.target_type:
+                self.target_type = kind
+                self.board_gid, self.view = None, None
+                self.source_ok = self.view_source_ok = self.miss_source_ok = False
+                self.subscribe_source()
+                self.preview.publish(Image(height=1, width=1, encoding='bgr8', step=3, data=bytes(3)))
+            self.reachability = self.reason = '等待新目标'
+            self.input_reason = ''
+            response.success, response.message = True, '已切换视觉目标'
+            self.event('visual_target_selected', response.message)
+        return response
+
+    def target_text(self, message):
+        return message.replace('棋盘', 'ArUco 码').replace('丢板', '丢码') if self.target_type == 'aruco' else message
+
+    def on_board_miss(self, header):
+        if self.target_type == 'chessboard':
+            self.on_miss(header)
 
     def check_source(self):
         board = self.get_publishers_info_by_topic(self.topic)
@@ -122,7 +206,8 @@ class VisualBackend(Backend):
             reason = f'棋盘来源异常，位姿发布者 {len(board)} 个，期望 1 个'
         elif self.mode == 'real':
             joints = self.get_publishers_info_by_topic('/piper_servo/feedback/joint_states')
-            if board[0].node_name != 'handeye_chessboard':
+            expected = 'visual_aruco' if self.target_type == 'aruco' else 'handeye_chessboard'
+            if board[0].node_name != expected:
                 reason = '棋盘来源异常，发布节点为 '+board[0].node_name
             elif len(joints) != 1 or joints[0].node_name != 'agx_arm_ctrl_single_node':
                 reason = '关节反馈来源异常，等待唯一的实机驱动'
@@ -135,9 +220,12 @@ class VisualBackend(Backend):
         self.miss_source_ok = False
         self.view_source_ok = False
         if self.source_ok:
-            missing = self.get_publishers_info_by_topic(self.topic + '/not_visible')
-            self.miss_source_ok = (len(missing) == 1 and missing[0].node_name == board[0].node_name
-                                   and missing[0].node_namespace == board[0].node_namespace)
+            if self.target_type == 'aruco':
+                self.miss_source_ok = True  # Each processed frame carries both hits and misses.
+            else:
+                missing = self.get_publishers_info_by_topic(self.topic + '/not_visible')
+                self.miss_source_ok = (len(missing) == 1 and missing[0].node_name == board[0].node_name
+                                       and missing[0].node_namespace == board[0].node_namespace)
             projection = self.get_publishers_info_by_topic(self.topic + '/camera_info')
             self.view_source_ok = (len(projection) == 1 and projection[0].node_name == board[0].node_name
                                    and projection[0].node_namespace == board[0].node_namespace)
@@ -311,7 +399,7 @@ class VisualBackend(Backend):
         self.queued_joint_motion = q, velocity, stamp, time.monotonic()
 
     def on_board(self, msg):
-        if not self.source_ok:
+        if self.target_type != 'chessboard' or not self.source_ok:
             return
         stamp = msg.header.stamp.sec + msg.header.stamp.nanosec*1e-9
         if stamp <= max(self.miss_stamp, self.start_after):
@@ -325,6 +413,43 @@ class VisualBackend(Backend):
             self.input_reason = str(exc)
             self.retreat = 0
             if self.frozen_revision is not None:
+                self.enter_boundary(DELAY_HOLD)
+
+    def on_aruco_frame(self, msg):
+        stamp, now = stamp_seconds(msg), self.clock_s()
+        if (self.target_type != 'aruco' or not self.source_ok or msg.dictionary != self.aruco_options[0]
+                or msg.header.frame_id != self.inputs.frame or stamp <= max(self.aruco_stamp, self.start_after)
+                or not 0 <= now-stamp <= self.visual['max_age_s']):
+            return
+        self.aruco_stamp = stamp
+        self.aruco_ids = sorted(set(msg.detected_ids))
+        if not self.active:
+            return
+        self.check_previous_observation()
+        if not self.active:
+            return
+        markers = {m.id: m for m in msg.markers if msg.detected_ids.count(m.id) == 1
+                   and 0 <= m.id < self.aruco_options[1]}
+        chosen = self.aruco_selection.choose(markers, stamp)
+        locked = self.aruco_selection.locked
+        if locked is None:
+            return
+        if chosen is None and locked not in self.aruco_ids:
+            self.on_miss(msg.header)
+            return
+        try:
+            if chosen is None:
+                if msg.detected_ids.count(locked) > 1:
+                    raise ValueError(f'ArUco ID {locked} 重复，等待唯一目标')
+                raise ValueError(f'ArUco ID {locked} 位姿无效')
+            target = camera_target(chosen)
+            self.inputs.receive_target(msg.header.frame_id, stamp, target, now, time.monotonic())
+            self.consume()
+        except ValueError as exc:
+            self.input_reason = str(exc)
+            self.retreat = 0
+            self.inputs.pending = None
+            if self.frozen_revision is not None or (self.goal is not None and msg.detected_ids.count(locked) > 1):
                 self.enter_boundary(DELAY_HOLD)
 
     def check_previous_observation(self):
@@ -477,6 +602,8 @@ class VisualBackend(Backend):
             response.success, response.message = False, issue
             self.event('start_rejected', issue)
             return response
+        if self.target_type == 'aruco':
+            self.clear_visual_target()
         if not self.fresh():
             # An empty-screen start must never execute the preceding preview.
             self.revoke_visual_command()
@@ -512,6 +639,11 @@ class VisualBackend(Backend):
         self.request_motion(True)
 
     def stop_tracking(self, reason):
+        if hasattr(self, 'aruco_selection'):
+            self.aruco_selection.reset()
+            if self.guard_info and self.gate.service_is_ready():
+                self.selection_stop_generation = max(
+                    self.selection_stop_generation, self.guard_info.get('stop_generation', 0)+1)
         self.frozen_revision = None
         self.frozen_progress.reset()
         self.brake_sample = None
@@ -546,7 +678,10 @@ class VisualBackend(Backend):
             step.update(position_error_mm=float(np.linalg.norm(dp)*1000.),
                         orientation_error_deg=float(np.rad2deg(np.linalg.norm(dr))),
                         joint_constraint_scale=self.joint_constraint_scale)
+        reason = self.target_text(reason)
+        target_id = self.aruco_selection.locked if self.target_type == 'aruco' else None
         self.log.write(json.dumps(dict(event=event, reason=reason, stamp=now,
+            visual_target_type=self.target_type, visual_locked_id=target_id,
             source_stamp=self.stamp, age_s=now-self.stamp if self.stamp else None,
             receive_age_s=time.monotonic()-self.received if self.received else None,
             input_detail=self.input_reason, source_ok=self.source_ok, bracket_s=self.gap,
@@ -587,6 +722,7 @@ class VisualBackend(Backend):
 
     def on_guard(self, msg):
         data = json.loads(msg.data)
+        self.guard_received = time.monotonic()
         previous = self.guard_state
         if data['state'] != previous or data.get('stop_generation') != self.guard_info.get('stop_generation'):
             self.queued_joint_motion = None
@@ -1469,7 +1605,8 @@ class VisualBackend(Backend):
             if g.alpha is not None:
                 detail += f' | 垂直偏差 {g.alpha:.1f}°（容差 {tolerance:g}°）'
             detail += f' | TCP 距离 {np.linalg.norm(tcp_center)*100:.1f} cm，横偏 {np.linalg.norm(tcp_center[:2])*1000:.1f} mm'
-        return dict(state=detail, servo_ready=self.switched and self.ik.service_is_ready() and self.gate.service_is_ready(),
+        status = dict(state=self.target_text(detail),
+            servo_ready=self.switched and self.ik.service_is_ready() and self.gate.service_is_ready(),
             visual_branch=LABEL[g.correcting] if g is not None else None,
             angle_deg=g.alpha if visible else None,
             boundary='' if self.boundary in VISION_HOLDS else self.boundary,
@@ -1489,7 +1626,16 @@ class VisualBackend(Backend):
             view_margin_px=self.view_margin if visible else None,
             view_limited=self.view_limited and visible,
             tcp_center_m=tcp_center.tolist() if tcp_center is not None else None, source_ok=self.source_ok,
-            camera_center_m=g.camera_center.tolist() if g else None, input_detail=input_detail)
+            camera_center_m=g.camera_center.tolist() if g else None, input_detail=self.target_text(input_detail))
+        if hasattr(self, 'aruco_selection'):
+            name, count, _, _, _ = self.aruco_options
+            status.update(visual_target_type=self.target_type, visual_target_selectable=bool(self.can_select_target()),
+                          visual_aruco_dictionary=name, visual_aruco_count=count,
+                          visual_requested_id=self.aruco_selection.requested,
+                          visual_locked_id=self.aruco_selection.locked,
+                          visual_detected_ids=(self.aruco_ids if self.clock_s()-self.aruco_stamp <= self.visual['max_age_s']
+                                               else []))
+        return status
 
     def diagnostics(self):
         status = self.visual_status()

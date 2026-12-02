@@ -1,5 +1,7 @@
 version: 1
 settings:
+  # effector_type: d405_connector
+  effector_type: none
   frame_id: base_link
   tcp_link: tcp_link
   group: arm

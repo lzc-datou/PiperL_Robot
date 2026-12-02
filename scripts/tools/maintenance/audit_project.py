@@ -10,6 +10,10 @@ from urllib.parse import unquote, urlsplit
 
 
 EXCLUDED = {"external", ".deps", ".venv", "piperl_ws", "outputs", ".git"}
+LOCAL_CALIBRATION_RESULTS = {
+    Path("scripts/tools/tcp_calibration/results"),
+    Path("scripts/tools/handeye_calibration/results"),
+}
 LINK_START = re.compile(r"!?\[[^\]\n]*\]\(")
 REFERENCE = re.compile(r"^ {0,3}\[[^\]\n]+\]:\s*(.+)$")
 OUTPUT_PATH = re.compile(r"(?<![\w-])outputs[/\\]")
@@ -33,7 +37,10 @@ def markdown_files(root):
         if not directory.is_dir():
             continue
         for current, directories, files in os.walk(directory):
-            directories[:] = sorted(d for d in directories if d not in EXCLUDED)
+            directories[:] = sorted(
+                d for d in directories if d not in EXCLUDED
+                and (Path(current) / d).relative_to(root) not in LOCAL_CALIBRATION_RESULTS
+            )
             for filename in sorted(files):
                 if filename.lower().endswith(".md"):
                     yield Path(current) / filename

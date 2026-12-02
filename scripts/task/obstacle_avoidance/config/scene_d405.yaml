@@ -1,0 +1,13 @@
+# Virtual obstacles for the A–I demo with d405_connector installed.
+enabled: true
+objects:
+  - id: box_near_bc
+    shape: box
+    frame_id: base_link
+    position_m: [0.1978, -0.2859, 0.3628]
+    dimensions_m: [0.045, 0.045, 0.08]
+  - id: box_near_hi
+    shape: box
+    frame_id: base_link
+    position_m: [0.0688, 0.1954, 0.25]
+    dimensions_m: [0.045, 0.045, 0.08]

@@ -11,7 +11,7 @@ from rclpy.qos import QoSProfile, DurabilityPolicy
 from rclpy.time import Time
 from sensor_msgs.msg import JointState
 from diagnostic_msgs.msg import DiagnosticArray
-from std_msgs.msg import String, Float64
+from std_msgs.msg import String, Float64, UInt64
 from piper_servo_tracking.msg import GamepadInput
 from std_srvs.srv import SetBool, Empty, Trigger
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
@@ -19,7 +19,8 @@ from moveit_msgs.msg import ServoStatus
 from action_msgs.msg import GoalStatusArray
 from action_msgs.srv import CancelGoal
 from .core import JOINTS, FreshJoints, RobotModel, load_config, validate_trajectory, validate_arm_mode, joint_speed_limits, HARDWARE_JOINT_SPEED_LIMITS
-from .joint_motion import JointMotion, JOINT_STATES, JOINT_FORWARD_STATES, HomeCanceled
+from .joint_motion import (JointMotion, JOINT_STATES, JOINT_FORWARD_STATES, HomeCanceled,
+                           CALIBRATION_RETURN, CALIBRATION_RETURN_LEASE_S, GAMEPAD_JOINT_PURPOSES)
 from .stop_observer import StopObserver
 
 
@@ -47,6 +48,8 @@ class Guard(Node):
         self.declare_parameter('robot_description', '')
         self.declare_parameter('mode', 'sim')
         self.visual_mode = self.declare_parameter('visual_mode', False).value
+        self.visit_mode = self.declare_parameter('visit_mode', False).value
+        self.visit_preview = self.declare_parameter('visit_preview', False).value
         self.declare_parameter('gamepad_mode', False)
         self.declare_parameter('gamepad_input_timeout_s', .20)
         self.declare_parameter('gamepad_gui_timeout_s', .30)
@@ -103,7 +106,8 @@ class Guard(Node):
         self.last_forwarded_time = 0.
         self.action_active = False
         self.output = self.create_publisher(JointTrajectory, 'arm_controller/joint_trajectory', 1)
-        self.trajectory_tail = self.create_publisher(JointState, 'guard/trajectory_tail', 1) if self.visual_mode else None
+        self.trajectory_tail = (self.create_publisher(JointState, 'guard/trajectory_tail', 1)
+                                if self.visual_mode or self.gamepad_mode else None)
         self.servo_joint_states = (self.create_publisher(JointState, 'guard/servo_joint_states', 1)
                                    if self.visual_mode and self.real else None)
         # Only this watchdog forwards the mock controller's result to the official driver.
@@ -114,8 +118,10 @@ class Guard(Node):
         self.create_subscription(JointTrajectory, 'servo/trajectory', self.on_trajectory, 1)
         self.create_subscription(Float64, 'backend/heartbeat', self.on_heartbeat, 1)
         if self.gamepad_mode:
+            self.calibration_return_lease = (0, 0.)
             self.create_subscription(GamepadInput, 'gamepad/input', self.on_gamepad_input, 10)
             self.create_subscription(Float64, 'gamepad/ui_heartbeat', self.on_gamepad_ui_heartbeat, 1)
+            self.create_subscription(UInt64, 'gamepad/calibration_return_heartbeat', self.on_calibration_return_heartbeat, 1)
         self.create_subscription(ServoStatus, 'servo_node/status', self.on_servo, 1)
         self.cancel_action = self.create_client(CancelGoal, 'arm_controller/follow_joint_trajectory/_action/cancel_goal')
         self.create_subscription(GoalStatusArray, 'arm_controller/follow_joint_trajectory/_action/status',
@@ -143,6 +149,15 @@ class Guard(Node):
     def on_gamepad_ui_heartbeat(self, msg):
         if 0 <= time.time()-msg.data < self.gamepad_gui_timeout:
             self.gui_heartbeat = time.monotonic()
+
+    def on_calibration_return_heartbeat(self, msg):
+        if msg.data:
+            self.calibration_return_lease = (int(msg.data), time.monotonic())
+
+    def calibration_return_authority(self, request_id):
+        owner, stamp = self.calibration_return_lease
+        if not request_id or request_id != owner or time.monotonic()-stamp > CALIBRATION_RETURN_LEASE_S:
+            raise HomeCanceled('标定窗口回位许可已撤销')
 
     def on_gamepad_input(self, msg):
         now = time.monotonic()
@@ -173,14 +188,18 @@ class Guard(Node):
                 raise ValueError('该连接方式/轴映射尚未通过实机验证')
             self.gamepad_sequence = int(msg.sequence)
             self.gamepad_input, self.gamepad_received, self.gamepad_error = msg, now, ''
-            if self.state in JOINT_STATES and self.joint.purpose == 'home':
+            if self.state in JOINT_STATES and self.joint.purpose in GAMEPAD_JOINT_PURPOSES:
+                calibration = self.joint.purpose == CALIBRATION_RETURN
+                stick_active = any(msg.dpad) or any(abs(v) > self.gamepad_deadzone for v in msg.axes)
+                buttons_changed = (msg.lb or msg.home) if calibration else (not msg.lb or not msg.home)
                 if msg.b:
                     self.stop('手柄 B 停止锁定', fault=True)
-                elif (not msg.lb or not msg.home or any(msg.dpad) or
-                      any(abs(v) > self.gamepad_deadzone for v in msg.axes)):
+                elif stick_active or buttons_changed:
                     # Revoke in the input callback, before a queued planner or
                     # gate-open reply can advance this action's epoch.
-                    self.stop('回零已取消；松开 LB/Y 并回中后重新操作',
+                    reason = ('检测到手柄操作，已取消标定回位' if calibration else
+                              '回零已取消，松开 LB/Y 并回中后重新操作')
+                    self.stop(reason,
                               paused=True, pause_cause='gamepad_home_canceled')
         except (ValueError, TypeError) as exc:
             self.gamepad_input = None
@@ -189,7 +208,7 @@ class Guard(Node):
             if self.state in ACTIVE_STATES:
                 self.stop(self.gamepad_error, fault=True)
 
-    def gamepad_authority(self, require_lb=True, require_home=False):
+    def gamepad_authority(self, require_lb=True, require_home=False, calibration_return_id=None):
         if not self.gamepad_mode:
             return
         msg = self.gamepad_input
@@ -201,16 +220,23 @@ class Guard(Node):
         if time.monotonic()-self.gui_heartbeat > self.gamepad_gui_timeout:
             raise ValueError('Qt 界面心跳超时')
         joint = getattr(self, 'joint', None)
-        homing = (joint is not None and self.state in JOINT_STATES and joint.purpose == 'home')
-        if require_lb and (not msg.lb or msg.b):
-            if (require_home or homing) and not msg.b:
-                raise HomeCanceled('LB 已松开，回零许可撤销')
-            raise ValueError('LB 持续许可已撤销或 B 已停止')
-        if require_home or homing:
-            if not msg.home:
-                raise HomeCanceled('Y 已松开，回零许可撤销')
-            if any(abs(v) > self.gamepad_deadzone for v in msg.axes) or any(msg.dpad):
-                raise HomeCanceled('回零期间摇杆或方向键偏转，回零许可撤销')
+        purpose = joint.purpose if joint is not None and self.state in JOINT_STATES else ''
+        if msg.b:
+            raise ValueError('手柄 B 停止锁定')
+        if purpose == CALIBRATION_RETURN:
+            calibration_return_id = joint.target_revision
+        if calibration_return_id is not None:
+            self.calibration_return_authority(calibration_return_id)
+            if msg.lb or msg.home or any(msg.dpad) or any(abs(v) > self.gamepad_deadzone for v in msg.axes):
+                raise HomeCanceled('检测到手柄操作，已取消标定回位')
+        else:
+            homing = require_home or purpose == 'home'
+            if require_lb and not msg.lb:
+                if homing:
+                    raise HomeCanceled('LB 已松开，回零许可撤销')
+                raise ValueError('LB 持续许可已撤销')
+            if homing and (not msg.home or any(abs(v) > self.gamepad_deadzone for v in msg.axes) or any(msg.dpad)):
+                raise HomeCanceled('Y 已松开或输入未回中，回零许可撤销')
         if self.count_publishers('gamepad/input') != 1:
             raise ValueError('检测到多个手柄输入来源')
 
@@ -257,9 +283,15 @@ class Guard(Node):
         self.diagnostics[kind] = (time.monotonic(), msg)
 
     def health(self):
-        q = self.feedback.get(self.config['feedback_timeout'])
-        self.model.check_feedback(q, zero_tolerance=(
-            self.config.get('zero_feedback_tolerance', 0.) if self.real else 0.))
+        try:
+            q = self.feedback.get(self.config['feedback_timeout'])
+            self.model.check_feedback(q, zero_tolerance=(
+                self.config.get('zero_feedback_tolerance', 0.) if self.real else 0.))
+        except ValueError as exc:
+            if getattr(self, 'gamepad_mode', False):
+                source = '实测反馈' if self.real else '仿真反馈'
+                raise ValueError(f'{source}：{exc}') from exc
+            raise
         if self.real:
             for kind in ('motor', 'arm'):
                 if kind not in self.diagnostics:
@@ -325,8 +357,10 @@ class Guard(Node):
         self.commanded.update(msg.name, msg.position, stamp_seconds(msg.header.stamp))
         if not self.real or self.state not in ('running',) + JOINT_FORWARD_STATES:
             return
+        source = ''
         try:
             actual = self.health()
+            source = '控制器插值指令：'
             q = self.commanded.get(self.config['feedback_timeout'])
             try:
                 self.model.check_joints(q)
@@ -353,15 +387,19 @@ class Guard(Node):
             self.driver_output.publish(out)
             self.last_forwarded, self.last_forwarded_time = q, now
         except ValueError as exc:
-            self.stop(str(exc), fault=True)
+            self.stop((source if getattr(self, 'gamepad_mode', False) else '') + str(exc), fault=True)
 
     def on_trajectory(self, msg):
         if self.state != 'running':
             return
+        gamepad = getattr(self, 'gamepad_mode', False)
+        source = ''
         try:
             actual = self.health()
+            source = 'Servo 轨迹目标：'
             validate_trajectory(msg, actual, self.model, self.config, time.time())
-            if getattr(self, 'visual_mode', False):
+            visual = getattr(self, 'visual_mode', False)
+            if visual:
                 # The position controller interpolates these verified Servo
                 # knots linearly. Cubic endpoint derivatives can overshoot the
                 # J2/J3 hard zero when starting from rest. Preserve Servo's
@@ -370,18 +408,24 @@ class Guard(Node):
                     JointTrajectoryPoint(positions=p.positions, time_from_start=p.time_from_start)
                     for p in msg.points])
             self.output.publish(msg)
-            if getattr(self, 'visual_mode', False):
+            if visual:
                 self.last_visual_knot = list(msg.points[-1].positions)
+            if gamepad or (visual and len(msg.points) >= 2):
+                tail = msg.points[-1]
+                velocity = np.zeros(len(JOINTS))
                 if len(msg.points) >= 2:
-                    previous, tail = msg.points[-2:]
+                    previous = msg.points[-2]
                     dt = stamp_seconds(tail.time_from_start)-stamp_seconds(previous.time_from_start)
                     velocity = (np.asarray(tail.positions)-np.asarray(previous.positions))/dt
-                    sample = JointState(name=JOINTS, position=tail.positions, velocity=velocity.tolist())
-                    sample.header.stamp = (Time.from_msg(msg.header.stamp)+Duration.from_msg(tail.time_from_start)).to_msg()
-                    self.trajectory_tail.publish(sample)
+                if tail.velocities:
+                    endpoint_velocity = np.asarray(tail.velocities)
+                    velocity = np.where(np.abs(endpoint_velocity) > np.abs(velocity), endpoint_velocity, velocity)
+                sample = JointState(name=JOINTS, position=tail.positions, velocity=velocity.tolist())
+                sample.header.stamp = (Time.from_msg(msg.header.stamp)+Duration.from_msg(tail.time_from_start)).to_msg()
+                self.trajectory_tail.publish(sample)
             self.last_trajectory = time.monotonic()
         except ValueError as exc:
-            self.stop(str(exc), fault=True)
+            self.stop((source if gamepad else '') + str(exc), fault=True)
 
     def controller_hold(self, q):
         reference = q
@@ -413,11 +457,11 @@ class Guard(Node):
             return self.pause_servo.call_async(SetBool.Request(data=True))
         return None
 
-    def preparation_health(self):
+    def preparation_health(self, *, calibration_return_id=None):
         # Service replies may arrive between watchdog ticks; recheck authority
         # before any reply can advance toward opening the real command gate.
         q = self.health()
-        self.gamepad_authority(require_lb=True)
+        self.gamepad_authority(require_lb=True, calibration_return_id=calibration_return_id)
         # Kinematic velocity inversion is regularized before native JointJog;
         # this gate validates authority and feedback without a κ threshold.
         if getattr(self, 'joint', None) is not None and self.joint.has_unresolved_actions():
@@ -557,6 +601,8 @@ class Guard(Node):
             response.success, response.message = True, self.reason
             return response
         try:
+            if getattr(self, 'visit_preview', False):
+                raise ValueError('四板访问当前处于预览模式')
             if getattr(self, 'visual_mode', False) and not visual_request:
                 raise ValueError('当前控制源为棋盘视觉任务')
             if self.gamepad_mode and self.stop_has_been_requested and not self.stop_confirmed:
@@ -732,9 +778,11 @@ class Guard(Node):
                 if sample is not None and sample.b:
                     self.stop('手柄 B 停止锁定', fault=True)
                     return
-                if sample is not None and not sample.lb:
+                calibration = self.state in JOINT_STATES and self.joint.purpose == CALIBRATION_RETURN
+                if sample is not None and not sample.lb and not calibration:
                     self.stop('已松开 LB，撤销运动许可', paused=True,
-                              pause_cause='gamepad_home_canceled' if self.state in JOINT_STATES and self.joint.purpose == 'home' else '')
+                              pause_cause='gamepad_home_canceled'
+                              if self.state in JOINT_STATES and self.joint.purpose in GAMEPAD_JOINT_PURPOSES else '')
                     return
                 self.gamepad_authority(require_lb=True)
             q = self.health()
@@ -809,6 +857,9 @@ class Guard(Node):
                   'stop_requested_at': self.stop_requested_at,
                   'stop_sample_count': len(self.stop_observer.samples)}
         status.update(self.joint.status())
+        if self.gamepad_mode:
+            owner, stamp = self.calibration_return_lease
+            status['calibration_return_lease_id'] = owner if time.monotonic()-stamp <= CALIBRATION_RETURN_LEASE_S else 0
         if getattr(self, 'visual_mode', False) and status['pause_cause'] == 'joint_bound':
             status['joint_bound_reference_rad'] = self.bound_reference
         if getattr(self, 'visual_mode', False) and self.state == 'running' and self.last_visual_knot is not None:

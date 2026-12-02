@@ -1,0 +1,6 @@
+uint64 request_id
+float64[6] joints
+bool cancel
+---
+bool success
+string message

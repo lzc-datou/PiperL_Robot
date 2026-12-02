@@ -6,6 +6,8 @@ from scripts.tools.ui.theme import StatusIndicator, action_icon, apply_theme
 from .gamepad_widget import DiagnosticTable, GamepadWidget, MappingCard, ModeButton, SessionStatus
 from .core import CARTESIAN_AXES, CONTROL_MODE_LABELS, CONTROL_MODES, SELECTABLE_AXES, stop_confirmed_for_generation
 from .settings import load_tool_config
+from .tcp_dialog import TcpDialog
+from .tcp_profiles import FLANGE_TCP, TCP_PROFILES_PATH, TcpProfile, load_tcp_profiles, save_tcp_profile
 
 HOME_STATES=('HOME_ARMING','HOME_PLANNING','HOMING')
 
@@ -31,8 +33,21 @@ class NumericReading(QtWidgets.QLabel):
             self.setStyleSheet(f'font-size: {size}px;')
 
 
+class TcpPicker(QtWidgets.QComboBox):
+    def paintEvent(self, event):
+        painter = QtWidgets.QStylePainter(self)
+        option = QtWidgets.QStyleOptionComboBox()
+        self.initStyleOption(option)
+        style = self.style()
+        label = style.subControlRect(style.CC_ComboBox, option, style.SC_ComboBoxEditField, self)
+        option.currentText = option.fontMetrics.elidedText(option.currentText, QtCore.Qt.ElideRight, label.width())
+        painter.drawComplexControl(style.CC_ComboBox, option)
+        painter.drawControl(style.CE_ComboBoxLabel, option)
+
+
 class GamepadWindow(QtWidgets.QWidget):
-    def __init__(self, mode='demo', input_adapter=None, bridge=None, config=None, device_selector=None):
+    def __init__(self, mode='demo', input_adapter=None, bridge=None, config=None, device_selector=None,
+                 tcp_profiles_file=TCP_PROFILES_PATH):
         super().__init__()
         self.mode, self.input_adapter, self.bridge = mode, input_adapter, bridge
         self.search_text = {'bluetooth': '正在查找蓝牙手柄', 'usb': '正在查找 USB 手柄'}.get(device_selector, '正在查找手柄')
@@ -47,6 +62,14 @@ class GamepadWindow(QtWidgets.QWidget):
         self.control_mode = 'single_axis'
         self.selected_joint = self.selected_cartesian_axis = 1
         self.selection_request_pending=False
+        self.tcp_profiles_file = tcp_profiles_file
+        self.builtin_tcps = (FLANGE_TCP,)
+        self.active_tcp = FLANGE_TCP
+        self.saved_tcps, self.listed_tcps = (), ()
+        self.tcp_profiles_error = ''
+        self.tcp_dialog = None
+        if mode != 'input':
+            self._load_tcp_profiles()
         if mode == 'demo' and bridge is None:
             self.demo_speeds = dict.fromkeys(CONTROL_MODES, self.config['default_speed_scale'])
         label={'demo':'离线演示 · 不连接机械臂','input':'输入检查 · 不连接机械臂',
@@ -62,7 +85,7 @@ class GamepadWindow(QtWidgets.QWidget):
         root.setContentsMargins(18, 10, 18, 14)
         root.setSpacing(8)
         header = QtWidgets.QHBoxLayout()
-        header.addWidget(QtWidgets.QLabel('PiPER-L    /    手柄控制', objectName='title'))
+        header.addWidget(QtWidgets.QLabel('PIPER-L手柄控制', objectName='title'))
         header.addStretch()
         self.details_button = QtWidgets.QToolButton()
         self.details_button.setText('输入诊断')
@@ -162,7 +185,7 @@ class GamepadWindow(QtWidgets.QWidget):
             self.feedback_state.setText('示例数据')
             for label, value in zip(self.joint_values, (0, 80.214, -68.755, 17.189, 57.296, 0)):
                 label.setText(f'{value:.3f}')
-            self._render_pose_values((248.6, -32.4, 306.8, 2.1, -14.3, 35.0))
+            self._render_demo_pose()
         self._refresh_controls()
         self._render_selection({})
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
@@ -182,6 +205,16 @@ class GamepadWindow(QtWidgets.QWidget):
         heading.addWidget(self.feedback_title)
         heading.addStretch()
         heading.addWidget(self.frame_label)
+        self.tcp_picker = TcpPicker()
+        self.tcp_picker.setAccessibleName('当前 TCP')
+        self.tcp_picker.setFixedWidth(190)
+        self.tcp_picker.setStyleSheet('QComboBox { font-size: 16px; min-height: 34px; padding: 0 22px 0 10px; }')
+        self.tcp_picker.activated[int].connect(self._select_tcp_item)
+        heading.addWidget(self.tcp_picker)
+        self.new_tcp = QtWidgets.QPushButton('新建 TCP')
+        self.new_tcp.setStyleSheet('QPushButton { font-size: 16px; min-height: 34px; padding: 0 12px; }')
+        self.new_tcp.clicked.connect(lambda: self._show_tcp_dialog(editing=True))
+        heading.addWidget(self.new_tcp)
         layout.addLayout(heading)
         self.motion_panel = QtWidgets.QStackedWidget()
         layout.addWidget(self.motion_panel, 1)
@@ -234,7 +267,7 @@ class GamepadWindow(QtWidgets.QWidget):
             if selectable:
                 labels = [title, value]
                 if not joint:
-                    unit = QtWidgets.QLabel('mm' if index < 3 else '°', objectName='caption')
+                    unit = QtWidgets.QLabel(' mm' if index < 3 else ' °', objectName='caption')
                     top.insertWidget(1, unit)
                     labels.append(unit)
                 mark = QtWidgets.QLabel('✓', objectName='tileMark')
@@ -395,9 +428,10 @@ class GamepadWindow(QtWidgets.QWidget):
         homing = status.get('state') in HOME_STATES
         self.jog_slider.setVisible(not homing)
         if homing:
-            self.speed_caption.setText('回零速度')
+            returning = status.get('calibration_return', {}).get('state') in ('waiting', 'moving')
+            self.speed_caption.setText('回位速度' if returning else '回零速度')
             self.speed_label.setText('10%')
-            self.speed_label.setToolTip('回零使用独立的规划速度比例。')
+            self.speed_label.setToolTip('回位使用独立的规划速度比例。' if returning else '回零使用独立的规划速度比例。')
             return
         limits=status.get('speed_limits',{})
         linear=limits.get('linear_m_s',self.config['linear_speed_max'])*1000*value/100
@@ -437,7 +471,14 @@ class GamepadWindow(QtWidgets.QWidget):
         for mode, buttons in self.axis_buttons.items():
             for index, button in enumerate(buttons, 1):
                 button.setChecked(index == self._selected_axis_index(mode))
-        self.frame_label.setText('单位 °' if single else '基座坐标系 · base_link')
+        self.frame_label.setText('单位 °')
+        self.frame_label.setVisible(single)
+        self.tcp_picker.setVisible(not single)
+        self.new_tcp.setVisible(not single)
+        if 'active_tcp' in status and 'builtin_tcps' in status:
+            self.active_tcp = TcpProfile(**status['active_tcp'])
+            self.builtin_tcps = tuple(TcpProfile(**item) for item in status['builtin_tcps'])
+        self._render_tcp_picker()
         self.feedback_title.setText('关节角度' if single else '末端位姿')
         axis = self.selected_axis_name if self.control_mode == 'cartesian_axis' else None
         self.mapping.set_mode(self.control_mode in SELECTABLE_AXES, axis)
@@ -473,6 +514,73 @@ class GamepadWindow(QtWidgets.QWidget):
     def _selection_reply(self,ok,message):
         self.selection_request_pending=False
         self._reply(ok,message)
+
+    def _load_tcp_profiles(self):
+        try:
+            self.saved_tcps = load_tcp_profiles(self.tcp_profiles_file)
+            self.tcp_profiles_error = ''
+        except (OSError, ValueError) as exc:
+            self.tcp_profiles_error = str(exc)
+
+    def _render_tcp_picker(self):
+        profiles = {profile.name: profile for profile in self.builtin_tcps + self.saved_tcps}
+        listed_active = profiles.setdefault(self.active_tcp.name, self.active_tcp)
+        catalog = tuple(profiles.values())
+        if catalog != self.listed_tcps:
+            self.tcp_picker.clear()
+            for profile in catalog:
+                self.tcp_picker.addItem(profile.name, profile.name)
+            self.tcp_picker.insertSeparator(self.tcp_picker.count())
+            self.tcp_picker.addItem('查看 TCP 参数…')
+            self.listed_tcps = catalog
+        self.tcp_picker.setCurrentIndex(self.tcp_picker.findData(self.active_tcp.name))
+        tip = f'当前遥控 TCP · {self.active_tcp.name}'
+        if listed_active != self.active_tcp:
+            tip += '。参数已更新，停稳后重新选择以应用'
+        self.tcp_picker.setToolTip(tip)
+
+    def _select_tcp_item(self, index):
+        chosen = self.tcp_picker.itemData(index)
+        viewing = index == self.tcp_picker.count() - 1
+        self._render_tcp_picker()
+        if viewing:
+            self._show_tcp_dialog()
+            return
+        profile = next((item for item in self.listed_tcps if item.name == chosen), None)
+        if profile is None or profile == self.active_tcp or not self.tcp_picker.model().item(index).isEnabled():
+            return
+        if self.bridge:
+            self.reply_error = None
+            self.selection_request_pending = True
+            if self.bridge.select_tcp(chosen, self._selection_reply) is None:
+                self.selection_request_pending = False
+        else:
+            self.active_tcp = profile
+            self._render_demo_pose()
+            self._render_tcp_picker()
+        self._refresh_controls()
+
+    def _show_tcp_dialog(self, editing=False):
+        if self.tcp_dialog is not None:
+            self.tcp_dialog.raise_()
+            self.tcp_dialog.activateWindow()
+            return
+        self._load_tcp_profiles()
+        self._render_tcp_picker()
+        self._refresh_controls()
+        self.tcp_dialog = TcpDialog(self, self.listed_tcps, self.active_tcp.name,
+                                    save=self._save_tcp if editing else None, read_error=self.tcp_profiles_error)
+        self.tcp_dialog.finished.connect(self._tcp_dialog_closed)
+        self.tcp_dialog.show()
+
+    def _tcp_dialog_closed(self, _result):
+        self.tcp_dialog = None
+
+    def _save_tcp(self, profile):
+        self.saved_tcps = save_tcp_profile(profile, self.tcp_profiles_file)
+        self.tcp_profiles_error = ''
+        self._render_tcp_picker()
+        self._refresh_controls()
 
     def _input_connected(self):
         if not self.bridge: return True
@@ -522,10 +630,11 @@ class GamepadWindow(QtWidgets.QWidget):
             return
         status=self.bridge.status if self.bridge else {}
         state=status.get('state',self.state)
+        return_pending = status.get('calibration_return', {}).get('state') in ('waiting', 'moving')
         self.start.setVisible(state=='WAITING')
         self.recover.setVisible(state in ('LOCKED','STOP_UNKNOWN'))
         self.end.setVisible(state not in ('WAITING','LOCKED','STOP_UNKNOWN'))
-        self.start.setEnabled(state=='WAITING' and
+        self.start.setEnabled(state=='WAITING' and not return_pending and
                               (not self.bridge or (status.get('servo_switched') is True and self._input_connected())))
         self.end.setText('结束控制')
         self.end.setEnabled(state in ('ARMED','ACTIVE','PREPARING','STOPPING','STOP_UNKNOWN')+HOME_STATES)
@@ -538,16 +647,30 @@ class GamepadWindow(QtWidgets.QWidget):
         for button in selection_buttons:
             button.setEnabled(choose)
             button.setToolTip('停稳后，松开 LB/B/Y 并让摇杆、方向键回中，再切换模式或选轴。')
+        tcp_selectable = choose and (not self.bridge or hasattr(self.bridge, 'select_tcp'))
+        for index in range(len(self.listed_tcps)):
+            self.tcp_picker.model().item(index).setEnabled(tcp_selectable)
+        self.new_tcp.setEnabled(state in ('WAITING', 'ARMED') and not self.selection_request_pending)
         self.stop.setEnabled(state!='WAITING' or bool(self.bridge))
         if self.close_requested_at is not None:
             for widget in (self.start,self.end,self.recover,self.speed): widget.setEnabled(False)
             for button in selection_buttons: button.setEnabled(False)
+            self.tcp_picker.setEnabled(False)
+            self.new_tcp.setEnabled(False)
 
     def _render_pose_values(self, values):
-        for readout, tile, value in zip(self.pose_values, self.cartesian_axis_values, values):
-            text = f'{value:.1f}' if isfinite(value) else '—'
+        for index, (readout, tile, value) in enumerate(zip(self.pose_values, self.cartesian_axis_values, values)):
+            display_value = value * 1000. if index < 3 else value
+            text = f'{display_value:.1f}' if isfinite(display_value) else '—'
             readout.setText(text)
             tile.setText(text)
+
+    def _render_demo_pose(self):
+        from scipy.spatial.transform import Rotation
+        flange = Rotation.from_euler('xyz', (2.1, -14.3, 35.), degrees=True)
+        xyz = flange.apply(self.active_tcp.position_m) + (.2486, -.0324, .3068)
+        tcp = flange * Rotation.from_euler('xyz', self.active_tcp.rpy_deg, degrees=True)
+        self._render_pose_values((*xyz, *tcp.as_euler('xyz', degrees=True)))
 
     def _render_feedback(self,status):
         snapshot=status.get('feedback')
@@ -559,20 +682,23 @@ class GamepadWindow(QtWidgets.QWidget):
             self.feedback_state.setToolTip('未收到新鲜反馈')
             self.feedback_state.setText('反馈中断'); return
         xyz=snapshot['xyz_m']; rpy=snapshot['rpy_rad']
-        self._render_pose_values((*[v*1000 for v in xyz], *[degrees(v) for v in rpy]))
+        self._render_pose_values((*xyz, *[degrees(v) for v in rpy]))
         joints=snapshot.get('joints_rad',[])
         for index,label in enumerate(self.joint_values):
             value=joints[index] if len(joints)==6 else None
             label.setText(f'{degrees(value):.3f}' if value is not None and isfinite(value) else '—')
         self.feedback_state.set_online(True)
         self.feedback_state.setText('反馈在线')
-        self.feedback_state.setToolTip(f'关节反馈距今 {age*1000:.0f} ms；TCP 由当前模型正运动学计算。')
+        self.feedback_state.setToolTip(f'关节反馈距今 {age*1000:.0f} ms。位姿为当前 TCP 相对 base_link 的正运动学结果。')
 
     def _render_control_status(self, status):
         state=status.get('state','WAITING')
+        return_info = status.get('calibration_return', {})
+        returning = return_info.get('state') in ('waiting', 'moving')
+        action = '标定回位' if returning else '回零'
         titles={'WAITING':'等待开始','ARMED':'按住 LB 操作','PREPARING':'正在准备',
                 'ACTIVE':'控制中','STOPPING':'正在停止','LOCKED':'已锁定','STOP_UNKNOWN':'停稳未知',
-                'HOME_ARMING':'正在确认回零','HOME_PLANNING':'正在规划回零','HOMING':'回零中'}
+                'HOME_ARMING':f'正在确认{action}','HOME_PLANNING':f'正在规划{action}','HOMING':f'{action}中'}
         tone='active' if state in ('ACTIVE','HOMING') else 'danger' if state in ('LOCKED','STOP_UNKNOWN') else 'normal'
         title=titles.get(state,'等待状态'); hint=''
         if state=='WAITING' and not status.get('servo_switched'):
@@ -589,9 +715,11 @@ class GamepadWindow(QtWidgets.QWidget):
         elif state=='HOME_ARMING':
             progress=float(status.get('home_hold_progress',0.))
             progress=max(0.,min(1.,progress)) if isfinite(progress) else 0.
-            title=f'回零确认 {progress:.0%}'
+            title=f'{action}确认 {progress:.0%}'
         elif state in ('LOCKED','STOP_UNKNOWN','STOPPING'):
             hint=status.get('reason','')
+        if returning and state in ('WAITING', 'ARMED'):
+            title, hint = '等待标定回位', return_info['message']
         if state in ('LOCKED', 'STOP_UNKNOWN'):
             if not status.get('stop_confirmed'):
                 recovery = '等待停稳确认。'
@@ -606,7 +734,7 @@ class GamepadWindow(QtWidgets.QWidget):
             elif not status.get('selection_ready'):
                 hint = '等待后台确认可切换模式。'
         if state in HOME_STATES:
-            hint='保持 Y + LB · 松开取消 · 回零 10%'
+            hint=('标定窗口可取消，B 停止 · 速度 10%' if returning else '保持 Y + LB · 松开取消 · 回零 10%')
         if self.reply_error is not None:
             if self.reply_error[0]==state: hint=self.reply_error[1]
             else: self.reply_error=None

@@ -17,6 +17,7 @@ JOINTS = [f'joint{i}' for i in range(1, 7)]
 HARDWARE_JOINT_SPEED_LIMITS = np.deg2rad([180., 195., 180., 225., 225., 225.])
 HARDWARE_JOINT_SPEED_LIMITS.setflags(write=False)
 MAX_ZERO_FEEDBACK_TOLERANCE = math.radians(.1)
+SERVO_MAX_EXPECTED_LATENCY_S = .08
 
 
 def _zero_feedback_tolerance(value):
@@ -142,7 +143,7 @@ def _dls_parameters(config):
 
 class RobotModel:
     """URDF FK for the configured base→TCP chain; workspace is position-only."""
-    def __init__(self, urdf, base='base_link', tip='tcp_link'):
+    def __init__(self, urdf, base='base_link', tip='tcp_link', *, tip_offset=None):
         root = ET.fromstring(urdf)
         self.link_names = [link.get('name') for link in root.findall('link')]
         by_child = {j.find('child').get('link'): j for j in root.findall('joint')}
@@ -174,6 +175,12 @@ class RobotModel:
             self.chain.append((transform, axis, index))
         if set(names) != set(JOINTS):
             raise ValueError('模型必须包含完整的 joint1…joint6')
+        if tip_offset is not None:
+            offset = vector(tip_offset, 6)
+            transform = np.eye(4)
+            transform[:3, :3] = Rotation.from_euler('xyz', offset[3:]).as_matrix()
+            transform[:3, 3] = offset[:3]
+            self.chain.append((transform, None, None))
         self.radius = sum(np.linalg.norm(t[:3, 3]) for t, _, _ in self.chain)
 
     def check_joints(self, q, margin=0.):

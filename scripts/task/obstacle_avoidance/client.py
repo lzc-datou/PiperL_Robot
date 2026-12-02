@@ -3,10 +3,12 @@ import threading
 from geometry_msgs.msg import Point
 from moveit_msgs.msg import DisplayTrajectory
 from moveit_msgs.srv import GetMotionPlan, GetPositionIK, GetStateValidity
+from rcl_interfaces.srv import GetParameters
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from sensor_msgs.msg import JointState
 from visualization_msgs.msg import Marker, MarkerArray
 
+from scripts.piperl.simulation_zero import simulated_joints
 from scripts.task.common.moveit_client import MoveItClient
 from scripts.task.common.planning_scene import PlanningScene
 from scripts.task.common.ros_context import RosContext, robot_state
@@ -17,7 +19,6 @@ PREFIX = '/obstacle_avoidance'
 
 class PlanningClient(RosContext):
     planner_id = 'ObstacleDemo'
-    connect_model = MoveItClient.connect_model
     check_joints = MoveItClient.check_joints
     check_state = MoveItClient.check_state
     plan = MoveItClient.plan
@@ -28,7 +29,8 @@ class PlanningClient(RosContext):
         self.settings = settings
         self.cancel_requested = threading.Event()
         self.limits = {}
-        self.start = None if start is None else tuple(start)
+        self.start = None
+        self.initial_start = start
         self.planning = self.node.create_client(GetMotionPlan, '/plan_kinematic_path')
         self.validity = self.node.create_client(GetStateValidity, '/check_state_validity')
         self.scene = PlanningScene(self, prefix='obstacle_avoidance/')
@@ -39,6 +41,20 @@ class PlanningClient(RosContext):
         self.joints = self.node.create_publisher(JointState, PREFIX+'/demo_joint_states', 10)
         self.timer = self.node.create_timer(.05, self.publish_start)
         self.preview_message = None
+
+    def connect_model(self, timeout=30):
+        MoveItClient.connect_model(self, timeout)
+        values = self.call(self.parameters, GetParameters.Request(names=[
+            'piperl_simulation_joint6_offset', 'piperl_nominal_model_sha256',
+        ]), tick=self.tick).values
+        self.simulation_joint6_offset = 0.
+        self.nominal_model_sha256 = self.model_sha256
+        if len(values) == 2 and values[0].type == 3 and values[1].type == 4:
+            self.simulation_joint6_offset = values[0].double_value
+            self.nominal_model_sha256 = values[1].string_value
+        if self.initial_start is not None:
+            self.start = tuple(simulated_joints(self.initial_start, self.simulation_joint6_offset))
+            self.initial_start = None
 
     def tick(self, *_):
         if self.cancel_requested.is_set():

@@ -1,5 +1,8 @@
 """Backend permit, selection and stop regressions without ROS init or hardware."""
+from concurrent.futures import Future
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 from types import MethodType, SimpleNamespace as NS
 import unittest
@@ -7,13 +10,15 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 from piper_servo_tracking.msg import GamepadInput
-from piper_servo_tracking.srv import SelectGamepadControl
+from piper_servo_tracking.srv import GamepadCalibrationReturn, PlanJointTarget, SelectGamepadControl, SelectGamepadTcp
+from sensor_msgs.msg import JointState
 from scripts.task.servo_tracking.core import RobotModel, joint_speed_limits, load_config, pose_error
 from scripts.task.servo_tracking.gamepad_backend import GamepadBackend
 from scripts.tools.gamepad_control.core import (
     CARTESIAN_AXES, ControlSelection, ControlState, InputFrame, InputGate, VelocityIntentFilter,
 )
 from scripts.tools.gamepad_control.settings import load_tool_config
+from scripts.tools.gamepad_control.tcp_profiles import FLANGE_TCP, TcpProfile, builtin_tcp_profiles, save_tcp_profile
 from tests.test_servo_tracking import CONFIG, URDF
 
 
@@ -25,13 +30,13 @@ def backend(phase='ARMED'):
                input_seen=now, input_error='', input_gate=InputGate(),
                ui_seen=now, guard_seen=now, guard_state='idle',
                guard_status={'gate_closed': True, 'stop_confirmed': True, 'stop_generation': 3,
-                             'stop_requested_at': now},
+                             'stop_requested_at': now, 'can_plan': True, 'epoch': 2},
                stop_started=0., stop_generation_required=3, config={'feedback_timeout': .25},
                control=ControlState(), epoch=4, session=1, after_stop='ARMED',
                intent_filter=VelocityIntentFilter(.04), requested_tcp_velocity=(.3,)*6,
                filtered_tcp_velocity=(.1,)*6, requested_joint_velocity=(.2,)*6,
-               filtered_joint_velocity=(.1,)*6, bound_scale=.3, jog_pub=Mock(),
-               speed_scale=.2, servo_switched=True, heartbeat=Mock())
+               filtered_joint_velocity=(.1,)*6, bound_scale=.3, jog_pub=Mock(), queued_motion=None,
+               speed_scale=.2, servo_switched=True, heartbeat=Mock(), calibration_return=None)
     for name, method in GamepadBackend.__dict__.items():
         if callable(method) and not name.startswith('__'):
             setattr(state, name, MethodType(method, state))
@@ -50,10 +55,51 @@ def backend(phase='ARMED'):
     return state
 
 
-def message(sequence=3, *, axes=(0.,)*4, dpad=(0,)*4, lb=False, b=False, connected=True):
+def message(sequence=3, *, axes=(0.,)*4, dpad=(0,)*4, lb=False, b=False, home=False, connected=True):
     msg = GamepadInput(guid='fixture', generation=1, sequence=sequence, connected=connected,
-                       axes=list(axes), dpad=list(dpad), lb=lb, b=b, source='fixture')
+                       axes=list(axes), dpad=list(dpad), lb=lb, b=b, home=home, source='fixture')
     return msg
+
+
+class GamepadCalibrationReturnTests(unittest.TestCase):
+    def test_saved_goal_launches_from_the_click_with_neutral_gamepad(self):
+        state = backend()
+        state.model = RobotModel(URDF.read_text(), tip='link6')
+        state.home_client = Mock()
+        future = Future()
+        state.home_client.call_async.return_value = future
+        goal = [0.2, 1.4, -1.2, .3, 1., .1]
+        request = GamepadCalibrationReturn.Request(request_id=77, joints=goal)
+        self.assertTrue(state.set_calibration_return(request, GamepadCalibrationReturn.Response()).success)
+        self.assertFalse(state._selection_ready())
+        state.on_input(message(3))
+        state.tick()
+        self.assertEqual(state.phase, 'ARMED')
+        state.home_client.call_async.assert_not_called()
+        state.on_calibration_return_heartbeat(NS(data=77))
+        state.guard_status['calibration_return_lease_id'] = 77
+        state.tick()
+        plan = state.home_client.call_async.call_args.args[0]
+        self.assertEqual((plan.purpose, plan.target_revision, list(plan.joints)),
+                         ('calibration_return', 77, goal))
+        future.set_result(PlanJointTarget.Response(success=True, plan_id='return-plan'))
+        self.assertEqual(state.phase, 'HOME_PLANNING')
+        state.on_input(message(4, lb=True))
+        self.assertEqual(state.calibration_return.state, 'stopped')
+        self.assertEqual((state.phase, state.after_stop), ('STOPPING', 'ARMED'))
+
+    def test_active_session_cannot_stage_and_stale_window_withdraws_return(self):
+        state = backend('ACTIVE')
+        state.model = RobotModel(URDF.read_text(), tip='link6')
+        request = GamepadCalibrationReturn.Request(request_id=78, joints=[.2, 1.4, -1.2, .3, 1., .1])
+        self.assertFalse(state.set_calibration_return(request, GamepadCalibrationReturn.Response()).success)
+        state.phase = 'ARMED'
+        self.assertTrue(state.set_calibration_return(request, GamepadCalibrationReturn.Response()).success)
+        state.calibration_return.received -= 1.
+        state.tick()
+        self.assertEqual(state.calibration_return.state, 'stopped')
+        self.assertEqual(state.phase, 'STOPPING')
+        state._request_guard.assert_called_with(False)
 
 
 class GamepadBackendSelectionTests(unittest.TestCase):
@@ -110,6 +156,65 @@ class GamepadBackendSelectionTests(unittest.TestCase):
             self.assertEqual(state.phase, phase)
             self.assertEqual(state.selection.revision, 0)
             state.jog_pub.publish.assert_not_called()
+
+    def test_tcp_selection_updates_both_kinematics_and_feedback_reference_at_rest(self):
+        from scipy.spatial.transform import Rotation
+
+        state = backend()
+        state.robot_description = URDF.read_text()
+        state.builtin_tcps = builtin_tcp_profiles((0.,)*6)
+        state.active_tcp = FLANGE_TCP
+        state.model = state._tcp_model(FLANGE_TCP)
+        q = np.array(load_config(CONFIG)['initial_joints'])
+        flange_pose = state.model.transforms(q)[0]
+        profile = TcpProfile('圆孔中心', (.035, -.015, .110), (4., -5., 6.))
+        with TemporaryDirectory() as directory:
+            state.tcp_profiles_file = Path(directory) / 'tcp_profiles.yaml'
+            save_tcp_profile(profile, state.tcp_profiles_file)
+            state.phase = 'ACTIVE'
+            request = SelectGamepadTcp.Request(name=profile.name)
+            self.assertFalse(state.select_tcp(request, SelectGamepadTcp.Response()).success)
+            self.assertEqual(state.active_tcp, FLANGE_TCP)
+            state.phase = 'ARMED'
+            self.assertTrue(state.select_tcp(request, SelectGamepadTcp.Response()).success)
+
+        self.assertEqual(state.active_tcp, profile)
+        self.assertFalse(state.control.neutral_seen)
+        expected = flange_pose[:3, 3] + flange_pose[:3, :3] @ profile.position_m
+        actual = state.model.pose(q)
+        np.testing.assert_allclose(actual[:3], expected, atol=1e-12)
+        np.testing.assert_allclose(Rotation.from_quat(actual[3:]).as_matrix(),
+                                   flange_pose[:3, :3] @ Rotation.from_euler('xyz', profile.rpy_deg,
+                                                                          degrees=True).as_matrix())
+        epsilon = 1e-7
+        linear_jacobian = np.column_stack([
+            (state.model.pose(q + step)[:3] - state.model.pose(q - step)[:3]) / (2 * epsilon)
+            for step in np.eye(6) * epsilon
+        ])
+        np.testing.assert_allclose(state.model.jacobian(q)[:3], linear_jacobian, atol=1e-8)
+        state._request_guard.assert_not_called()
+
+    def test_accepted_tail_requires_fresh_time_and_current_running_permit(self):
+        state = backend('ACTIVE')
+        state.config = load_config(CONFIG)
+        state.model = RobotModel(URDF.read_text(), tip='link6')
+        tail = JointState(name=['joint'+str(index) for index in range(1, 7)],
+                          position=state.config['initial_joints'], velocity=[.2]*6)
+        tail.header.stamp.sec = int(time.time())
+        with patch('time.time', return_value=tail.header.stamp.sec - .05):
+            state.on_trajectory_tail(tail)
+            self.assertIsNone(state.queued_motion)
+            state.guard_state = 'running'
+            state.on_trajectory_tail(tail)
+            sample = state.queued_motion
+            self.assertIsNotNone(sample)
+            delay = state._queued_braking(sample[3])[2]
+            self.assertAlmostEqual(delay, .03)
+            tail.header.stamp.sec -= 2
+            state.on_trajectory_tail(tail)
+            self.assertIs(state.queued_motion, sample)
+        state._begin_stop('ARMED', 'LB released')
+        self.assertIsNone(state.queued_motion)
 
     def test_dpad_selection_is_press_edge_clamped_and_does_not_repeat(self):
         state = backend()

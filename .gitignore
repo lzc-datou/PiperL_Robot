@@ -1,4 +1,5 @@
 .venv-piperl/
+.vscode
 piperl_ws/build/
 piperl_ws/install/
 piperl_ws/log/
@@ -11,8 +12,11 @@ outputs/
 !/outputs/generated_images/control_panel/
 /outputs/generated_images/control_panel/*
 !/outputs/generated_images/control_panel/piper_l_sketch.png
+/scripts/tools/tcp_calibration/results/
+/scripts/tools/handeye_calibration/results/
 __pycache__/
 *.pyc
+
 
 # 本机工具配置、凭据与可重新下载的依赖缓存
 /.aws/

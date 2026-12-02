@@ -62,8 +62,9 @@ class GamepadRosBridgeTests(unittest.TestCase):
             node = GamepadBridge()
             self.assertEqual(set(node.request_clients), {'start', 'end', 'stop', 'recover'})
             # Node.clients is a read-only public property. It must stay intact.
-            self.assertEqual(len(list(node.clients)), 7)
+            self.assertEqual(len(list(node.clients)), 8)
             self.assertIn(node.selection_client, list(node.clients))
+            self.assertIn(node.tcp_client, list(node.clients))
         finally:
             if node is not None:
                 node.destroy_node()

@@ -1,0 +1,3 @@
+# Match local D405 depth to color and retain hardware timestamps for exposure correction.
+enable_sync: true
+depth_module.global_time_enabled: false

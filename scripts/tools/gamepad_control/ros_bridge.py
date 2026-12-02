@@ -7,7 +7,7 @@ from std_msgs.msg import Float64, String
 from std_srvs.srv import Trigger
 from std_srvs.srv import SetBool, Empty
 from piper_servo_tracking.msg import GamepadInput
-from piper_servo_tracking.srv import SelectGamepadControl
+from piper_servo_tracking.srv import SelectGamepadControl, SelectGamepadTcp
 from .core import ControlSelection
 
 
@@ -19,6 +19,7 @@ class GamepadBridge(Node):
         self.pub_speed=self.create_publisher(Float64,'/piper_servo/gamepad/speed_scale',1)
         self.request_clients={name:self.create_client(Trigger,f'/piper_servo/gamepad/{name}') for name in self.SERVICES}
         self.selection_client=self.create_client(SelectGamepadControl,'/piper_servo/gamepad/select_control')
+        self.tcp_client=self.create_client(SelectGamepadTcp,'/piper_servo/gamepad/select_tcp')
         self.real_gate=self.create_client(SetBool,'/piper_servo/control_enable')
         self.real_hold=self.create_client(Empty,'/piper_servo/emergency_stop')
         self.status={}; self.guard={}; self.input=None; self.last_reply=''; self.pending={}; self.guard_received=0.
@@ -75,24 +76,30 @@ class GamepadBridge(Node):
 
     def select_control(self,control_mode,joint_index,callback=None):
         ControlSelection.validate_choice(control_mode, joint_index)
-        if not self.selection_client.service_is_ready():
+        return self._select('select_control', self.selection_client, SelectGamepadControl.Request(
+            control_mode=control_mode, joint_index=joint_index), callback)
+
+    def select_tcp(self,name,callback=None):
+        return self._select('select_tcp', self.tcp_client, SelectGamepadTcp.Request(name=name), callback)
+
+    def _select(self,key,client,request,callback):
+        if not client.service_is_ready():
             self.last_reply='控制选择服务尚未就绪'
             if callback: callback(False,self.last_reply)
             return None
-        if 'select_control' in self.pending:
+        if key in self.pending:
             self.last_reply='控制选择请求正在处理中'
             if callback: callback(False,self.last_reply)
             return None
-        future=self.selection_client.call_async(SelectGamepadControl.Request(
-            control_mode=control_mode,joint_index=joint_index))
-        self.pending['select_control']=future
+        future=client.call_async(request)
+        self.pending[key]=future
         def completed(result_future):
             try:
                 result=result_future.result(); self.last_reply=result.message
                 success=bool(result.success)
             except Exception as exc:
                 self.last_reply=f'选择请求失败：{exc}'; success=False
-            self.pending.pop('select_control',None)
+            self.pending.pop(key,None)
             if callback: callback(success,self.last_reply)
         future.add_done_callback(completed)
         return future

@@ -21,6 +21,14 @@ bash scripts/piperl/run.sh python scripts/task/multi_point/run.py \
 
 CAN 连接、机械臂使能和阻尼急停统一在控制面板操作。本任务不会自动配置 CAN 或使能；任务停止后的控制门由“恢复控制”显式恢复。面板可保留供阻尼急停使用，正常运动中不要点击回零、重置或重复使能。阻尼急停后先结束旧任务，再按面板说明重置、使能并重新启动任务。
 
+### 末端选择
+
+用 `--config` 选择点位文件，末端由其中的 `settings.effector_type` 指定。上面的带配置命令读取随附文件，已明确选用 `d405_connector`，规划会检查连接件和 D405 的碰撞。裸法兰任务在同一字段填写 `none`。
+
+交互启动未指定点位文件时，随附配置仍给出新启动 MoveIt 的末端选择。复用已有 MoveIt 时，加载的点位配置应与运行模型匹配。自定义点位可省略末端字段以沿用运行模型。直接启动官方规划链可用 `effector_type:=d405_connector`，对应伺服命令中的 `--effector-type d405_connector`。[单点及官方 MoveIt 启动方式](../single_point/README.md)
+
+实机反馈六轴全为 0° 时，`point_home_joint` 对应的 D405 支撑杆朝上。更新装配零位或切换末端后，重启加载模型的 MoveIt 和 RViz，再加载点位并重新规划。[末端零位说明](../../../config/terminal_connector/README.md#相机连接杆的全零姿态)
+
 ## 两种操作方式
 
 | RViz“多点任务”面板 | 终端命令（输入后回车）  | 功能                                       |
@@ -57,6 +65,7 @@ CAN 连接、机械臂使能和阻尼急停统一在控制面板操作。本任�
 ```yaml
 version: 1
 settings:
+  effector_type: d405_connector
   frame_id: base_link
   tcp_link: tcp_link
   velocity_scaling: 0.1
@@ -108,18 +117,20 @@ points:
 
 写在 `settings` 中。下表列的是字段省略时的解析器缺省值；随附的多点 `config/config.yaml` 和 `config/config_0.yaml` 将速度、加速度比例都设为 **0.30**，避障任务的随附配置都设为 **0.15**。配置中的值优先，缩放比例不等于实测速度。
 
-| 参数                                             | 省略时缺省值       | 说明                            |
-| ------------------------------------------------ | ------------------ | ------------------------------- |
-| velocity_scaling / acceleration_scaling          | 0.1 / 0.1          | MoveIt 缩放，范围 (0,1]         |
-| hold_seconds                                     | 0.5 s              | 各点默认停留时间                |
-| feedback_timeout                                 | 0.5 s              | 关节位置反馈年龄上限            |
-| diagnostic_timeout                               | 1.5 s              | 官方 2 Hz 电机/整臂诊断年龄上限 |
-| arrival_timeout                                  | 15 s               | 等待实物到位时间                |
-| settle_seconds / stable_range_rad                | 0.5 s / 0.003 rad  | 停稳观察窗口与位置变化上限      |
-| start_tolerance_rad / joint_tolerance_rad        | 0.01 / 0.02 rad    | 起点匹配与关节到位容差          |
-| position_tolerance_m / orientation_tolerance_rad | 0.003 m / 0.02 rad | 笛卡尔到位容差                  |
-| execution_margin_seconds                         | 10 s               | 规划时长之外的执行等待余量      |
-| approach_offset_m                                | [0, 0, 0]          | 仅加到笛卡尔目标的 XYZ 偏移     |
+| 参数                                             | 省略时缺省值             | 说明                                                           |
+| ------------------------------------------------ | ------------------------ | -------------------------------------------------------------- |
+| effector_type                                    | 沿用运行模型或启动默认值 | `d405_connector` 启用连接件和 D405 碰撞，`none` 选择裸法兰 |
+| velocity_scaling / acceleration_scaling          | 0.1 / 0.1                | MoveIt 缩放，范围 (0,1]                                        |
+| hold_seconds                                     | 0.5 s                    | 各点默认停留时间                                               |
+| planning_time / planning_attempts                | 5 s / 5                  | MoveIt 单次规划请求的时间和尝试数                              |
+| feedback_timeout                                 | 0.5 s                    | 关节位置反馈年龄上限                                           |
+| diagnostic_timeout                               | 1.5 s                    | 官方 2 Hz 电机/整臂诊断年龄上限                                |
+| arrival_timeout                                  | 15 s                     | 等待实物到位时间                                               |
+| settle_seconds / stable_range_rad                | 0.5 s / 0.003 rad        | 停稳观察窗口与位置变化上限                                     |
+| start_tolerance_rad / joint_tolerance_rad        | 0.01 / 0.02 rad          | 起点匹配与关节到位容差                                         |
+| position_tolerance_m / orientation_tolerance_rad | 0.003 m / 0.02 rad       | 笛卡尔到位容差                                                 |
+| execution_margin_seconds                         | 10 s                     | 规划时长之外的执行等待余量                                     |
+| approach_offset_m                                | [0, 0, 0]                | 仅加到笛卡尔目标的 XYZ 偏移                                    |
 
 停留时反馈仍在更新，停留时长不受诊断超时限制。停留期间持续检查诊断、规划关节终点及原始目标误差；位姿点还会用新鲜实测反馈核对 TCP 位置和朝向，超过配置门限即停止，不自动修正。
 
@@ -143,9 +154,9 @@ bash scripts/piperl/run.sh --python-only python scripts/task/multi_point/run.py 
   --config scripts/task/multi_point/config/config.yaml --check-config
 ```
 
-不加 `--interactive` 保留一次性模式：默认只规划；`--execute` 启动后直接执行。`--interactive` 与 `--execute` 不能同时使用。
+一次性模式默认只规划，指定 `--execute` 则规划后执行。交互模式使用 `--interactive --rviz`，在以面板为入口的会话中选择规划与执行。两种启动方式互斥。
 
-持续会话日志：`outputs/tasks/multi_point/<会话>/rounds/<轮次>/`；每轮执行记录在其 `executions/<时间>/` 下。预览成功不代表实机到位，应查看执行目录的 `result.json`。
+持续会话日志位于 `outputs/tasks/multi_point/<会话>/rounds/<轮次>/`。每轮执行记录在其中的 `executions/<时间>/`。可用 `--output-dir <目录>` 指定会话输出根目录。实测到位结果见执行目录的 `result.json`。
 
 退出时检查本次启动的整个进程组，启动器先退出也会继续清理驱动子进程。依次发送 SIGINT、SIGTERM、SIGKILL，分别最多等待 6、3、2 秒；日志 `process_exit.json` 记录信号和剩余进程。复用的外部驱动或 RViz 不属于本次进程组，仍由其原启动终端关闭。进程退出不代表机械臂自动失能或硬件急停。
 

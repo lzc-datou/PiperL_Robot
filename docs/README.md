@@ -10,18 +10,22 @@
 | 仿真确认后操作实机 | [手柄首次控制实机](../scripts/tools/gamepad_control/REAL_MACHINE.md) |
 | 准备 CAN 与机械臂使能 | [控制面板](../scripts/tools/control_panel/README.md) |
 | 鼠标拖动末端或单点伺服 | [RViz 六轴伺服](../scripts/task/servo_tracking/README.md) |
+| 用棋盘格做定距跟踪 | [棋盘格视觉伺服](../scripts/task/visual_servo/README.md) |
+| 按实拍发现板并完成多点访问 | [双相机 ArUco 多点模拟采摘](../scripts/task/aruco_board_visit/README.md) |
 | 使用官方单点规划界面 | [单点 Plan/Execute](../scripts/task/single_point/README.md) |
 | 逐点规划、预览和执行 | [多点任务](../scripts/task/multi_point/README.md) |
 | 比较路径与编辑障碍物 | [避障任务](../scripts/task/obstacle_avoidance/README.md) |
 | 查看关节、保存点位和观察范围 | [监控工具](../scripts/tools/monitoring/README.md) |
+| 标定针尖、圆孔中心或其他工具坐标系 | [TCP 标定操作手册](../scripts/tools/tcp_calibration/README.md) |
 | 一条命令启动 D405 检测预览，进行手眼标定采样 | [眼在手上标定与 `preview` 入口](../scripts/tools/handeye_calibration/README.md) |
+| 用测针数据验证 D405 深度与 PnP 四角位置 | [D405 角点精度验证](../scripts/tools/d405_depth_accuracy/README.md) |
 
 实机栈启动前先用面板连接、使能并等待确认。急停恢复时先结束旧会话和驱动，再面板重置、使能，最后重新启动控制。回零是单独的运动操作。
 
 ## 环境、参考与维护
 
 - [安装、构建、更新与移机](环境准备.md)
-- [手柄两种控制模式、参数与状态](../scripts/tools/gamepad_control/REFERENCE.md)
+- [手柄三种控制模式、参数与状态](../scripts/tools/gamepad_control/REFERENCE.md)
 - [项目结构、控制链与进程所有权](项目结构与控制接口.md)
 - [鼠标 Servo 算法、I/O 与调参](Servo控制接口.md)
 - [任务目录](../scripts/task/README.md)、[工具目录](../scripts/tools/README.md)与[共用模块](../scripts/task/common/README.md)
@@ -34,6 +38,7 @@
 
 - [手柄当前验证矩阵](../scripts/tools/gamepad_control/VALIDATION.md)
 - [Servo 当前验证矩阵](../scripts/task/servo_tracking/VALIDATION.md)
+- [双相机 ArUco 多点任务验收](../scripts/task/aruco_board_visit/VALIDATION.md)
 - [手柄原开发方案，2026-11-14](history/gamepad_control/2026-11-14-development-plan.md)
 - [手柄历史验证，归档于 2026-11-17](history/gamepad_control/2026-11-17-validation-history.md)
 - [Servo 历史验证，归档于 2026-11-17](history/servo_tracking/2026-11-17-validation-history.md)
