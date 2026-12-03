@@ -6,6 +6,6 @@ project_root = os.environ.get('PIPERL_ROOT')
 if project_root and project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from servo_tracking.guard import main
-
-main()
+if __name__ == '__main__':
+    from servo_tracking.guard import main
+    main()

@@ -1,6 +1,7 @@
 """Independent watchdog and command gate; forwards, never interpolates joints."""
 import json
 import time
+from copy import copy
 import signal
 import numpy as np
 import rclpy
@@ -13,12 +14,12 @@ from sensor_msgs.msg import JointState
 from diagnostic_msgs.msg import DiagnosticArray
 from std_msgs.msg import String, Float64, UInt64
 from piper_servo_tracking.msg import GamepadInput
-from std_srvs.srv import SetBool, Empty, Trigger
+from std_srvs.srv import SetBool, Trigger
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 from moveit_msgs.msg import ServoStatus
 from action_msgs.msg import GoalStatusArray
 from action_msgs.srv import CancelGoal
-from .core import JOINTS, FreshJoints, RobotModel, load_config, validate_trajectory, validate_arm_mode, joint_speed_limits, HARDWARE_JOINT_SPEED_LIMITS
+from .core import JOINTS, FreshJoints, RobotModel, gamepad_sample_time, gamepad_stop_buttons, load_config, validate_trajectory, validate_arm_mode, joint_speed_limits, HARDWARE_JOINT_SPEED_LIMITS
 from .joint_motion import (JointMotion, JOINT_STATES, JOINT_FORWARD_STATES, HomeCanceled,
                            CALIBRATION_RETURN, CALIBRATION_RETURN_LEASE_S, GAMEPAD_JOINT_PURPOSES)
 from .stop_observer import StopObserver
@@ -109,7 +110,7 @@ class Guard(Node):
         self.trajectory_tail = (self.create_publisher(JointState, 'guard/trajectory_tail', 1)
                                 if self.visual_mode or self.gamepad_mode else None)
         self.servo_joint_states = (self.create_publisher(JointState, 'guard/servo_joint_states', 1)
-                                   if self.visual_mode and self.real else None)
+                                   if (self.visual_mode or self.gamepad_mode) and self.real else None)
         # Only this watchdog forwards the mock controller's result to the official driver.
         self.driver_output = self.create_publisher(JointState, 'control/joint_states', 1) if self.real else None
         self.status = self.create_publisher(String, 'guard/status', QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
@@ -131,7 +132,7 @@ class Guard(Node):
                 self.create_subscription(DiagnosticArray, f'feedback/{kind}_status',
                                          lambda msg, k=kind: self.on_diagnostic(k, msg), 1)
         self.gate = self.create_client(SetBool, 'control_enable') if self.real else None
-        self.hold = self.create_client(Empty, 'emergency_stop') if self.real else None
+        self.hold = self.create_client(Trigger, 'hold_position') if self.real else None
         self.pause_servo = self.create_client(SetBool, 'servo_node/pause_servo')
         self.joint = JointMotion(self)
         if self.visual_mode:
@@ -186,9 +187,19 @@ class Guard(Node):
             if self.real and ((self.require_verified_gamepad_link and not msg.link_verified) or
                               (self.require_verified_gamepad_mapping and not msg.mapping_verified) or msg.source == 'fixture'):
                 raise ValueError('该连接方式/轴映射尚未通过实机验证')
+            observed = gamepad_sample_time(msg.header.stamp, now, self.gamepad_input_timeout)
+            lb, b = gamepad_stop_buttons(msg, self.gamepad_sequence)
+            if (lb, b) != (msg.lb, msg.b):
+                msg = copy(msg)
+                msg.lb, msg.b = lb, b
             self.gamepad_sequence = int(msg.sequence)
-            self.gamepad_input, self.gamepad_received, self.gamepad_error = msg, now, ''
-            if self.state in JOINT_STATES and self.joint.purpose in GAMEPAD_JOINT_PURPOSES:
+            self.gamepad_input, self.gamepad_received, self.gamepad_error = msg, observed, ''
+            if self.state in PREPARING_STATES + ('running',):
+                if msg.b:
+                    self.stop('手柄 B 停止锁定', fault=True)
+                elif not msg.lb:
+                    self.stop('已松开 LB，撤销运动许可', paused=True, pause_cause='gamepad_lb_released')
+            elif self.state in JOINT_STATES and self.joint.purpose in GAMEPAD_JOINT_PURPOSES:
                 calibration = self.joint.purpose == CALIBRATION_RETURN
                 stick_active = any(msg.dpad) or any(abs(v) > self.gamepad_deadzone for v in msg.axes)
                 buttons_changed = (msg.lb or msg.home) if calibration else (not msg.lb or not msg.home)
@@ -353,6 +364,12 @@ class Guard(Node):
             }, ensure_ascii=False, allow_nan=False))
         return reference
 
+    def jog_forward_permit(self):
+        msg = self.gamepad_input
+        if (msg is None or not msg.lb or msg.b or
+                time.monotonic() - self.gamepad_received > self.gamepad_input_timeout):
+            raise ValueError('手柄点动许可已撤销或过期')
+
     def on_commanded(self, msg):
         self.commanded.update(msg.name, msg.position, stamp_seconds(msg.header.stamp))
         if not self.real or self.state not in ('running',) + JOINT_FORWARD_STATES:
@@ -384,6 +401,8 @@ class Guard(Node):
             out = JointState()
             out.header.stamp = self.get_clock().now().to_msg()
             out.name, out.position = JOINTS, q.tolist()
+            if self.state == 'running' and self.gamepad_mode:
+                self.jog_forward_permit()
             self.driver_output.publish(out)
             self.last_forwarded, self.last_forwarded_time = q, now
         except ValueError as exc:
@@ -407,6 +426,8 @@ class Guard(Node):
                 msg = JointTrajectory(header=msg.header, joint_names=msg.joint_names, points=[
                     JointTrajectoryPoint(positions=p.positions, time_from_start=p.time_from_start)
                     for p in msg.points])
+            if gamepad:
+                self.jog_forward_permit()
             self.output.publish(msg)
             if visual:
                 self.last_visual_knot = list(msg.points[-1].positions)
@@ -429,7 +450,7 @@ class Guard(Node):
 
     def controller_hold(self, q):
         reference = q
-        if self.real and getattr(self, 'visual_mode', False):
+        if self.real and (getattr(self, 'visual_mode', False) or self.gamepad_mode):
             reference = self.model.planning_joints(q, self.config.get('zero_feedback_tolerance', 0.))
         msg = JointTrajectory()
         msg.joint_names = JOINTS
@@ -480,6 +501,16 @@ class Guard(Node):
 
     def stop(self, reason, fault=False, paused=False, holding=False, pause_cause=''):
         was_active = self.state in ACTIVE_STATES
+        if fault and self.gamepad_mode and self.state in JOINT_STATES:
+            now = time.monotonic()
+            def age(stamp):
+                return round(now-stamp, 3) if stamp else None
+            self.get_logger().warning('手柄关节运动中断 ' + json.dumps({
+                'phase': self.state, 'stage_s': age(self.stage_time),
+                'feedback_age_s': age(self.feedback.received),
+                'feedback_source_age_s': round(time.time()-self.feedback.stamp, 3) if self.feedback.stamp else None,
+                'input_age_s': age(self.gamepad_received), 'heartbeat_age_s': age(self.heartbeat),
+            }, ensure_ascii=False))
         self.epoch += 1
         self.visual_open_deadline = 0.
         self.visual_open_joints = None
@@ -490,7 +521,7 @@ class Guard(Node):
         self.stop_generation += 1
         self.stop_has_been_requested = True
         self.stop_settled = self.stop_confirmed = False
-        self.stop_hold_required = bool(self.real and was_active)
+        self.stop_hold_required = bool(self.real and (was_active or self.hold_pending))
         self.stop_observer.reset()
         if getattr(self, 'joint', None) is not None:
             self.joint.invalidate()
@@ -510,12 +541,16 @@ class Guard(Node):
             self.closed = False
             if self.gate.service_is_ready():
                 self.closing = self.gate.call_async(SetBool.Request(data=False))
-            if was_active:
+            if was_active and not self.hold_pending:
                 self.hold_pending = True
                 self.stop_future = None
-            if was_active and self.hold.service_is_ready():
+            if (self.hold_pending and self.stop_future is not None and self.stop_future.done()
+                    and not service_result(self.stop_future)[0]):
+                # A new explicit stop may retry a failed write after feedback recovers.
+                self.stop_future = None
+            if self.hold_pending and self.stop_future is None and self.hold.service_is_ready():
                 # Official service requests holding current measured joints. It is not a certified E-stop.
-                self.stop_future = self.hold.call_async(Empty.Request())
+                self.stop_future = self.hold.call_async(Trigger.Request())
 
     def hold_service(self, request, response):
         """Latch a settled session with forwarding closed; only enable can resume."""
@@ -616,7 +651,7 @@ class Guard(Node):
             if (not self.closed or (self.hold_pending and self.stop_future is None)
                     or (self.stop_future is not None and not self.stop_future.done())):
                 raise ValueError('等待停止服务确认')
-            if self.stop_future is not None and self.stop_future.exception() is not None:
+            if self.stop_future is not None and self.stop_future.done() and not service_result(self.stop_future)[0]:
                 raise ValueError('实机保持服务失败，请检查驱动后重新启动任务')
             actual = self.preparation_health()
             if self.output.get_subscription_count() != 1:
@@ -741,10 +776,13 @@ class Guard(Node):
         closed_states = ('idle', 'fault', 'paused', 'holding', 'joint_done', 'joint_finishing')
         if self.real and self.hold_pending and self.state in closed_states:
             if self.stop_future is None and self.hold.service_is_ready():
-                self.stop_future = self.hold.call_async(Empty.Request())
+                self.stop_future = self.hold.call_async(Trigger.Request())
             elif self.stop_future is not None and self.stop_future.done():
-                if self.stop_future.exception() is None:
+                success, message = service_result(self.stop_future)
+                if success:
                     self.hold_pending = False
+                else:
+                    self.reason = '驱动保持失败：' + message
         if self.real and self.closing is not None and self.closing.done():
             try:
                 self.closed = self.closing.result().success
@@ -782,7 +820,8 @@ class Guard(Node):
                 if sample is not None and not sample.lb and not calibration:
                     self.stop('已松开 LB，撤销运动许可', paused=True,
                               pause_cause='gamepad_home_canceled'
-                              if self.state in JOINT_STATES and self.joint.purpose in GAMEPAD_JOINT_PURPOSES else '')
+                              if self.state in JOINT_STATES and self.joint.purpose in GAMEPAD_JOINT_PURPOSES
+                              else 'gamepad_lb_released')
                     return
                 self.gamepad_authority(require_lb=True)
             q = self.health()
@@ -858,6 +897,9 @@ class Guard(Node):
                   'stop_sample_count': len(self.stop_observer.samples)}
         status.update(self.joint.status())
         if self.gamepad_mode:
+            frame = self.gamepad_input
+            status['input_lb'] = bool(frame and frame.lb)
+            status['input_generation'] = int(frame.generation) if frame else 0
             owner, stamp = self.calibration_return_lease
             status['calibration_return_lease_id'] = owner if time.monotonic()-stamp <= CALIBRATION_RETURN_LEASE_S else 0
         if getattr(self, 'visual_mode', False) and status['pause_cause'] == 'joint_bound':

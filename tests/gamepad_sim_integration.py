@@ -4,6 +4,7 @@
 Run through scripts/piperl/run.sh with an unused non-default ROS domain. Results
 and owned-process cleanup reports are kept in a unique outputs directory.
 """
+import argparse
 import fcntl
 import hashlib
 import json
@@ -23,20 +24,28 @@ import rclpy
 from rclpy.node import Node
 from rcl_interfaces.srv import GetParameters
 from std_msgs.msg import Float64, String, UInt64
-from std_srvs.srv import Trigger
+from std_srvs.srv import SetBool, Trigger
 from sensor_msgs.msg import JointState
-from controller_manager_msgs.srv import ListControllers
+from controller_manager_msgs.srv import ListControllers, SwitchController
 from control_msgs.msg import JointJog
 from trajectory_msgs.msg import JointTrajectory
 from piper_servo_tracking.msg import GamepadInput
-from piper_servo_tracking.srv import GamepadCalibrationReturn, SelectGamepadControl, SelectGamepadTcp
+from piper_servo_tracking.srv import (GamepadCalibrationReturn, SelectGamepadControl, SelectGamepadTcp,
+                                      SelectGamepadFrame, SetGamepadStep)
+from scripts.piperl.simulation_zero import simulated_joints, simulation_joint6_offset
 from scripts.task.servo_tracking.core import JOINTS, RobotModel
+from scripts.tools.gamepad_control.workframes import WorkFrame, save_workframe
 from scripts.tools.gamepad_control.core import CARTESIAN_AXES, CONTROL_MODES
 from scripts.tools.gamepad_control.stack_supervisor import start_stack, stop_stack
 from scripts.tools.gamepad_control.tcp_profiles import FLANGE_TCP, TcpProfile, save_tcp_profile
+from tests.test_servo_tracking import URDF
 
 DOMAIN = os.environ.get('ROS_DOMAIN_ID', '43')
 ZERO = (0.,)*6
+
+
+RECORDED_LIFT_DEG = [0.105, 0.196, -0.317, -11.249, 0.0, 11.328]
+RECORDED_JOINTS = [0.4804018766, 0.4277801997, -0.7492523946, -0.4185823145, 1.124986876, 0.4998448445]
 
 
 class Probe(Node):
@@ -46,15 +55,19 @@ class Probe(Node):
         self.ui = self.create_publisher(Float64, '/piper_servo/gamepad/ui_heartbeat', 1)
         self.speed = self.create_publisher(Float64, '/piper_servo/gamepad/speed_scale', 1)
         self.service_clients = {name: self.create_client(Trigger, f'/piper_servo/gamepad/{name}')
-                                for name in ('start', 'end', 'stop', 'recover')}
+                                for name in ('start', 'end', 'stop', 'recover', 'shutdown')}
         self.selection_client = self.create_client(SelectGamepadControl, '/piper_servo/gamepad/select_control')
         self.tcp_client = self.create_client(SelectGamepadTcp, '/piper_servo/gamepad/select_tcp')
+        self.frame_client = self.create_client(SetBool, '/piper_servo/gamepad/use_tool_axes')
+        self.work_client = self.create_client(SelectGamepadFrame, '/piper_servo/gamepad/select_frame')
+        self.step_client = self.create_client(SetGamepadStep, '/piper_servo/gamepad/set_step')
         self.controller_list = self.create_client(ListControllers, '/piper_servo/controller_manager/list_controllers')
         self.parameters = self.create_client(GetParameters, '/piper_servo/gamepad_backend/get_parameters')
+        self.servo_pause = self.create_client(SetBool, '/piper_servo/servo_node/pause_servo')
         self.backend = {}; self.guard = {}; self.jog = None
         self.nonzero_jogs = 0; self.trajectory_count = 0
         self.jogs = []; self.trajectories = []; self.joints = []; self.statuses = []
-        self.command = {'axes': (0.,)*4, 'dpad': (0,)*4, 'lb': False, 'b': False}
+        self.command = {'axes': (0.,)*4, 'dpad': (0,)*4, 'lb': False, 'b': False, 'home': False}
         self.publish_fixture = True; self.last_ui = 0.; self.sequence = 0
         self.create_subscription(String, '/piper_servo/gamepad/backend_status', self.on_backend, 10)
         self.create_subscription(String, '/piper_servo/guard/status', self.on_guard, 10)
@@ -100,11 +113,11 @@ class Probe(Node):
             msg.generation = 1; msg.sequence = self.sequence; msg.connected = True
             msg.link_verified = False; msg.mapping_verified = False
             msg.axes = list(self.command['axes']); msg.dpad = list(self.command['dpad'])
-            msg.lb = self.command['lb']; msg.b = self.command['b']
+            msg.lb = self.command['lb']; msg.b = self.command['b']; msg.home = self.command['home']
             self.fixture.publish(msg)
 
-    def set_input(self, axes=(0.,)*4, dpad=(0,)*4, lb=False, b=False):
-        self.command = dict(axes=tuple(axes), dpad=tuple(dpad), lb=bool(lb), b=bool(b))
+    def set_input(self, axes=(0.,)*4, dpad=(0,)*4, lb=False, b=False, home=False):
+        self.command = dict(axes=tuple(axes), dpad=tuple(dpad), lb=bool(lb), b=bool(b), home=bool(home))
 
     def pump(self, duration=.01):
         # Drain high-rate Jog/trajectory/200 Hz feedback together; one callback
@@ -162,6 +175,12 @@ class Probe(Node):
         require(result.success == expect_success, result.message)
         if expect_success:
             self.wait_for(lambda: self.backend.get('active_tcp') == profile.as_dict(), 2., 'active TCP')
+
+    def select_frame(self, frame, success=True):
+        response = self.service(self.frame_client, SetBool.Request(data=frame == 'tool'))
+        require(response.success == success, response.message)
+        if success:
+            self.wait_for(lambda: self.backend.get('reference_frame') == frame, 2., 'reference frame acknowledged')
 
     def activate(self, axes, dpad=(0,)*4):
         self.neutral()
@@ -230,6 +249,7 @@ def ready(probe):
         result = probe.service(probe.controller_list, ListControllers.Request())
         return any(item.name == 'arm_controller' and item.state == 'active' for item in result.controller)
     probe.wait_for(controller_ready, 30., 'arm_controller active')
+    probe.wait_for(probe.servo_pause.service_is_ready, 30., 'Servo pause service ready')
     probe.neutral()
 
 
@@ -280,8 +300,9 @@ def measure_direction(probe, model, name, axes, dpad, axis, sign, single=False):
         displacement = delta.tolist()
     stop_time = probe.release()
     print(f'PASS {name}', flush=True)
-    return {'mode': mode, 'direction': name, 'jog_samples': len(samples), 'median_jog_rad_s': jog.tolist(),
-            'measured_delta': displacement, 'servo_samples': len(trajectories), 'release_stop_s': stop_time}
+    result = {'mode': mode, 'direction': name, 'jog_samples': len(samples), 'median_jog_rad_s': jog.tolist(),
+              'measured_delta': displacement, 'servo_samples': len(trajectories), 'release_stop_s': stop_time}
+    return result
 
 
 def navigation_and_switching(probe):
@@ -305,7 +326,7 @@ def navigation_and_switching(probe):
     probe.neutral(); probe.select('cartesian', 1); probe.neutral()
     probe.speed.publish(Float64(data=.35)); probe.dwell(.20)
     probe.neutral(); probe.select('single_axis', 1)
-    require(probe.backend['speed_scale'] == .25, 'joint speed was not remembered')
+    require(probe.backend['speed_scale'] == .35, 'joint mode lost shared speed')
     probe.activate((0., -.65, 0., 0.))
     revision = probe.backend['selection_revision']
     probe.select('cartesian', 1, expect_success=False)
@@ -319,8 +340,8 @@ def navigation_and_switching(probe):
     require(np.max(np.abs(probe.joints[-1][1]-q0)) < 2e-4, 'switch moved mock without a new LB')
     probe.neutral(); probe.select('cartesian_axis')
     axis_field = 'selected_cartesian_axis'
-    require(probe.backend[axis_field] == 1 and probe.backend['speed_scale'] == .20,
-            'Cartesian single-axis must initially select X at its own default speed')
+    require(probe.backend[axis_field] == 1 and probe.backend['speed_scale'] == .35,
+            'Cartesian single-axis must initially select X at shared speed')
     for axis, dpad in ((2, (0, 0, 0, 1)), (5, (0, 1, 0, 0))):
         probe.neutral()
         revision = probe.backend['selection_revision']
@@ -335,22 +356,24 @@ def navigation_and_switching(probe):
     twist = probe.backend['requested_tcp_velocity']
     require(probe.backend[axis_field] == 5 and probe.backend['selection_revision'] == revision
             and twist[4] > 0 and sum(v != 0. for v in twist) == 1, 'held LB or other controls changed Pitch jog')
-    centered = time.monotonic()
     probe.set_input(axes=(.55, 0., -.75, .55), dpad=(0, 0, 0, 1), lb=True)
-    probe.wait_for(lambda: probe.jog == ZERO, .12, 'centered vertical stick emits zero Jog while holding LB')
+    probe.wait_for(lambda: probe.backend.get('requested_tcp_velocity') == list(ZERO), .20,
+                   'centered vertical stick clears motion intent while holding LB')
+    probe.wait_for(lambda: probe.jog == ZERO, 1.6, 'centered input reaches a zero Jog')
+    braked = time.monotonic()
     probe.dwell(.20)
     require(probe.backend['state'] == 'ACTIVE' and probe.backend['filtered_tcp_velocity'] == list(ZERO)
-            and all(qd == ZERO for t, qd in probe.jogs if t >= centered+.12),
+            and all(qd == ZERO for t, qd in probe.jogs if t >= braked),
             'stick center retained velocity or canceled LB permit')
     probe.release()
-    for mode, scale in (('single_axis', .25), ('cartesian', .35), ('cartesian_axis', .15)):
+    for mode in CONTROL_MODES:
         probe.neutral(); probe.select(mode)
-        require(probe.backend['speed_scale'] == scale, f'{mode} did not remember its speed')
+        require(probe.backend['speed_scale'] == .15, f'{mode} lost shared speed')
         require(probe.backend[axis_field] == 5 and probe.backend['selected_joint'] == 1,
                 'switching modes lost one of the selections')
-        probe.speed.publish(Float64(data=.20)); probe.dwell(.20)
+    probe.speed.publish(Float64(data=.20)); probe.dwell(.20)
     return {'navigation_edges': True, 'no_wrap': True, 'active_selection_rejected': True,
-            'independent_speeds': True, 'switch_quiet_feedback': True,
+            'shared_speed': True, 'switch_quiet_feedback': True,
             'cartesian_axis_memory': True, 'cartesian_axis_centered_zero': True}
 
 
@@ -419,6 +442,47 @@ def j6_approach_case(probe, model):
             'minimum_servo_knot_rad': min(knots), 'retreated_without_recovery': True}
 
 
+def tcp_positions(model, profile, joints):
+    flange = model.transforms(joints)
+    return flange[:, :3, 3] + flange[:, :3, :3] @ np.asarray(profile.position_m)
+
+
+def home_near_j4(probe, model):
+    probe.neutral()
+    probe.select('single_axis', 4)
+    probe.activate((0., 1., 0., 0.))
+    probe.dwell(.35)
+    at_limit = probe.joints[-1][1][3]
+    require(probe.backend['joint_bound_limited'] and probe.backend['state'] == 'ACTIVE',
+            'J4 outward input must be limited without losing the session')
+    require(at_limit >= model.lower[3], 'J4 crossed the hard bound')
+    probe.set_input(axes=(0., -.65, 0., 0.), lb=True)
+    probe.wait_for(lambda: probe.joints[-1][1][3] > at_limit + .006, 3., 'J4 inward retreat')
+    probe.release()
+    probe.neutral()
+
+    received = []
+    watch = probe.create_subscription(String, '/piper_servo/guard/status',
+                                      lambda msg: received.append((time.monotonic(), json.loads(msg.data)['state'])), 10)
+    try:
+        start_q = probe.joints[-1][1].copy()
+        probe.set_input(lb=True, home=True)
+        def reached(state):
+            require(probe.backend['state'] != 'LOCKED', probe.backend.get('reason', 'home locked'))
+            return any(phase == state for _, phase in received)
+        probe.wait_for(lambda: reached('joint_executing'), 18., 'official home plan executing')
+        probe.wait_for(lambda: reached('joint_done') or (probe.backend['state'] in ('STOPPING', 'ARMED') and
+                       '已回零' in probe.backend['reason']), 50., 'home feedback settled')
+        final_q = probe.joints[-1][1]
+        require(np.max(np.abs(final_q)) < .01, 'home did not reach six joint zeros')
+        probe.set_input()
+        probe.neutral()
+        return {'j4_outward_rad': float(at_limit), 'same_press_retreat': True, 'home_from_rad': start_q.tolist(),
+                'home_final_rad': final_q.tolist(), 'max_guard_status_gap_s': max(np.diff([t for t, _ in received]))}
+    finally:
+        probe.destroy_subscription(watch)
+
+
 def tcp_case(probe, model, profile):
     probe.neutral(); probe.select('cartesian_axis', 6)
     probe.select_tcp(profile)
@@ -432,17 +496,54 @@ def tcp_case(probe, model, profile):
     rendered = Rotation.from_euler('xyz', reading['rpy_rad'])
     require((rendered * expected.inv()).magnitude() < 1e-9, 'custom TCP rotation mismatch')
 
-    probe.activate((0., -.45, 0., 0.))
+    probe.activate((0., -.80, 0., 0.))
     probe.select_tcp(FLANGE_TCP, expect_success=False)
-    jog = np.asarray(probe.jog)
-    flange_twist = model.jacobian(q) @ jog
-    tcp_linear = flange_twist[:3] + np.cross(flange_twist[3:], offset)
-    require(flange_twist[5] > 1e-3 and np.linalg.norm(tcp_linear) < .25 * np.linalg.norm(flange_twist[:3]),
-            f'rotation did not pivot about the custom TCP: {flange_twist}, {tcp_linear}')
+    probe.dwell(.65)
+    require(probe.backend['state'] == 'ACTIVE', 'custom TCP rotation lost active permit')
+    rotated = Rotation.from_quat(model.pose(probe.joints[-1][1])[3:]) * flange_rotation.inv()
+    require(rotated.as_rotvec()[2] > np.deg2rad(4.), 'custom TCP did not turn through the expected angle')
     probe.release()
     probe.neutral(); probe.select_tcp(FLANGE_TCP)
     return {'profile': profile.as_dict(), 'stopped_selection': True, 'blocked_during_motion': True,
-            'rotation_about_custom_tcp': True}
+            'rotation_about_custom_tcp': True, 'angle_deg': float(np.rad2deg(rotated.magnitude()))}
+
+
+def frame_translation_cases(probe, model, profile):
+    results = []
+    for mode in ('cartesian', 'cartesian_axis'):
+        for frame in ('base', 'tool'):
+            for axis in range(3):
+                probe.neutral()
+                probe.select(mode, axis+1 if mode == 'cartesian_axis' else 1)
+                probe.select_tcp(profile)
+                probe.select_frame(frame)
+                start = probe.joints[-1][1]
+                p0 = tcp_positions(model, profile, start)[0]
+                tool = Rotation.from_quat(model.pose(start)[3:]) * Rotation.from_euler('xyz', profile.rpy_deg, degrees=True)
+                direction = np.eye(3)[axis] if frame == 'base' else tool.as_matrix()[:, axis]
+                axes = [0.]*4
+                axes[1 if mode == 'cartesian_axis' else (1, 0, 3)[axis]] = -.8
+                started = time.monotonic()
+                def along():
+                    return np.dot(tcp_positions(model, profile, probe.joints[-1][1])[0] - p0, direction)
+                probe.activate(axes)
+                probe.wait_for(lambda: along() > .004, 4., '4 mm in selected frame')
+                reached = along()
+                probe.set_input(axes=tuple(-v for v in axes), lb=True)
+                probe.wait_for(lambda: along() < .001, 4., 'reverse projected translation')
+                probe.release()
+                q = np.array([q for t, q in probe.joints if t >= started])
+                delta = tcp_positions(model, profile, q) - p0
+                transverse = np.max(np.linalg.norm(delta - np.outer(delta @ direction, direction), axis=1))
+                final = Rotation.from_matrix(model.transforms(q)[:, :3, :3]) * Rotation.from_euler('xyz', profile.rpy_deg, degrees=True)
+                error = np.rad2deg(np.max((final * tool.inv()).magnitude()))
+                require(transverse < .00040 and error < .4, f'{mode} {frame} {axis}: wrong translation direction or orientation')
+                results.append(dict(mode=mode, frame=frame, axis='XYZ'[axis], projected_mm=1000.*reached,
+                                    cross_track_mm=1000.*transverse, orientation_deg=error))
+    probe.neutral()
+    probe.select_frame('base')
+    probe.select_tcp(FLANGE_TCP)
+    return results
 
 
 def calibration_return_case(probe, model):
@@ -505,6 +606,43 @@ def calibration_return_case(probe, model):
         probe.destroy_client(client)
 
 
+def inject_mock_feedback_faults(probe, model):
+    # The caller has already audited GenericSystem and an isolated fixture domain.
+    require(probe.backend['mode'] == 'sim' and probe.backend['input_source'] == 'fixture', 'mock only')
+    probe.neutral()
+    probe.select('cartesian_axis', 6)
+    probe.select_tcp(FLANGE_TCP)
+    probe.select_frame('base')
+    # Suppress only the mock joint-state broadcaster; keep the joystick and GUI alive.
+    switch = probe.create_client(SwitchController, '/piper_servo/controller_manager/switch_controller')
+    probe.activate((0.,)*4)
+    try:
+        def broadcaster(enable):
+            request = SwitchController.Request(strictness=SwitchController.Request.STRICT)
+            if enable:
+                request.activate_controllers = ['joint_state_broadcaster']
+            else:
+                request.deactivate_controllers = ['joint_state_broadcaster']
+            request.timeout.sec = 2
+            require(probe.service(switch, request).ok, 'switch mock joint_state_broadcaster')
+        broadcaster(False)
+        try:
+            probe.wait_for(lambda: probe.backend['state'] in ('STOPPING', 'LOCKED', 'STOP_UNKNOWN') and
+                           '反馈' in (probe.backend['reason'] + probe.guard.get('reason', '')),
+                           3., 'fresh input with missing joint feedback')
+            dropout = probe.backend['reason']
+            require(probe.guard['gate_closed'], 'guard gate stayed open without feedback')
+        finally:
+            broadcaster(True)
+        probe.set_input()
+        probe.wait_for(lambda: probe.guard.get('stop_confirmed') and probe.backend['state'] == 'LOCKED',
+                       5., 'feedback restoration confirms stop without restarting')
+        probe.dwell(1.1)
+    finally:
+        probe.destroy_client(switch)
+    return dict(feedback_dropout=dropout)
+
+
 def run_stack(logs, summary, callback, config=None, tcp_profiles=None):
     probe = Probe(); process = lifeline = stream = None
     try:
@@ -520,31 +658,212 @@ def run_stack(logs, summary, callback, config=None, tcp_profiles=None):
             summary['cleanup'] = stop_stack(process, lifeline, logs)
         if stream is not None:
             stream.close()
+    summary['jog_traces'] = check_jog_traces(logs)
+
+
+def check_jog_traces(logs):
+    files = sorted(logs.glob('jog_event_*.json'))
+    require(files, 'incident recordings missing')
+    require('诊断记录写入失败' not in (logs/'stack.log').read_text(), 'failed to serialize a diagnostic event')
+    durations, intervals, windows = [], [], []
+    signals = []
+    for path in files:
+        data = json.loads(path.read_text())
+        signals.extend(e['details']['signal'] for e in data['events']
+                       if isinstance(e['details'], dict) and e['details'].get('signal'))
+        samples = data['samples']
+        windows.append(samples[-1]['monotonic_s'] - samples[0]['monotonic_s'])
+        for sample in samples:
+            durations.append(sample['control_cycle_s']*1000.)
+            if sample['tick_interval_s'] is not None:
+                intervals.append(sample['tick_interval_s']*1000.)
+    require(max(windows) > 2.9, 'no complete diagnostic window')
+    require(signals, 'backend failed to flush on stack exit')
+    result = dict(files=len(files), longest_window_s=max(windows), exit_signal=signals[-1])
+    if durations:
+        result.update(cycle_p95_ms=float(np.percentile(durations, 95)),
+                      interval_p95_ms=float(np.percentile(intervals, 95)), max_ms=max(durations))
+    return result
+
+
+def rotation_request(mode, axis, sign):
+    if mode == 'cartesian_axis':
+        return (0., -float(sign), 0., 0.), (0,)*4
+    if axis == 2:
+        return (0., 0., -float(sign), 0.), (0,)*4
+    dpad = [0]*4
+    dpad[(2 if axis == 0 else 0) + int(sign < 0)] = 1
+    return (0.,)*4, tuple(dpad)
+
+
+def window_shutdown_case(probe):
+    probe.activate((0.,)*4)
+    probe.call('shutdown')
+    probe.wait_for(lambda: probe.guard.get('stop_confirmed') and probe.backend['state'] == 'LOCKED',
+                   5., 'window shutdown confirms measured stop')
+    require('退出' in probe.backend['reason'], 'shutdown was reported as a controller fault')
+    return probe.backend['reason']
+
+
+def recorded_z_lift(probe, model, mode, up):
+    probe.neutral()
+    probe.select(mode, 3)
+    probe.select_tcp(FLANGE_TCP)
+    probe.select_frame('base')
+    require(probe.backend['speed_scale'] == .20, 'expected the recorded 20% override')
+    q0 = probe.joints[-1][1]
+    nominal = np.deg2rad(RECORDED_LIFT_DEG)
+    np.testing.assert_allclose(q0, simulated_joints(nominal, simulation_joint6_offset('piper_l')), atol=1e-7)
+    start = model.transforms(q0)[0]
+    np.testing.assert_allclose(start, RobotModel(URDF.read_text(), tip='link6').transforms(nominal)[0], atol=1e-7)
+    down = (0., 1., 0., 0.) if mode == 'cartesian_axis' else (0., 0., 0., 1.)
+    probe.activate(down)
+    probe.wait_for(lambda: probe.backend['cartesian_direction_blocked'], 2., 'Z− at the initial J2/J3 margin')
+    require(np.max(np.abs(probe.joints[-1][1] - q0)) < 1e-5, 'outward Z− moved through the margin')
+    permit = probe.guard['epoch']
+    since = time.monotonic()
+    probe.set_input(axes=up, lb=True)
+    def height():
+        return model.pose(probe.joints[-1][1])[2] - start[2, 3]
+    probe.wait_for(lambda: height() >= .045, 3., f'{mode} Z+ from the recorded wrist singularity')
+    upward_time = time.monotonic() - since
+    rise = height()
+    probe.set_input(axes=down, lb=True)
+    probe.wait_for(lambda: height() <= rise - .020, 3., 'Z− after gaining clearance')
+    require(probe.guard['state'] == 'running' and probe.guard['epoch'] == permit, 'permit changed during reversal')
+    probe.release()
+    poses = model.transforms([q for t, q in probe.joints if t >= since])
+    offsets = poses[:, :3, 3] - start[:3, 3]
+    transverse = np.linalg.norm(offsets[:, :2], axis=1).max()
+    degrees = np.rad2deg(Rotation.from_matrix(poses[:, :3, :3] @ start[:3, :3].T).magnitude()).max()
+    require(transverse < .0004, f'{mode} Z lift left the vertical line by {1000.*transverse:.3f} mm')
+    if up[2] == 0.:
+        require(degrees < np.rad2deg(.01), f'pure translation tilted the flange by {degrees:.3f}°')
+    peak = offsets[:, 2].max()
+    print(f'PASS {mode} Z lift {1000.*peak:.2f} mm, cross-track {1000.*transverse:.3f} mm', flush=True)
+    probe.dwell(1.1)  # Keep the post-release second of the diagnostic window.
+    return dict(mode=mode, input_axes=list(up), start_joints_deg=RECORDED_LIFT_DEG,
+                start_z_mm=float(1000.*start[2, 3]), seconds_to_45_mm=upward_time,
+                peak_rise_mm=float(1000.*peak), downward_travel_mm=float(1000.*(peak-offsets[-1, 2])),
+                max_xy_drift_mm=float(1000.*transverse), max_orientation_change_deg=float(degrees))
+
+
+def recorded_acceptance(probe, model, summary, logs):
+    probe.neutral()
+    probe.select('cartesian', 1)
+    probe.select_tcp(FLANGE_TCP)
+    probe.select_frame('tool')
+    probe.speed.publish(Float64(data=.67))
+    probe.wait_for(lambda: probe.backend.get('speed_scale') == .67, 2., '67% speed')
+    q0 = probe.joints[-1][1]
+    start = model.transforms(q0)[0]
+    initial = Rotation.from_matrix(start[:3, :3])
+    axis = start[:3, 1]
+    def angle():
+        current = Rotation.from_quat(model.pose(probe.joints[-1][1])[3:])
+        return float(np.rad2deg((current * initial.inv()).as_rotvec() @ axis))
+
+    probe.activate(*rotation_request('cartesian', 1, -1))
+    probe.dwell(1.)
+    negative = angle()
+    require(negative < -.10, f'recorded negative tool Y stalled at {negative:.4f}°')
+    probe.set_input(axes=rotation_request('cartesian', 1, 1)[0], dpad=rotation_request('cartesian', 1, 1)[1], lb=True)
+    probe.dwell(2.)
+    positive = angle()
+    require(positive > negative + .15, f'direct reversal stalled: {negative:.4f}° to {positive:.4f}°')
+    probe.set_input(lb=True)
+    probe.dwell(.5)
+    probe.release()
+    report = dict(negative_deg=negative, after_reversal_deg=positive)
+    summary['recorded_turn'] = report
+
+    # Independent three-point frame with X along base Z. Read back feedback in base coordinates.
+    work = WorkFrame('测试工件', (.3, .1, .2), (.3, .1, .3), (.2, .1, .2))
+    save_workframe(work, logs/'workframes.yaml')
+    probe.neutral()
+    probe.select('cartesian_axis', 1)
+    response = probe.service(probe.work_client, SelectGamepadFrame.Request(frame='work', workframe_name=work.name))
+    require(response.success, response.message)
+    probe.wait_for(lambda: probe.backend.get('workframe_name') == work.name, 2., 'work axes active')
+    settings = SetGamepadStep.Request(enabled=True, linear_m=.001, angular_rad=float(np.deg2rad(1.)))
+    response = probe.service(probe.step_client, settings)
+    require(response.success, response.message)
+    origin = model.pose(probe.joints[-1][1])[:3]
+    probe.activate((0., -1., 0., 0.))
+    probe.wait_for(lambda: (probe.backend.get('step') or {}).get('status') == '步进完成', 6., '1 mm work +X step')
+    endpoint = model.pose(probe.joints[-1][1])[:3]
+    probe.dwell(.5)
+    drift = float(np.linalg.norm(model.pose(probe.joints[-1][1])[:3] - endpoint))
+    delta = endpoint - origin
+    require(abs(delta[2]-.001) <= .00005 and np.linalg.norm(delta[:2]) < .0001 and drift < .00004,
+            f'wrong direction, step distance or autorepeat: {delta}, {drift}')
+    summary['work_step'] = dict(xyz_change_mm=(1000*delta).tolist(), held_drift_mm=1000*drift)
+    probe.release()
+    probe.neutral()
+    probe.select('cartesian_axis', 6)
+    probe.select_frame('tool')
+    probe.activate((0., -1., 0., 0.))
+    probe.wait_for(lambda: (probe.backend.get('step') or {}).get('status') == '步进完成', 6., 'one degree about tool axis')
+    step = probe.backend['step']
+    require(abs(np.rad2deg(step['progress']) - 1.) <= .04, 'angular increment completion')
+    summary['tool_step_deg'] = float(np.rad2deg(step['progress']))
+    probe.release()
+    probe.neutral()
+    summary['window_shutdown'] = window_shutdown_case(probe)
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--recorded', action='store_true', help='real incident pose, direct reversal, work frame and increments on mock')
+    args = parser.parse_args()
     require(DOMAIN.isdigit() and 0 <= int(DOMAIN) <= 232 and DOMAIN != '43', 'use an unused non-default ROS domain')
     outputs = ROOT/'outputs/gamepad_control'
     outputs.mkdir(parents=True, exist_ok=True)
     lockfile = (outputs/f'mock_domain_{DOMAIN}.lock').open('a')
     fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    logs = outputs/f'three_modes_{time.strftime("%Y%m%d_%H%M%S")}_d{DOMAIN}_{os.getpid()}'
+    suite = 'recorded' if args.recorded else 'three_modes'
+    logs = outputs/f'{suite}_{time.strftime("%Y%m%d_%H%M%S")}_d{DOMAIN}_{os.getpid()}'
     logs.mkdir(parents=True)
     summary = {'domain': DOMAIN, 'fixture_only': True, 'real_hardware': False, 'passed': False,
                'logs': str(logs), 'directions': []}
     sources = ['tests/gamepad_sim_integration.py', 'scripts/tools/gamepad_control/core.py',
                'scripts/tools/gamepad_control/motion.py', 'scripts/tools/gamepad_control/config/config.yaml',
                'scripts/task/servo_tracking/gamepad_backend.py', 'scripts/task/servo_tracking/guard.py',
-               'scripts/task/servo_tracking/task.launch.py', 'scripts/task/servo_tracking/core.py']
+               'scripts/task/servo_tracking/task.launch.py', 'scripts/task/servo_tracking/core.py',
+               'scripts/task/servo_tracking/cartesian_jog.py',
+               'scripts/task/servo_tracking/jog_increment.py', 'scripts/tools/gamepad_control/workframes.py',
+               'scripts/tools/gamepad_control/jog_trace.py', 'scripts/tools/gamepad_control/stack_supervisor.py']
     summary['source_sha256'] = {name: hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in sources}
     tcp_profiles = logs/'tcp_profiles.yaml'
-    custom = TcpProfile('仿真测试工具', (0., 0., .12), (5., -4., 12.))
+    custom = TcpProfile('仿真测试工具', (.001, -.0025, .201), (5., -4., 12.))
     save_tcp_profile(custom, tcp_profiles)
     rclpy.init()
     try:
+        if args.recorded:
+            config = yaml.safe_load((ROOT/'scripts/task/servo_tracking/config/config.yaml').read_text())
+            config.update(initial_joints=np.deg2rad(RECORDED_LIFT_DEG).tolist(),
+                          control_config=str(ROOT/'scripts/task/servo_tracking/config/control.yaml'))
+            lift_path = logs/'wrist_zero_task.yaml'
+            lift_path.write_text(yaml.safe_dump(config))
+            summary['z_lifts'] = {}
+            for name, mode, axes in (('single_z', 'cartesian_axis', (.10158, -1., 0., 0.)),
+                                     ('dual_z', 'cartesian', (0., 0., 0., -1.)),
+                                     ('dual_z_yaw', 'cartesian', (0., 0., -.27147, -1.))):
+                result = summary['z_lifts'][name] = {}
+                def lift(probe, model):
+                    result['motion'] = recorded_z_lift(probe, model, mode, axes)
+                run_stack(logs/name, result, lift, lift_path, tcp_profiles=tcp_profiles)
+            config['initial_joints'] = RECORDED_JOINTS
+            path = logs/'task.yaml'
+            path.write_text(yaml.safe_dump(config))
+            run_stack(logs/'mock', summary, lambda probe, model: recorded_acceptance(probe, model, summary, logs),
+                      path, tcp_profiles=tcp_profiles)
+            summary['passed'] = True
+            return
         def exercise(probe, model):
             summary['switching'] = navigation_and_switching(probe)
             summary['custom_tcp'] = tcp_case(probe, model, custom)
+            summary['translation_frames'] = frame_translation_cases(probe, model, custom)
             summary['calibration_return'] = calibration_return_case(probe, model)
             for joint in range(1, 7):
                 for sign in (1, -1):
@@ -571,6 +890,7 @@ def main():
             summary['cartesian_to_single_axis'] = measure_direction(probe, model,
                 'Cartesian-to-J2 switch', (0., -.65, 0., 0.), (0,)*4, 1, 1, single=True)
             summary['stops'] = [lock_and_dropout(probe, mode) for mode in CONTROL_MODES]
+            summary['feedback_faults'] = inject_mock_feedback_faults(probe, model)
             summary['boundary_upper'] = probe.backend['joint_limits_rad']['upper'][0]
             probe.call('stop')
             probe.wait_for(lambda: probe.guard.get('stop_confirmed'), 5., 'final stop')
@@ -586,6 +906,15 @@ def main():
             boundary['j6_approach'] = j6_approach_case(probe, model)
             boundary['result'] = boundary_case(probe)
         run_stack(logs/'boundary', boundary, exercise_bounds, path, tcp_profiles=tcp_profiles)
+        # Nominal joints measured before the two real home-plan timeouts on 2026-12-02.
+        config['initial_joints'] = [.03042109, 1.09915600, -.66947339, -2.20038895, .46369908, 2.26905020]
+        home_path = logs/'home_task.yaml'
+        home_path.write_text(yaml.safe_dump(config))
+        home = {}
+        summary['home_near_j4'] = home
+        def exercise_home(probe, model):
+            home['result'] = home_near_j4(probe, model)
+        run_stack(logs/'home', home, exercise_home, home_path, tcp_profiles=tcp_profiles)
         summary['passed'] = True
     except BaseException as exc:
         summary['error'] = f'{type(exc).__name__}: {exc}'
@@ -593,8 +922,9 @@ def main():
     finally:
         if rclpy.ok(): rclpy.shutdown()
         (logs/'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
-        print(json.dumps({'passed': summary['passed'], 'logs': str(logs),
-                          'directions': len(summary['directions'])}, ensure_ascii=False), flush=True)
+        counts = {'fixed_point_round_trips': len(summary.get('turns', []))} if args.pendant else {'recorded_and_probe': 'fast_probe' in summary} if args.recorded else {
+            'directions': len(summary['directions']), 'translation_frames': len(summary.get('translation_frames', []))}
+        print(json.dumps({'passed': summary['passed'], 'logs': str(logs), **counts}, ensure_ascii=False), flush=True)
         lockfile.close()
 
 

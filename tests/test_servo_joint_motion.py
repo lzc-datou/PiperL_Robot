@@ -1,7 +1,8 @@
 """Guard joint-planning lifecycle/ownership tests; all ROS services are fakes."""
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
+import os
 import threading
 import time
 import unittest
@@ -33,6 +34,16 @@ class FakeController:
         return future
 
 
+@unittest.skipUnless(ROS, 'Requires ROS message types')
+class ValidationProcessTests(unittest.TestCase):
+    def test_production_validator_runs_outside_guard_interpreter(self):
+        guard = NS(visual_mode=False, visit_mode=False, create_service=Mock(), create_client=Mock())
+        with patch('scripts.task.servo_tracking.joint_motion.ActionClient'):
+            motion = JointMotion(guard)
+        self.addCleanup(motion.shutdown)
+        self.assertNotEqual(motion.validator.submit(os.getpid).result(timeout=8.), os.getpid())
+
+
 @unittest.skipUnless(ROS, 'Use the ROS runtime wrapper; never initializes ROS')
 class ServoJointMotionTests(unittest.TestCase):
     def setUp(self):
@@ -46,7 +57,7 @@ class ServoJointMotionTests(unittest.TestCase):
         self.planner, self.controller = recovery.FakeService(), FakeController()
         self.g.create_client, self.g.create_service = Mock(return_value=self.planner), Mock()
         with patch('scripts.task.servo_tracking.joint_motion.ActionClient', return_value=self.controller):
-            self.motion = JointMotion(self.g)
+            self.motion = JointMotion(self.g, validator=ThreadPoolExecutor(max_workers=1))
         self.g.joint = self.motion
         self.addCleanup(self.motion.shutdown)
         self.validator = patch('scripts.task.servo_tracking.core.validate_joint_plan', return_value=2.).start()

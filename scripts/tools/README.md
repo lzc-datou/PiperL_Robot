@@ -4,7 +4,7 @@
 
 | 工具 | 用途 |
 | --- | --- |
-| [gamepad_control](gamepad_control/README.md) | 单关节点动、笛卡尔组合与单轴点动，支持实体输入、可见仿真与实机操作 |
+| [gamepad_control](gamepad_control/README.md) | 单关节点动、基座轴、工具轴或工件轴笛卡尔点动、单轴步进和所选 TCP 姿态调整，支持仿真与实机 |
 | [control_panel](control_panel/README.md) | 硬件准备：CAN 连接、使能、重置、回零与阻尼急停 |
 | [monitoring](monitoring/README.md) | CAN 关节和 TCP 位姿监控、范围记录、点位保存及只读手柄链路采样 |
 | [tcp_calibration](tcp_calibration/README.md) | 标定点采样、工具坐标系定义、TCP 参数保存及 MoveIt 导出 |

@@ -1,0 +1,101 @@
+diff --git a/pyAgxArm/protocols/can_protocol/drivers/core/table_driven.py b/pyAgxArm/protocols/can_protocol/drivers/core/table_driven.py
+index fb1fe30911a1f4357367cb6d39eeae1bc1505bcc..c5186b9a6aa3137219b727ac82314fd60e688c40 100644
+--- a/pyAgxArm/protocols/can_protocol/drivers/core/table_driven.py
++++ b/pyAgxArm/protocols/can_protocol/drivers/core/table_driven.py
+@@ -1,5 +1,7 @@
+ from typing import Any, Callable, Type, Optional, Union, List, Tuple, Dict
+ 
++from threading import Lock
++
+ import can
+ 
+ from ...msgs.core.msg_abstract import MessageAbstract
+@@ -30,6 +32,7 @@ class TableDriven:
+     _tx_map: Dict[str, TxSpec]
+ 
+     def __init__(self, fps_manager: FPSManager):
++        self.feedback_lock = Lock()
+         self._fps_manager = fps_manager
+         self._rx_map = {}
+         self._tx_map = {}
+@@ -52,9 +55,10 @@ class TableDriven:
+             return None
+ 
+         attr_name, msg_cls, decoder = spec
+-        cached = self._get_or_create_cached_msg(attr_name=attr_name, msg_cls=msg_cls)
+-        decoder(cached.msg, rx_can_frame.data)
+-        cached.timestamp = rx_can_frame.timestamp
++        with self.feedback_lock:
++            cached = self._get_or_create_cached_msg(attr_name=attr_name, msg_cls=msg_cls)
++            decoder(cached.msg, rx_can_frame.data)
++            cached.timestamp = rx_can_frame.timestamp
+         return cached
+ 
+     # ---------- TX ----------
+diff --git a/pyAgxArm/protocols/can_protocol/drivers/piper/default/driver.py b/pyAgxArm/protocols/can_protocol/drivers/piper/default/driver.py
+index 3e6224d97dd83b6ab6a3d9eadcb9f95f90a489ae..327ef026adbcb9fc137d09ed84a83e70a7661644 100644
+--- a/pyAgxArm/protocols/can_protocol/drivers/piper/default/driver.py
++++ b/pyAgxArm/protocols/can_protocol/drivers/piper/default/driver.py
+@@ -1,4 +1,6 @@
+ import copy
++import math
++import time
+ from typing import Optional, Callable, TypeVar, List
+ from typing_extensions import Literal
+ 
+@@ -307,36 +309,25 @@ class Driver(ArmDriverAbstract):
+         >>>     print(ja.msg)
+         >>>     print(ja.hz, ja.timestamp)
+         """
+-        joint_angles: Optional[
+-            MessageAbstract[ArmMsgFeedbackJointStates]
+-        ] = None
+-        if getattr(self, "_joint_angles", None) is None:
+-            self._joint_angles = MessageAbstract(
+-                msg=list([0.0] * self._JOINT_NUMS),
+-                msg_type=ArmMsgFeedbackJointStates.type_,
+-            )
+-        if getattr(self._parser, "joint_12", None) is not None:
+-            joint_angles = self._parser.joint_12
+-            self._joint_angles.msg[0] = joint_angles.msg.joint_1
+-            self._joint_angles.msg[1] = joint_angles.msg.joint_2
+-        if getattr(self._parser, "joint_34", None) is not None:
+-            joint_angles = self._parser.joint_34
+-            self._joint_angles.msg[2] = joint_angles.msg.joint_3
+-            self._joint_angles.msg[3] = joint_angles.msg.joint_4
+-        if getattr(self._parser, "joint_56", None) is not None:
+-            joint_angles = self._parser.joint_56
+-            self._joint_angles.msg[4] = joint_angles.msg.joint_5
+-            self._joint_angles.msg[5] = joint_angles.msg.joint_6
+-        if joint_angles is not None:
+-            self._joint_angles.timestamp = joint_angles.timestamp
+-            self._joint_angles.hz = self._ctx.fps.get_fps(
+-                joint_angles.msg_type)
+-            if Validator.is_joints(
+-                self._joint_angles.msg,
+-                length=self._JOINT_NUMS
+-            ):
+-                return self._joint_angles
+-        return None
++        with self._parser.feedback_lock:
++            groups = [getattr(self._parser, name, None) for name in ("joint_12", "joint_34", "joint_56")]
++            if any(group is None for group in groups):
++                return None
++            stamps = [group.timestamp for group in groups]
++            if not all(math.isfinite(stamp) for stamp in stamps):
++                return None
++            oldest, newest = min(stamps), max(stamps)
++            now = time.time()
++            if now - oldest > .25 or newest - now > .1 or newest - oldest > .05:
++                return None
++            angles = [value for i, group in enumerate(groups) for value in
++                      (getattr(group.msg, f"joint_{2*i+1}"), getattr(group.msg, f"joint_{2*i+2}"))]
++        if not Validator.is_joints(angles, length=self._JOINT_NUMS):
++            return None
++        result = MessageAbstract(msg=angles, msg_type=ArmMsgFeedbackJointStates.type_)
++        result.timestamp = oldest
++        result.hz = min(self._ctx.fps.get_fps(group.msg_type) for group in groups)
++        return result
+ 
+     def get_flange_pose(self):
+         """Get current flange pose feedback.

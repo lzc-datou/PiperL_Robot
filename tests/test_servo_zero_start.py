@@ -1,5 +1,5 @@
 """Bounded zero-edge planning references; fake services only, no ROS init."""
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import MethodType, SimpleNamespace as NS
 from unittest.mock import Mock, patch
@@ -82,7 +82,7 @@ class ServoZeroStartTests(unittest.TestCase):
         self.planner, self.controller = recovery.FakeService(), FakeController()
         self.g.create_client, self.g.create_service = Mock(return_value=self.planner), Mock()
         with patch('scripts.task.servo_tracking.joint_motion.ActionClient', return_value=self.controller):
-            self.motion = JointMotion(self.g)
+            self.motion = JointMotion(self.g, validator=ThreadPoolExecutor(max_workers=1))
         self.g.joint = self.motion
         self.addCleanup(self.motion.shutdown)
 

@@ -1,12 +1,16 @@
-"""Backend-owned joint and base-frame TCP velocity teleoperation."""
-from dataclasses import dataclass
+"""Joint and Cartesian jogging around the selected TCP in base or tool axes."""
+from collections import deque
+from dataclasses import dataclass, field
 import json
 import os
+from pathlib import Path
+import signal
 import sys
 import time
 ROOT = os.environ.get('PIPERL_ROOT')
 if ROOT and ROOT not in sys.path: sys.path.insert(0, ROOT)
 import numpy as np
+from scipy.spatial.transform import Rotation
 import rclpy
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
@@ -16,17 +20,22 @@ from std_srvs.srv import Trigger, SetBool
 from moveit_msgs.srv import ServoCommandType
 from control_msgs.msg import JointJog
 from piper_servo_tracking.msg import GamepadInput
-from piper_servo_tracking.srv import GamepadCalibrationReturn, SelectGamepadControl, SelectGamepadTcp, PlanJointTarget
-from .core import (JOINTS, SERVO_MAX_EXPECTED_LATENCY_S, FreshJoints, RobotModel, load_config,
-                   damped_joint_velocity, joint_speed_limits, vector)
+from piper_servo_tracking.srv import (GamepadCalibrationReturn, PlanJointTarget, SelectGamepadControl,
+                                      SelectGamepadTcp, SetGamepadStep, SelectGamepadFrame)
+from .core import (JOINTS, SERVO_MAX_EXPECTED_LATENCY_S, FreshJoints, RobotModel, capped, damped_joint_velocity, load_config,
+                   gamepad_sample_time, gamepad_stop_buttons, joint_speed_limits, vector)
+from .jog_increment import IncrementSettings, JogIncrement
 from .joint_motion import CALIBRATION_RETURN, CALIBRATION_RETURN_LEASE_S
 from .stop_observer import StopObserver
 from scripts.tools.gamepad_control.core import (
-    CONTROL_MODE_LABELS, CONTROL_MODES, SELECTABLE_AXES,
+    CONTROL_MODE_LABELS, REFERENCE_FRAMES, SELECTABLE_AXES,
     InputFrame, InputGate, map_velocity, map_single_axis_velocity, map_cartesian_axis_velocity, input_is_neutral,
     ControlState, ControlSelection, VelocityIntentFilter, stop_confirmed_for_generation,
     home_input_neutral)
-from scripts.tools.gamepad_control.motion import limit_joint_velocity
+from scripts.tools.gamepad_control.motion import directional_joint_limit
+from .cartesian_jog import JogLimits, base_twist, cartesian_step
+from scripts.tools.gamepad_control.jog_trace import JogTrace
+from scripts.tools.gamepad_control.workframes import load_workframes
 from scripts.tools.gamepad_control.settings import load_tool_config
 from scripts.tools.gamepad_control.tcp_profiles import TCP_PROFILES_PATH, builtin_tcp_profiles, load_tcp_profiles
 
@@ -46,6 +55,20 @@ class CalibrationReturn:
     message: str = '正在准备回到记录点'
 
 
+@dataclass
+class CartesianJogState:
+    last_update: float | None = None
+    translating: bool = False
+    turning: bool = False
+    blocked: bool = False
+    blocked_joint: int = 0
+    line_origin: np.ndarray | None = None
+    line_axis: np.ndarray | None = None
+    translation_orientation: Rotation | None = None
+    forecast: JogLimits = field(default_factory=JogLimits)
+    increment: JogIncrement = field(default_factory=JogIncrement)
+
+
 class GamepadBackend(Node):
     def __init__(self):
         super().__init__('gamepad_backend')
@@ -57,31 +80,48 @@ class GamepadBackend(Node):
         gp_path = self.get_parameter('gamepad_config').value
         self.gp = load_tool_config(gp_path)
         self.intent_filter = VelocityIntentFilter(self.gp['input_filter_time_constant_s'])
+        self.cartesian_jog = CartesianJogState()
         self.requested_tcp_velocity = self.filtered_tcp_velocity = (0.,)*6
         self.requested_joint_velocity = self.filtered_joint_velocity = (0.,)*6
         self.bound_scale = 1.
-        self.selection = ControlSelection(speed_scales={
-            name: self.gp['default_speed_scale'] for name in CONTROL_MODES})
+        self.latched_bound = 0
+        self.selection = ControlSelection(speed_scale=self.gp['default_speed_scale'])
         self.selection_observer = StopObserver(self.gp['stop_settle_window_s'], self.gp['stop_joint_span_rad'])
         self.robot_description = self.get_parameter('robot_description').value
         self.tcp_profiles_file = self.get_parameter('tcp_profiles_file').value
+        self.workframes_file = Path(self.tcp_profiles_file).with_name('workframes.yaml')
+        self.workframe = self.work_rotation = None
+        self.step_settings = IncrementSettings()
+        self.last_step = None
         self.builtin_tcps = builtin_tcp_profiles(self.config['tcp_offset'])
         self.active_tcp = self.builtin_tcps[-1]
         self.model = self._tcp_model(self.active_tcp)
         self.feedback = FreshJoints()
+        self.measurements = deque(maxlen=8)
+        self.interpolated, self.forwarded = FreshJoints(), FreshJoints()
+        self.last_jog = (0.,)*6
+        self.bound_direction = 0
+        log_dir = os.environ.get('PIPERL_GAMEPAD_LOG_DIR') or (
+            Path(ROOT or '.') / 'outputs/gamepad_control' / f'jog_{time.time_ns()}_{os.getpid()}')
+        self.trace = JogTrace(log_dir, self.gp['control_rate_hz'], self.get_logger().warning)
+        self.last_tick = None
         self.queued_motion = None
         self.input_gate = InputGate(self.gp['input_timeout_s'])
         self.control = ControlState(self.gp['neutral_dwell_s'], self.gp['deadzone'])
         self.input = None; self.input_seen = 0.; self.input_error = '等待手柄输入'
+        self.input_stamp = 0.
         self.device_name=''; self.connection_type='unknown'; self.input_source=''
         self.ui_seen = 0.
         self.session = 0; self.epoch = 0; self.permit_future = None
         self.phase, self.reason = 'WAITING', '等待手柄与反馈'
         self.guard_state, self.guard_status = 'unknown', {}
         self.guard_seen=0.
+        self.prepare_guard_epoch = -1
+        self.prepare_started = 0.
         self.after_stop = 'ARMED'; self.stop_started = 0.; self.disable_future = None
         self.stop_generation_required = 0
         self.stop_reason = ''
+        self.rearm_after = 0.
         self.home_hold_started = None
         self.home_plan_id = ''
         self.home_future = None
@@ -101,6 +141,9 @@ class GamepadBackend(Node):
         self.servo_switched = False
         self.create_subscription(GamepadInput, 'gamepad/input', self.on_input, 10)
         self.create_subscription(JointState, 'feedback/joint_states' if self.mode == 'real' else 'commanded_joint_states', self.on_feedback, 1)
+        if self.mode == 'real':
+            self.create_subscription(JointState, 'commanded_joint_states', self.on_interpolated, 3)
+            self.create_subscription(JointState, 'control/joint_states', self.on_forwarded, 3)
         self.create_subscription(JointState, 'guard/trajectory_tail', self.on_trajectory_tail, 1)
         self.create_subscription(String, 'guard/status', self.on_guard, 1)
         self.create_subscription(Float64, 'gamepad/ui_heartbeat', self.on_ui_heartbeat, 1)
@@ -109,9 +152,13 @@ class GamepadBackend(Node):
         self.create_service(Trigger, 'gamepad/start', self.start_session)
         self.create_service(Trigger, 'gamepad/end', self.end_session)
         self.create_service(Trigger, 'gamepad/stop', self.stop_session)
+        self.create_service(Trigger, 'gamepad/shutdown', self.shutdown_session)
         self.create_service(Trigger, 'gamepad/recover', self.recover_session)
         self.create_service(SelectGamepadControl, 'gamepad/select_control', self.select_control)
         self.create_service(SelectGamepadTcp, 'gamepad/select_tcp', self.select_tcp)
+        self.create_service(SetBool, 'gamepad/use_tool_axes', self.select_reference_frame)
+        self.create_service(SelectGamepadFrame, 'gamepad/select_frame', self.select_frame)
+        self.create_service(SetGamepadStep, 'gamepad/set_step', self.set_step)
         self.create_service(GamepadCalibrationReturn, 'gamepad/calibration_return', self.set_calibration_return)
         self.create_timer(1./self.gp['control_rate_hz'], self.tick)
         self.create_timer(.1, self.publish_status)
@@ -122,6 +169,17 @@ class GamepadBackend(Node):
         self.feedback.update(msg.name, msg.position, stamp)
         if self.feedback.stamp > previous and not self.feedback.error:
             self.selection_observer.observe(self.feedback.stamp, self.feedback.received, self.feedback.q)
+            self.measurements.append((self.feedback.stamp, self.feedback.q))
+            if self.mode == 'sim':
+                self.on_interpolated(msg)
+
+    def on_interpolated(self, msg):
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        self.interpolated.update(msg.name, msg.position, stamp)
+
+    def on_forwarded(self, msg):
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        self.forwarded.update(msg.name, msg.position, stamp)
 
     def on_trajectory_tail(self, msg):
         if self.phase != 'ACTIVE' or self.guard_state != 'running' or list(msg.name) != JOINTS:
@@ -196,12 +254,14 @@ class GamepadBackend(Node):
             return False, str(exc)
         self._reset_selection_motion()
         axes = SELECTABLE_AXES.get(control_mode)
-        axis_label = axes[axis_index-1] if axes else '基座坐标系'
+        axis_label = axes[axis_index-1] if axes else REFERENCE_FRAMES[self.selection.reference_frame]
         self.reason = f'{CONTROL_MODE_LABELS[control_mode]} · {axis_label}。松开方向键并回中后重新按 LB'
         return True, self.reason
 
     def _reset_selection_motion(self):
         self.epoch += 1
+        self.last_step = None
+        self.cartesian_jog = CartesianJogState()
         self._publish_zero()
         # A selection never opens the guard. Its next enable must execute the
         # existing hold/sync/unpause barrier, which clears Servo's rolling state.
@@ -218,6 +278,58 @@ class GamepadBackend(Node):
 
     def _tcp_model(self, profile):
         return RobotModel(self.robot_description, tip='link6', tip_offset=profile.model_offset())
+
+    def select_reference_frame(self, request, response):
+        return self._set_frame('tool' if request.data else 'base', '', response)
+
+    def select_frame(self, request, response):
+        return self._set_frame(request.frame, request.workframe_name, response)
+
+    def _set_frame(self, frame, name, response):
+        if self.selection.control_mode == 'single_axis' or not self._selection_ready():
+            response.message = '请在笛卡尔模式停稳、松键并回中后切换参考轴'
+            return response
+        if frame not in REFERENCE_FRAMES:
+            response.message = '未知点动参考轴'
+            return response
+        profile = None
+        if frame == 'work':
+            try:
+                profile = next((item for item in load_workframes(self.workframes_file) if item.name == name), None)
+            except (OSError, ValueError) as exc:
+                response.message = str(exc)
+                return response
+            if profile is None:
+                response.message = '工件坐标系不存在，请刷新列表'
+                return response
+        if frame != self.selection.reference_frame or profile != self.workframe:
+            self.workframe = profile
+            self.work_rotation = profile.rotation() if profile else None
+            self.selection.reference_frame = frame
+            self.selection.revision += 1
+            self._reset_selection_motion()
+        response.success = True
+        response.message = f'当前点动参考轴 · {profile.name if profile else REFERENCE_FRAMES[frame]}'
+        self.publish_status()
+        return response
+
+    def set_step(self, request, response):
+        if self.selection.control_mode != 'cartesian_axis' or not self._selection_ready():
+            response.message = '请在笛卡尔单轴停稳、松键并回中后切换步长'
+            return response
+        try:
+            settings = IncrementSettings(request.enabled, request.linear_m, request.angular_rad)
+        except ValueError as exc:
+            response.message = str(exc)
+            return response
+        if settings != self.step_settings:
+            self.step_settings = settings
+            self.selection.revision += 1
+            self._reset_selection_motion()
+        response.success = True
+        response.message = '单轴步进' if settings.enabled else '连续点动'
+        self.publish_status()
+        return response
 
     def select_tcp(self, request, response):
         response.success = False
@@ -284,6 +396,7 @@ class GamepadBackend(Node):
         return response
 
     def on_guard(self, msg):
+        previous_state, previous_epoch = self.guard_state, self.guard_status.get('epoch')
         try: self.guard_status = json.loads(msg.data)
         except (ValueError, TypeError): return
         self.guard_seen=time.monotonic()
@@ -292,7 +405,12 @@ class GamepadBackend(Node):
             self.queued_motion = None
         if self.phase in ('HOME_PLANNING', 'HOMING'):
             self._observe_home_status()
-        if self.phase == 'PREPARING' and self.guard_state == 'running':
+        guard_epoch = int(self.guard_status.get('epoch', -1))
+        if (self.phase == 'ARMED' and self.guard_state == 'fault' and
+                (previous_state != 'fault' or guard_epoch != previous_epoch)):
+            self._begin_stop('LOCKED', str(self.guard_status.get('reason', 'Guard 故障')),
+                             guard_already_stopped=True)
+        if self.phase == 'PREPARING' and self.guard_state == 'running' and guard_epoch > self.prepare_guard_epoch:
             if self._current_permit():
                 self.phase, self.reason = 'ACTIVE', '控制中 · 松开 LB 停止'
             else:
@@ -305,6 +423,9 @@ class GamepadBackend(Node):
         stop_requested_at = float(self.guard_status.get('stop_requested_at', 0.))
         stop_is_current = (stop_generation >= self.stop_generation_required and
                            stop_requested_at >= self.stop_started-.10)
+        if (self.phase == 'STOPPING' and stop_is_current and self.guard_state == 'fault'
+                and self.after_stop in ('ARMED', 'HOME_ARMING')):
+            self._begin_stop('LOCKED', str(self.guard_status.get('reason', 'Guard 故障')))
         if (self.phase == 'STOPPING' and self.guard_status.get('stop_confirmed') and stop_is_current
                 and not self.guard_status.get('pending_joint_actions', 0)):
             if self.after_stop == 'ARMED':
@@ -313,8 +434,8 @@ class GamepadBackend(Node):
                     self.after_stop, self.stop_reason = 'LOCKED', error
             self.phase, self.reason = self.after_stop, self.stop_reason or self.guard_status.get('reason','已停止')
             if self.phase == 'ARMED':
-                self.control.start()
-            elif self.phase == 'WAITING':
+                self.rearm_after = self.guard_seen
+            if self.phase == 'WAITING':
                 self.control = ControlState(self.gp['neutral_dwell_s'], self.gp['deadzone'])
         if self.phase == 'STOP_UNKNOWN' and self.guard_status.get('stop_confirmed') and stop_is_current:
             self.phase, self.reason = 'LOCKED', '停止已确认；请检查后手动恢复'
@@ -322,22 +443,29 @@ class GamepadBackend(Node):
         # has been accepted but its first pausing status has not arrived.  Do
         # not revoke that in-flight request; a rejected service is handled by
         # _prepared(), and idle after ACTIVE remains a hard stop.
-        if ((self.phase == 'PREPARING' and self.guard_state in ('fault','paused','holding')) or
+        if ((self.phase == 'PREPARING' and guard_epoch != self.prepare_guard_epoch and
+             self.guard_state in ('fault','paused','holding')) or
                 (self.phase == 'ACTIVE' and self.guard_state in ('fault','paused','holding','idle'))):
-            self._begin_stop('LOCKED','独立 guard 已撤销执行许可：'+str(self.guard_status.get('reason','状态异常')),
+            recoverable = self.guard_state == 'paused' and self.guard_status.get('pause_cause') == 'gamepad_lb_released'
+            self._begin_stop('ARMED' if recoverable else 'LOCKED',
+                             str(self.guard_status.get('reason','独立 Guard 已撤销执行许可')),
                              guard_already_stopped=self.guard_state in ('fault','paused','holding'))
 
     def _fresh_input(self):
         return (self.input is not None and self.input.connected and
-                time.monotonic()-self.input_seen <= self.gp['input_timeout_s'])
+                time.monotonic()-min(self.input_seen, self.input.received_at) <= self.gp['input_timeout_s'])
 
     def _healthy(self):
         try:
-            q = self.feedback.get(self.config['feedback_timeout'])
-            self.model.check_feedback(q, self.config.get('zero_feedback_tolerance',0.) if self.mode == 'real' else 0.)
+            self._checked_feedback()
             return True
         except ValueError:
             return False
+
+    def _checked_feedback(self):
+        q = self.feedback.get(self.config['feedback_timeout'])
+        self.model.check_feedback(q, self.config.get('zero_feedback_tolerance', 0.) if self.mode == 'real' else 0.)
+        return q
 
     def _current_permit(self):
         return (self._fresh_input() and self.input.lb and not self.input.b and
@@ -361,13 +489,19 @@ class GamepadBackend(Node):
 
     def on_input(self, msg):
         now = time.monotonic()
+        self.input_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         motion = self._active_calibration_return()
         dpad_was_released = self._fresh_input() and not any(self.input.dpad)
         try:
-            frame = InputFrame(msg.guid, int(msg.generation), int(msg.sequence), now,
-                tuple(msg.axes), tuple(int(value) for value in msg.dpad), bool(msg.lb), bool(msg.b),
+            observed = gamepad_sample_time(msg.header.stamp, now, self.gp['input_timeout_s'])
+            lb, b = gamepad_stop_buttons(msg, self.input_gate.sequence)
+            frame = InputFrame(msg.guid, int(msg.generation), int(msg.sequence), observed,
+                tuple(map(float, msg.axes)), tuple(map(int, msg.dpad)), lb, b,
                 bool(msg.connected), bool(msg.link_verified), bool(msg.mapping_verified),
                 home=bool(msg.home))
+            if (self.phase == 'ARMED' and self.input is not None and
+                    observed - self.input.received_at > self.gp['input_timeout_s']):
+                self.control.clear_neutral()
             self.input_gate.accept(frame, now=now)
             self.input, self.input_seen, self.input_error = frame, now, ''
             self.device_name=msg.device_name; self.connection_type=msg.connection_type; self.input_source=msg.source
@@ -387,6 +521,14 @@ class GamepadBackend(Node):
             return
         if frame.b:
             self._begin_stop('LOCKED','手柄 B 停止锁定')
+            return
+        if self.phase == 'STOPPING' and self.after_stop == 'ARMED':
+            self.control.observe_neutral(frame, frame.received_at)
+            return
+        if self.phase == 'ARMED' and frame.lb and frame.received_at <= self.rearm_after:
+            # The LB sample can wait in DDS while the stop confirmation arrives.
+            self.control.observe_neutral(frame, frame.received_at)
+            self.reason = self.control.reason
             return
         if motion is not None:
             if not input_is_neutral(frame, self.gp['deadzone']):
@@ -422,17 +564,18 @@ class GamepadBackend(Node):
                 self._begin_stop('ARMED','已松开 LB，等待停稳确认')
             return
         if self.phase == 'ARMED':
-            self.control.update(frame, healthy=self._healthy(), now=now)
+            self.control.update(frame, healthy=self._healthy(), now=frame.received_at)
             if self.control.state == 'LOCKED':
-                self._begin_stop('LOCKED', self.control.reason)
+                try:
+                    self._checked_feedback()
+                    reason = self.control.reason
+                except ValueError as exc:
+                    reason = f'实测关节反馈异常 · {exc}'
+                self._begin_stop('LOCKED', reason)
                 return
-            if not frame.lb and ControlState.neutral(frame, self.gp['deadzone']):
-                self.reason = '等待按住 LB' if self.control.neutral_seen else '请先松开 LB 并保持摇杆回中'
-            elif frame.lb:
-                if self.control.state == 'ACTIVE':
-                    self._begin_prepare()
-                else:
-                    self.reason = '请松开 LB 并让摇杆回中至少 150 ms'
+            self.reason = self.control.reason
+            if frame.lb and self.control.state == 'ACTIVE':
+                self._begin_prepare()
 
     def _begin_prepare(self):
         if not self._healthy() or not self._fresh_input() or not self.input.lb:
@@ -447,8 +590,16 @@ class GamepadBackend(Node):
         if not self.guard_client.service_is_ready():
             self.reason = '独立看门狗服务尚未就绪'
             return
-        self.phase, self.reason = 'PREPARING','正在同步控制器；不会重放旧输入'
+        if (not self.guard_status.get('input_lb') or
+                self.guard_status.get('input_generation') != self.input.generation):
+            self.reason = '等待独立看门狗收到本次 LB 许可'
+            return
+        self.phase, self.reason = 'PREPARING','正在同步控制器'
+        self.prepare_guard_epoch = int(self.guard_status['epoch'])
+        self.prepare_started = time.monotonic()
+        self.last_step = None
         self.queued_motion = None
+        self.measurements.clear()
         self.intent_filter.reset()
         self.selection_observer.reset()
         self.epoch += 1; epoch=self.epoch
@@ -625,19 +776,39 @@ class GamepadBackend(Node):
                     stopped_at >= self.stop_started-.10):
                 return
         if self.phase in ('STOPPING','STOP_UNKNOWN'):
+            if self.after_stop == 'LOCKED':
+                return
+            if destination == 'LOCKED' and self.trace:
+                self.trace.trigger(time.monotonic(), reason)
             if destination in ('LOCKED','WAITING') or (self.after_stop == 'HOME_ARMING' and destination == 'ARMED'):
                 self.after_stop=destination
                 self.reason=self.stop_reason=reason
                 self.home_hold_started = None
             return
+        if self.trace and (self.phase in ('PREPARING', 'ACTIVE') + HOME_STATES or destination == 'LOCKED'):
+            self.trace.trigger(time.monotonic(), reason)
         self.epoch += 1
         self.phase, self.reason, self.after_stop = 'STOPPING', reason, destination
+        if destination in ('ARMED', 'HOME_ARMING'):
+            self.control.start()
+            if destination == 'ARMED' and self._fresh_input():
+                self.control.observe_neutral(self.input, time.monotonic())
+        if self.cartesian_jog.increment.status:
+            self.cartesian_jog.increment.release()
+            self.last_step = self.cartesian_jog.increment
         self.queued_motion = None
+        self.cartesian_jog = CartesianJogState()
         self.stop_reason = reason
         self.home_hold_started = None
         self.home_plan_id, self.home_guard_seen = '', False
         self.home_future = None
         self.stop_started = time.monotonic()
+        if guard_already_stopped:
+            # This stop generation may be older than one status period when
+            # first received. Match its own timestamp throughout confirmation.
+            requested_at = float(self.guard_status.get('stop_requested_at', 0.))
+            if 0. < requested_at <= self.stop_started:
+                self.stop_started = requested_at
         generation = int(self.guard_status.get('stop_generation', 0))
         self.stop_generation_required = generation if guard_already_stopped else generation+1
         self.get_logger().warning(f'手柄控制请求停止 [{destination}] {reason}')
@@ -650,10 +821,182 @@ class GamepadBackend(Node):
         self.requested_tcp_velocity = self.filtered_tcp_velocity = (0.,)*6
         self.requested_joint_velocity = self.filtered_joint_velocity = (0.,)*6
         self.bound_scale = 1.
+        self.latched_bound = 0
+        self.bound_direction = 0
+        self.last_jog = (0.,)*6
         msg=JointJog(); msg.header.stamp=self.get_clock().now().to_msg()
         msg.joint_names=JOINTS; msg.velocities=[0.]*6
         msg.duration=.10
         self.jog_pub.publish(msg)
+
+    def _previous_cartesian_velocity(self, tail, now, dt):
+        # The last issued Jog can already be in Servo's queue while Guard still
+        # reports an older knot. Advancing from that old velocity on every tick
+        # would apply a single acceleration increment across multiple periods.
+        issued = np.asarray(self.last_jog)
+        if tail is None:
+            return issued
+        difference = issued - tail[1]
+        lag = min(3. * dt, 2. * dt + max(0., now - tail[3]))
+        allowance = self.velocity_config['joint_acceleration'] * lag
+        ratio = min(1., allowance / max(1e-12, float(np.max(np.abs(difference)))))
+        return tail[1] + ratio * difference
+
+    def _limit_jog(self, q, velocity, now, *, coordinated=False):
+        latency = SERVO_MAX_EXPECTED_LATENCY_S + self.gp['input_filter_time_constant_s'] + 1./self.gp['control_rate_hz']
+        latched = getattr(self, 'latched_bound', 0)
+        if latched:
+            index = abs(latched) - 1
+            outward = 1 if latched > 0 else -1
+            distance = (self.model.upper[index]-q[index] if outward > 0 else q[index]-self.model.lower[index])
+            roundoff = 64 * np.spacing(np.max(np.abs(velocity))) if coordinated else 0.
+            if outward * velocity[index] > roundoff and distance <= self.config['joint_margin'] + np.deg2rad(.3):
+                return (0.,) * 6, 0., latched
+        return directional_joint_limit(q, velocity, self.model.lower, self.model.upper,
+            self.config['joint_acceleration'], self.config['joint_margin'], latency,
+            queued=self._queued_braking(now), coordinated=coordinated)
+
+    def _cartesian_reference(self, q, tail, now, dt):
+        if tail is None:
+            return q
+        # Servo publishes a rolling window and keeps a knot for its endpoint
+        # derivative. Evaluate the Jacobian where the next Jog will take effect.
+        lead = np.clip(time.time() + SERVO_MAX_EXPECTED_LATENCY_S - tail[2], 0., 3. * dt)
+        issued = self._previous_cartesian_velocity(tail, now, dt)
+        reference = tail[0] + .5 * lead * (tail[1] + issued)
+        if np.any(reference < self.model.lower) or np.any(reference > self.model.upper):
+            return tail[0]
+        return reference
+
+    def _filter_tcp_target(self, target, now):
+        # A released or reversed channel must not carry the old filtered motion.
+        self.intent_filter.value = tuple(old if old * new > 0. else 0.
+                                         for old, new in zip(self.intent_filter.value, target))
+        self.filtered_tcp_velocity = self.intent_filter.update(target, now)
+        return self.filtered_tcp_velocity
+
+    def _cartesian_velocity(self, q, now):
+        single = self.selection.control_mode == 'cartesian_axis'
+        if single:
+            target = map_cartesian_axis_velocity(self.input, self.selection.cartesian_axis_index,
+                self.speed_scale, self.gp['deadzone'], self.gp['linear_speed_max'],
+                self.gp['angular_speed_max'], self.gp['response_exponent'])
+        else:
+            target = map_velocity(self.input, self.speed_scale,
+                self.gp['deadzone'], self.gp['linear_speed_max'], self.gp['angular_speed_max'],
+                response_exponent=self.gp['response_exponent'])
+        rotation = self.cartesian_jog
+        dt = 1. / self.config['rate']
+        elapsed = dt if rotation.last_update is None else now - rotation.last_update
+        rotation.forecast.acceleration_dt = min(dt, max(1e-6, elapsed))
+        rotation.last_update = now
+        # Separate hysteresis thresholds suppress stick cross-talk near the deadzone.
+        lx, ly, rx, ry = self.input.axes
+        linear_input = abs(ly) if single else max(abs(lx), abs(ly), abs(ry))
+        angular_input = abs(ly) if single else max(abs(rx), int(any(self.input.dpad)))
+        deadzone = self.gp['deadzone']
+        translating = any(target[:3]) and linear_input > deadzone * (1. if rotation.translating else 1.25)
+        turning = any(target[3:]) and angular_input > deadzone * (1. if rotation.turning else 1.25)
+        if (not single and turning and abs(lx) <= deadzone and abs(ly) <= deadzone and
+                not any(self.input.dpad) and target[5]):
+            # Z and yaw share the right stick. Small vertical cross-talk on a
+            # yaw stroke must not silently add unintended translation.
+            yaw_fraction = abs(target[5]) / self.gp['angular_speed_max']
+            z_fraction = abs(target[2]) / self.gp['linear_speed_max']
+            if z_fraction <= yaw_fraction * (.04 if rotation.translating else .06):
+                translating = False
+        # A small yaw component of a predominantly linear stick request must
+        # not prevent retreat through a singular wrist.
+        translation_only = (translating and turning and
+            np.linalg.norm(target[3:]) / self.gp['angular_speed_max'] <
+            .15 * np.linalg.norm(target[:3]) / self.gp['linear_speed_max'] and
+            self.model.condition_number(q) >= self.config['hard_stop_singularity_threshold'])
+        if translation_only:
+            turning = False
+        rotation.translating, rotation.turning = translating, turning
+        target = (target[:3] if translating else (0.,)*3) + (target[3:] if turning else (0.,)*3)
+        if not translating and not turning:
+            rotation.blocked = False
+            rotation.blocked_joint = 0
+            rotation.translation_orientation = rotation.line_origin = rotation.line_axis = None
+            rotation.increment.release()
+            rotation.forecast.constraint, rotation.forecast.limiting_joint = '', 0
+            rotation.forecast.speed_fraction = 1.
+            self._publish_zero()
+            return None
+        self.requested_tcp_velocity = target
+        stepping = single and self.step_settings.enabled
+        twist = self._filter_tcp_target(target, now)
+        tail = self.queued_motion
+        if tail is not None and now - tail[3] > self.config['command_timeout']:
+            tail = None
+        reference = self._cartesian_reference(q, tail, now, dt)
+        poses = self.model.transforms(q if tail is None else [q, tail[0], reference])
+        measured_pose, reference_pose = poses[0], poses[-1]
+        admitted_pose = poses[1] if tail is not None else measured_pose
+        twist = base_twist(twist, measured_pose[:3, :3], self.selection.reference_frame, self.work_rotation)
+        if stepping:
+            index = self.selection.cartesian_axis_index - 1
+            source_axis = np.eye(3)[index % 3]
+            world_axis = base_twist(np.r_[source_axis, source_axis], measured_pose[:3, :3],
+                                    self.selection.reference_frame, self.work_rotation)[:3]
+            twist = rotation.increment.limit(self.step_settings, index, np.sign(target[index]), world_axis,
+                                              measured_pose, admitted_pose, self.feedback.stamp, twist, dt)
+            if rotation.increment.status != '步进中' or not np.any(twist):
+                return np.zeros(6)
+        horizon = SERVO_MAX_EXPECTED_LATENCY_S + dt
+        rotation.forecast.braking_s = 0.
+        if tail is not None:
+            rotation.forecast.braking_s = float(np.max(np.abs(tail[1])) / self.config['joint_acceleration'])
+            horizon = max(horizon, tail[2] - time.time() + dt) + rotation.forecast.braking_s
+        previous = self._previous_cartesian_velocity(tail, now, dt)
+        def limit_path(velocity):
+            return self._limit_jog(q, velocity, now, coordinated=True)
+        if turning and not translating:
+            # Damped TCP twist. Pure rotation requests zero linear velocity,
+            # but carries no fixed XYZ target between control ticks.
+            rotation.translation_orientation = rotation.line_origin = rotation.line_axis = None
+            # The mapped twist already contains the operator's speed scale.
+            desired = damped_joint_velocity(reference, twist, self.model, self.velocity_config)
+            change = desired - previous
+            delta = self.velocity_config['joint_acceleration'] * rotation.forecast.acceleration_dt
+            velocity = previous + min(1., delta / max(1e-12, np.max(np.abs(change)))) * change
+            velocity, scale, joint = limit_path(velocity)
+            velocity = np.asarray(velocity)
+            rotation.forecast.speed_fraction = scale
+            rotation.forecast.constraint = '关节制动距离' if scale < 1. else ''
+            rotation.forecast.limiting_joint = abs(joint)
+            rotation.forecast.bound_direction = joint
+            infeasible = scale == 0.
+        else:
+            correction = np.zeros(6)
+            speed = np.linalg.norm(twist[:3])
+            if turning:
+                rotation.translation_orientation = rotation.line_origin = rotation.line_axis = None
+            elif speed:
+                axis = twist[:3] / speed
+                if rotation.translation_orientation is None:
+                    rotation.translation_orientation = Rotation.from_matrix(measured_pose[:3, :3])
+                if rotation.line_axis is None or abs(axis @ rotation.line_axis) < .999:
+                    rotation.line_origin, rotation.line_axis = measured_pose[:3, 3].copy(), axis
+                offset = rotation.line_origin - reference_pose[:3, 3]
+                correction[:3] = capped(6. * (offset - axis * (axis @ offset)), .005)
+                orientation = Rotation.from_matrix(reference_pose[:3, :3])
+                correction[3:] = 6. * (rotation.translation_orientation * orientation.inv()).as_rotvec()
+            if speed:
+                axis = twist[:3] / speed
+                lead = np.dot(reference_pose[:3, 3] - measured_pose[:3, 3], axis)
+                twist[:3] *= np.clip((speed * horizon - lead) / (speed * dt), 0., 1.)
+            velocity, infeasible = cartesian_step(self.model, reference, reference_pose, twist, correction,
+                                                   dt, self.velocity_config, previous, rotation.forecast,
+                                                   limit_velocity=limit_path, orientation_target=rotation.translation_orientation)
+        if translation_only and not infeasible:
+            rotation.forecast.constraint = '腕部奇异，仅执行平移'
+        if infeasible and stepping:
+            rotation.increment.status = '步进受限'
+        rotation.blocked = infeasible
+        rotation.blocked_joint = rotation.forecast.bound_direction if infeasible else 0
+        return velocity
 
     def start_session(self, request, response):
         if self._active_calibration_return() is not None:
@@ -664,7 +1007,8 @@ class GamepadBackend(Node):
         if not self.servo_switched: response.success=False; response.message='等待 MoveIt Servo 切换至 JOINT_JOG'; return response
         if not self._healthy(): response.success=False; response.message='等待新鲜关节反馈'; return response
         self.session += 1; self.control.start(); self.phase='ARMED'
-        self.reason='请松开 LB 并让摇杆回中至少 150 ms'
+        self.stop_reason = ''
+        self.reason='请松开 LB 并让摇杆和方向键回中'
         response.success=True; response.message=self.reason; return response
 
     def end_session(self, request, response):
@@ -677,6 +1021,12 @@ class GamepadBackend(Node):
     def stop_session(self, request, response):
         self._begin_stop('LOCKED','软件停止锁定；等待实测停稳确认')
         response.success=True; response.message=self.reason; return response
+
+    def shutdown_session(self, request, response):
+        if self.phase not in ('STOPPING', 'STOP_UNKNOWN', 'LOCKED') or self.after_stop != 'LOCKED':
+            self._begin_stop('LOCKED', '界面正在退出，等待实测停稳')
+        response.success, response.message = True, self.reason
+        return response
 
     def recover_session(self, request, response):
         frame=self.input
@@ -694,6 +1044,58 @@ class GamepadBackend(Node):
         response.success=True; response.message=self.reason; return response
 
     def tick(self):
+        start = time.monotonic()
+        was_limited = self.cartesian_jog.blocked or self.bound_scale == 0.
+        try:
+            self._control_tick()
+        finally:
+            if self.trace:
+                now = time.monotonic()
+                if not was_limited and (self.cartesian_jog.blocked or self.bound_scale == 0.):
+                    self.trace.trigger(now, '点动方向受限', {'joint': self.cartesian_jog.blocked_joint or self.bound_direction})
+                sample = self._trace_sample(now)
+                sample['tick_interval_s'] = None if self.last_tick is None else start - self.last_tick
+                self.last_tick = start
+                sample['control_cycle_s'] = time.monotonic() - start
+                self.trace.sample(now, sample)
+
+    def _trace_sample(self, now):
+        def sample(stream):
+            return None if stream.q is None else {
+                'source_s': stream.stamp, 'received_s': stream.received,
+                'q_rad': stream.q.tolist(), 'error': stream.error}
+        rotation = self.cartesian_jog
+        tail = self.queued_motion
+        deadlines = ((self.input_seen, self.gp['input_timeout_s'], '手柄输入'),
+                     (self.feedback.received, self.config['feedback_timeout'], '关节反馈'),
+                     (self.guard_seen, .35, 'Guard 状态'), (self.ui_seen, self.gp['gui_timeout_s'], '界面心跳'))
+        expired = sorted((stamp + timeout, name) for stamp, timeout, name in deadlines
+                         if stamp and stamp + timeout < now)
+        return {
+            'monotonic_s': now, 'wall_s': time.time(), 'expired_sources': [name for _, name in expired],
+            'state': self.phase, 'mode': self.selection.control_mode, 'frame': self.selection.reference_frame,
+            'work_rotation': self.work_rotation.tolist() if self.selection.reference_frame == 'work' else None,
+            'tcp': self.active_tcp.as_dict(),
+            'reason': self.reason, 'session': self.session, 'epoch': self.epoch,
+            'input_source_s': self.input_stamp, 'input_received_s': self.input_seen, 'input_error': self.input_error,
+            'lb': bool(self.input and self.input.lb), 'b': bool(self.input and self.input.b),
+            'home': bool(self.input and self.input.home), 'axes': self.input.axes if self.input else None,
+            'dpad': self.input.dpad if self.input else None, 'speed_scale': self.speed_scale,
+            'intent': self.requested_tcp_velocity, 'filtered_intent': self.filtered_tcp_velocity,
+            'joint_intent': self.requested_joint_velocity, 'filtered_joint_intent': self.filtered_joint_velocity,
+            'jog_rad_s': self.last_jog, 'measured': sample(self.feedback), 'interpolated': sample(self.interpolated),
+            'forwarded': sample(self.forwarded),
+            'tail': None if tail is None else {'q_rad': tail[0].tolist(), 'dq_rad_s': tail[1].tolist(),
+                                               'source_s': tail[2], 'received_s': tail[3]},
+            'braking_s': rotation.forecast.braking_s,
+            'limited': bool(rotation.blocked),
+            'path_speed_fraction': rotation.forecast.speed_fraction, 'constraint': rotation.forecast.constraint,
+            'speed_limiting_joint': rotation.forecast.limiting_joint,
+            'joint_limit': rotation.blocked_joint or self.bound_direction, 'guard': self.guard_state,
+            'guard_epoch': self.guard_status.get('epoch'), 'guard_received_s': self.guard_seen,
+            'ui_received_s': self.ui_seen}
+
+    def _control_tick(self):
         now=time.monotonic()
         self.heartbeat.publish(Float64(data=time.time()))
         motion = self._active_calibration_return()
@@ -720,8 +1122,13 @@ class GamepadBackend(Node):
                 self.servo_switch_future = None
             if not self.servo_switched:
                 return
+        if self.phase == 'ARMED' and not self._fresh_input():
+            self.control.clear_neutral()
         if self.phase in ('PREPARING','ACTIVE'):
             if not self.guard_seen or now-self.guard_seen>.35: self._begin_stop('LOCKED','独立 guard 状态/心跳中断')
+            elif (self.phase == 'PREPARING' and now-self.prepare_started > 3. and
+                  self.guard_state in ('idle', 'fault', 'paused', 'holding')):
+                self._begin_stop('LOCKED', 'Guard 在准备期限内未建立本次运动许可')
             elif self.guard_state!='running' and self.phase=='ACTIVE': self._begin_stop('LOCKED','guard 未处于 running 状态')
             elif not self._fresh_input(): self._begin_stop('LOCKED','手柄输入超过 200 ms 未更新')
             elif not self._healthy(): self._begin_stop('LOCKED','真实关节反馈缺失或超时')
@@ -752,25 +1159,23 @@ class GamepadBackend(Node):
                     velocity = self.intent_filter.update(target, now)
                     self.filtered_joint_velocity = velocity
                 else:
-                    if self.selection.control_mode == 'cartesian_axis':
-                        twist = map_cartesian_axis_velocity(self.input, self.selection.cartesian_axis_index,
-                            self.speed_scale, self.gp['deadzone'], self.gp['linear_speed_max'],
-                            self.gp['angular_speed_max'], self.gp['response_exponent'])
-                        if not any(twist):
-                            self._publish_zero()
-                            return
-                    else:
-                        twist = map_velocity(self.input, self.speed_scale,
-                            self.gp['deadzone'], self.gp['linear_speed_max'], self.gp['angular_speed_max'],
-                            self.gp['dpad_scale'], self.gp['response_exponent'])
-                    self.requested_tcp_velocity = twist
-                    twist=self.intent_filter.update(twist, now)
-                    self.filtered_tcp_velocity = twist
-                    velocity=damped_joint_velocity(q, twist, self.model, self.velocity_config, self.speed_scale)
-                velocity, self.bound_scale = limit_joint_velocity(q, velocity, self.model.lower,
-                    self.model.upper, self.config['joint_acceleration'], self.config['joint_margin'],
-                    SERVO_MAX_EXPECTED_LATENCY_S + self.gp['input_filter_time_constant_s'] + 1./self.gp['control_rate_hz'],
-                    queued=self._queued_braking(now))
+                    velocity = self._cartesian_velocity(q, now)
+                    if velocity is None:
+                        return
+                    # A nominally stationary joint can carry SVD roundoff.
+                    # Remove it from the actual Jog before directional braking.
+                    roundoff = 64 * np.spacing(np.max(np.abs(velocity)))
+                    velocity = np.where(np.abs(velocity) <= roundoff, 0., velocity)
+                velocity, self.bound_scale, self.bound_direction = self._limit_jog(q, velocity, now)
+                if self.bound_scale == 0. and self.selection.control_mode != 'single_axis':
+                    self.cartesian_jog.blocked = True
+                    self.cartesian_jog.blocked_joint = self.bound_direction
+                boundary = self.bound_direction if self.bound_scale == 0. else self.cartesian_jog.blocked_joint
+                if boundary:
+                    self.latched_bound = boundary
+                elif getattr(self, 'latched_bound', 0) and velocity[abs(self.latched_bound) - 1] != 0.:
+                    self.latched_bound = 0
+                self.last_jog = velocity
                 msg=JointJog(); msg.header.stamp=self.get_clock().now().to_msg()
                 msg.joint_names=JOINTS; msg.velocities=list(velocity)
                 msg.duration=float(self.gp['command_timeout_s'])
@@ -784,9 +1189,9 @@ class GamepadBackend(Node):
         now=time.monotonic(); data={'mode':self.mode,'state':self.phase,'reason':self.reason,
             'control_mode':self.selection.control_mode,'selected_joint':self.selection.joint_index,
             'selected_cartesian_axis':self.selection.cartesian_axis_index,
+            'reference_frame':self.selection.reference_frame,
             'selection_revision':self.selection.revision,'selection_ready':self._selection_ready(),
             'active_tcp':self.active_tcp.as_dict(), 'builtin_tcps':[profile.as_dict() for profile in self.builtin_tcps],
-            'speed_scales':dict(self.selection.speed_scales),'dpad_scale':self.gp['dpad_scale'],
             'joint_limits_rad':{'lower':self.model.lower.tolist(),'upper':self.model.upper.tolist()},
             'servo_switched':self.servo_switched,
             'session':self.session,'input_age_s':None if not self.input_seen else now-self.input_seen,
@@ -802,11 +1207,18 @@ class GamepadBackend(Node):
             'input_axes':None if self.input is None else [float(v) for v in self.input.axes],
             'input_dpad':None if self.input is None else [int(v) for v in self.input.dpad],
             'control_state':self.control.state,'neutral_seen':self.control.neutral_seen,
+            'permit_hint': self.control.reason,
+            'last_stop_reason': self.stop_reason if self.phase == 'ARMED' else '',
             'link_verified':bool(self.input and self.input.link_verified),
             'mapping_verified':bool(self.input and self.input.mapping_verified),
             'guard_state':self.guard_state,'stop_confirmed':bool(self.guard_status.get('stop_confirmed',False)),
             'joint_bound_limited':bool(self.guard_status.get('joint_bound_limited',False) or self.bound_scale < .999),
             'bound_velocity_scale':self.bound_scale,
+            'joint_limit_direction':self.cartesian_jog.blocked_joint or self.bound_direction,
+            'cartesian_direction_blocked':bool(self.cartesian_jog.blocked),
+            'cartesian_speed_fraction':self.cartesian_jog.forecast.speed_fraction,
+            'cartesian_constraint':self.cartesian_jog.forecast.constraint,
+            'speed_limiting_joint':self.cartesian_jog.forecast.limiting_joint,
             'speed_limits':{'linear_m_s':self.gp['linear_speed_max'], 'angular_rad_s':self.gp['angular_speed_max'],
                             'joint_rad_s':float(self.config['joint_speed']), 'joint_acceleration_rad_s2':float(self.config['joint_acceleration'])},
             'input_filter_time_constant_s':self.gp['input_filter_time_constant_s'],
@@ -815,13 +1227,28 @@ class GamepadBackend(Node):
             'requested_joint_velocity':list(self.requested_joint_velocity),
             'filtered_joint_velocity':list(self.filtered_joint_velocity),
             'speed_scale':self.speed_scale,'feedback':None}
+        data['workframe_name'] = self.workframe.name if self.workframe else ''
+        data['step_settings'] = vars(self.step_settings)
+        rotation = self.cartesian_jog
+        step = rotation.increment if rotation.increment.status else self.last_step
+        data['step'] = step.info() if step else None
         motion = self.calibration_return
         if motion is not None:
             data['calibration_return'] = {'request_id': motion.request_id, 'state': motion.state,
                                           'message': motion.message}
         try:
             q=self.feedback.get(self.config['feedback_timeout']); pose=self.model.pose(q)
-            from scipy.spatial.transform import Rotation
+            if step and step.status != '步进中':
+                data['step'] = step.info(self.model.transforms(q)[0])
+            if len(self.measurements) >= 2:
+                stamp, old = self.measurements[0]
+                interval = self.feedback.stamp - stamp
+                if .015 <= interval <= .12:
+                    first, last = self.model.transforms([old, q])
+                    angular = Rotation.from_matrix(last[:3, :3] @ first[:3, :3].T).magnitude()
+                    data['measured_tcp_speed'] = {
+                        'linear_m_s': float(np.linalg.norm(last[:3, 3]-first[:3, 3])/interval),
+                        'angular_rad_s': float(angular/interval)}
             data['feedback']={'xyz_m':pose[:3].tolist(),'rpy_rad':Rotation.from_quat(pose[3:]).as_euler('xyz').tolist(),
                 'joints_rad':q.tolist(),'source_stamp':self.feedback.stamp,'age_s':now-self.feedback.received}
         except ValueError: data['feedback_error']='反馈中断 / 停稳未知'
@@ -830,13 +1257,35 @@ class GamepadBackend(Node):
 
 def main():
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
-    node=GamepadBackend()
-    try: rclpy.spin(node)
-    except KeyboardInterrupt: pass
+    node = GamepadBackend()
+    executor = rclpy.get_global_executor()
+    executor.add_node(node)
+    exit_signal = None
+
+    def request_exit(signum, frame):
+        nonlocal exit_signal
+        if exit_signal is None:
+            exit_signal = signal.Signals(signum).name
+
+    # The supervisor and ROS launch can both signal the process group.
+    # Keep the stop request and pending evidence writes intact on either signal.
+    signal.signal(signal.SIGINT, request_exit)
+    signal.signal(signal.SIGTERM, request_exit)
+    try:
+        while rclpy.ok() and exit_signal is None:
+            executor.spin_once(timeout_sec=.05)
     finally:
-        node._begin_stop('WAITING','后端退出，正在请求独立看门狗停止')
-        node.destroy_node()
-        if rclpy.ok(): rclpy.shutdown()
+        reason = '后端退出，正在请求独立看门狗停止'
+        node.trace.trigger(time.monotonic(), reason, {'signal': exit_signal, 'state': node.phase})
+        try:
+            if rclpy.ok():
+                node._begin_stop('WAITING', reason)
+        finally:
+            node.trace.close()
+            executor.remove_node(node)
+            node.destroy_node()
+            if rclpy.ok():
+                rclpy.shutdown()
 
 
 if __name__=='__main__': main()

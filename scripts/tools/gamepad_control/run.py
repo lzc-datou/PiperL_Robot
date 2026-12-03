@@ -138,6 +138,8 @@ def _run_stack(args,parser):
         window=GamepadWindow(args.mode,bridge=bridge,config=gp,device_selector=args.device)
         logs=ROOT/'outputs/gamepad_control'/f'{time.strftime("%Y%m%d_%H%M%S")}_{args.mode}_d{os.environ.get("ROS_DOMAIN_ID","0")}_{os.getpid()}'
         logs.mkdir(parents=True,exist_ok=True)
+        if getattr(args, 'trace_can_timing', False):
+            command.append(f'gamepad_can_timing_file:={logs / "joint_feedback_can.log"}')
         logfile=lifetime.enter_context((logs/'stack.log').open('w',encoding='utf-8'))
         process, lifeline=start_stack(command, logfile, logs)
         lifetime.callback(stop_stack, process, lifeline, logs)
@@ -153,6 +155,7 @@ def _run_stack(args,parser):
 def main():
     parser=argparse.ArgumentParser(description='PiPER-L 手柄控制：单轴与基座坐标系笛卡尔速度点动')
     parser.add_argument('--mode',choices=('demo','input','sim','real'),default='demo')
+    parser.add_argument('--trace-can-timing', action='store_true', help='实机记录三组关节位置 CAN 帧及接收时间')
     parser.add_argument('--effector-type', choices=PASSIVE_EFFECTORS, help='覆盖仿真或实机使用的末端类型')
     parser.add_argument('--device',help='bluetooth 自动查找蓝牙手柄，usb 自动查找 USB 手柄；也可指定 /dev/input/eventN 或 by-id 路径')
     parser.add_argument('--list-devices', action='store_true', help='列出可读的兼容手柄设备并退出，不打开窗口或启动 ROS')
@@ -162,6 +165,8 @@ def main():
     parser.add_argument('--verified-link',action='store_true',help='仅在已实测当前连接模式断链检测后用于 real')
     parser.add_argument('--verified-mapping',action='store_true',help='仅在已校准当前手柄轴/按键方向后用于 real')
     args=parser.parse_args()
+    if args.trace_can_timing and args.mode != 'real':
+        parser.error('--trace-can-timing 仅用于实机关节反馈诊断')
     if args.list_devices:
         devices, error = EvdevInput(load_input_profile()).devices(args.device)
         for device in devices:

@@ -19,10 +19,9 @@ class GamepadModeMappingTests(unittest.TestCase):
         self.assertEqual(first.joint_index, 1)
         self.assertEqual(first.revision, 0)
         self.assertEqual(first.cartesian_axis_index, 1)
-        self.assertEqual(first.speed_scales, {'single_axis': .20, 'cartesian': .20, 'cartesian_axis': .20})
-        first.speed_scales['single_axis'] = .35
-        self.assertEqual(first.speed_scales['cartesian'], .20)
-        self.assertEqual(second.speed_scales['single_axis'], .20)
+        self.assertEqual(first.speed_scale, .20)
+        first.set_speed(.35)
+        self.assertEqual(second.speed_scale, .20)
 
     def test_selection_revision_and_speed_follow_the_confirmed_mode(self):
         selection = ControlSelection()
@@ -30,16 +29,15 @@ class GamepadModeMappingTests(unittest.TestCase):
         self.assertEqual(selection.speed_scale, .35)
         self.assertTrue(selection.select('cartesian', 1))
         self.assertEqual(selection.revision, 1)
-        self.assertEqual(selection.speed_scale, .20)
+        self.assertEqual(selection.speed_scale, .35)
         selection.set_speed(.5)
         self.assertFalse(selection.select('cartesian', 1))
         self.assertEqual(selection.revision, 1)
         self.assertTrue(selection.select('single_axis', 6))
         self.assertEqual(selection.revision, 2)
-        self.assertEqual(selection.speed_scale, .35)
-        self.assertEqual(selection.speed_scales['cartesian'], .5)
+        self.assertEqual(selection.speed_scale, .5)
         self.assertTrue(selection.select('cartesian_axis', 5))
-        self.assertEqual(selection.speed_scale, .20)
+        self.assertEqual(selection.speed_scale, .5)
         selection.set_speed(.15)
         self.assertEqual(selection.joint_index, 6)
         self.assertEqual(selection.axis_index, 5)
@@ -124,10 +122,10 @@ class GamepadModeMappingTests(unittest.TestCase):
             (1, -1, (1., 0., 0., 0.), (0, 0, 0, 0), .06),
             (2, 1, (0., 0., 0., -1.), (0, 0, 0, 0), .06),
             (2, -1, (0., 0., 0., 1.), (0, 0, 0, 0), .06),
-            (3, 1, (0.,)*4, (0, 0, 1, 0), .105),
-            (3, -1, (0.,)*4, (0, 0, 0, 1), .105),
-            (4, 1, (0.,)*4, (1, 0, 0, 0), .105),
-            (4, -1, (0.,)*4, (0, 1, 0, 0), .105),
+            (3, 1, (0.,)*4, (0, 0, 1, 0), .30),
+            (3, -1, (0.,)*4, (0, 0, 0, 1), .30),
+            (4, 1, (0.,)*4, (1, 0, 0, 0), .30),
+            (4, -1, (0.,)*4, (0, 1, 0, 0), .30),
             (5, 1, (0., 0., -1., 0.), (0, 0, 0, 0), .30),
             (5, -1, (0., 0., 1., 0.), (0, 0, 0, 0), .30),
         ]

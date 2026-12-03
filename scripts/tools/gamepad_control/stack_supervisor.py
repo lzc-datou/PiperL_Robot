@@ -78,7 +78,8 @@ def main():
     try:
         # The supervisor alone owns this child. The UI never has to discover
         # or guess which ROS processes belong to its run.
-        process = subprocess.Popen(command, start_new_session=True)
+        process = subprocess.Popen(command, start_new_session=True,
+                                   env=dict(os.environ, PIPERL_GAMEPAD_LOG_DIR=str(args.logs.resolve())))
         (args.logs/'stack_process.json').write_text(json.dumps({
             'supervisor_pid': os.getpid(), 'pid': process.pid, 'command': command,
         }, ensure_ascii=False, indent=2), encoding='utf-8')

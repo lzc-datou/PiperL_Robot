@@ -109,7 +109,7 @@ def _open_report_stream(event_fd):
     return None
 
 
-def _wait_for_input(fd, raw_fd, controls, input_report):
+def _wait_for_input(fd, raw_fd, controls, input_report, key_edges=None):
     readable, _, _ = select.select([fd] if raw_fd is None else [fd, raw_fd], [], [], .02)
     changed = False
     if fd in readable:
@@ -119,6 +119,12 @@ def _wait_for_input(fd, raw_fd, controls, input_report):
             events = None
         if events == b'':
             raise OSError('手柄连接已关闭')
+        if events and key_edges is not None:
+            for _, _, kind, code, value in INPUT_EVENT.iter_unpack(events):
+                if kind == 0 and code == 3:  # SYN_DROPPED: intermediate releases are unknown
+                    raise OSError('手柄事件溢出，请松开 LB 后恢复')
+                if kind == EV_KEY and value in (0, 1):
+                    key_edges.add((code, value))
         if controls and events:
             changed = any((kind, code) in controls and not (kind == EV_KEY and value == 2)
                           for _, _, kind, code, value in INPUT_EVENT.iter_unpack(events))
@@ -199,6 +205,7 @@ class EvdevInput:
         self.display_only = display_only
         self.lock = threading.Lock()
         self.frame = None
+        self.stop_edges = set()
         self.running = False
         self._stop_event = threading.Event()
         self.generation = 0
@@ -373,9 +380,12 @@ class EvdevInput:
         self._fd, self.device = fd, device
         self.generation += 1
         self.sequence = 0
+        b_press_sequence = lb_release_sequence = 0
+        previous_b = previous_lb = False
         self.error = ''
         while self.running:
-            changed = _wait_for_input(fd, raw_fd, controls, device['input_report'])
+            edges = set()
+            changed = _wait_for_input(fd, raw_fd, controls, device['input_report'], edges)
             now = time.monotonic()
             if bluetooth and now - last_poll > INPUT_MAX_AGE:
                 raise OSError('手柄采样超时，正在重新确认输入设备')
@@ -416,7 +426,13 @@ class EvdevInput:
                 hats[code] = hat[0]
             dpad = tuple(int(hats[code] == value) for code, value in self.dpad_codes)
             self.sequence += 1
-            snapshot = {'guid': device['guid'], 'generation': self.generation,
+            if (buttons['b'], 1) in edges or (keys[buttons['b']] and not previous_b):
+                b_press_sequence = self.sequence
+            if (buttons['lb'], 0) in edges or (previous_lb and not keys[buttons['lb']]):
+                lb_release_sequence = self.sequence
+            previous_b, previous_lb = keys[buttons['b']], keys[buttons['lb']]
+            snapshot = {'b_press_sequence': b_press_sequence, 'lb_release_sequence': lb_release_sequence,
+                        'guid': device['guid'], 'generation': self.generation,
                         'sequence': self.sequence, 'axes': axes, 'dpad': dpad,
                         'lb': keys[buttons['lb']], 'b': keys[buttons['b']],
                         'home': keys[buttons['home']],
@@ -424,10 +440,23 @@ class EvdevInput:
                         'mapping_verified': self.mapping_verified,
                         'source': 'evdev', 'device': device,
                         'received_at': sample_time}
-            with self.lock: self.frame = snapshot
+            with self.lock:
+                if self.frame is None or self.frame['generation'] != self.generation:
+                    self.stop_edges.clear()
+                if (buttons['lb'], 0) in edges or not snapshot['lb']:
+                    self.stop_edges.add('release')
+                if (buttons['b'], 1) in edges or snapshot['b']:
+                    self.stop_edges.add('stop')
+                self.frame = snapshot
 
     def latest(self):
         with self.lock:
             if self.frame and time.monotonic()-self.frame['received_at'] <= INPUT_MAX_AGE:
-                return dict(self.frame)
+                frame = dict(self.frame)
+                if 'release' in self.stop_edges:
+                    frame['lb'] = False
+                if 'stop' in self.stop_edges:
+                    frame['b'] = True
+                self.stop_edges.clear()
+                return frame
             return None

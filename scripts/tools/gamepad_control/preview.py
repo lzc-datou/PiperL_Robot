@@ -15,7 +15,6 @@ if str(ROOT) not in sys.path:
 
 from PyQt5 import QtWidgets
 from scripts.tools.gamepad_control.app import GamepadWindow
-from scripts.tools.gamepad_control.core import CONTROL_MODES
 
 
 class PreviewBridge:
@@ -28,8 +27,7 @@ class PreviewBridge:
             'link_verified': False, 'stop_confirmed': True, 'neutral_seen': True,
             'control_mode': 'single_axis', 'selected_joint': 1, 'selected_cartesian_axis': 1,
             'selection_revision': 1, 'selection_ready': True,
-            'speed_scale': .20, 'speed_scales': dict.fromkeys(CONTROL_MODES, .20),
-            'dpad_scale': .35,
+            'speed_scale': .20,
             'speed_limits': {'linear_m_s': .30, 'angular_rad_s': 1.50, 'joint_rad_s': 1.50},
             'joint_limits_rad': {'lower': [-2.6, 0., -2.96, -1.75, -1.22, -2.09],
                                  'upper': [2.6, 3.14, 0., 1.75, 1.22, 2.09]},

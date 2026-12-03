@@ -1,5 +1,7 @@
 """Backend permit, selection and stop regressions without ROS init or hardware."""
+from collections import deque
 from concurrent.futures import Future
+from dataclasses import replace
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,34 +11,48 @@ import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 from piper_servo_tracking.msg import GamepadInput
-from piper_servo_tracking.srv import GamepadCalibrationReturn, PlanJointTarget, SelectGamepadControl, SelectGamepadTcp
+from piper_servo_tracking.srv import (GamepadCalibrationReturn, PlanJointTarget, SelectGamepadControl,
+                                      SelectGamepadTcp)
 from sensor_msgs.msg import JointState
-from scripts.task.servo_tracking.core import RobotModel, joint_speed_limits, load_config, pose_error
-from scripts.task.servo_tracking.gamepad_backend import GamepadBackend
+from std_srvs.srv import SetBool
+from scripts.task.servo_tracking.core import FreshJoints, RobotModel, joint_speed_limits, load_config, pose_error
+from scripts.task.servo_tracking.gamepad_backend import GamepadBackend, CartesianJogState
+from scripts.task.servo_tracking.jog_increment import IncrementSettings
 from scripts.tools.gamepad_control.core import (
     CARTESIAN_AXES, ControlSelection, ControlState, InputFrame, InputGate, VelocityIntentFilter,
 )
+from scripts.tools.gamepad_control.jog_trace import JogTrace
 from scripts.tools.gamepad_control.settings import load_tool_config
 from scripts.tools.gamepad_control.tcp_profiles import FLANGE_TCP, TcpProfile, builtin_tcp_profiles, save_tcp_profile
 from tests.test_servo_tracking import CONFIG, URDF
 
 
+class BackendState(NS):
+    speed_scale = GamepadBackend.speed_scale
+
+
 def backend(phase='ARMED'):
     now = time.monotonic()
-    state = NS(phase=phase, reason='', mode='sim', gp=load_tool_config(),
+    state = BackendState(phase=phase, reason='', mode='sim', gp=load_tool_config(),
                selection=ControlSelection(), selection_observer=NS(confirmed=Mock(return_value=True), reset=Mock()),
                input=InputFrame('fixture', 1, 2, now, (0.,)*4, (0,)*4, False, False),
                input_seen=now, input_error='', input_gate=InputGate(),
                ui_seen=now, guard_seen=now, guard_state='idle',
-               guard_status={'gate_closed': True, 'stop_confirmed': True, 'stop_generation': 3,
+               guard_status={'input_lb': True, 'input_generation': 1, 'gate_closed': True, 'stop_confirmed': True, 'stop_generation': 3,
                              'stop_requested_at': now, 'can_plan': True, 'epoch': 2},
-               stop_started=0., stop_generation_required=3, config={'feedback_timeout': .25},
+               stop_started=0., stop_generation_required=3, rearm_after=0., config={'feedback_timeout': .25},
                control=ControlState(), epoch=4, session=1, after_stop='ARMED',
                intent_filter=VelocityIntentFilter(.04), requested_tcp_velocity=(.3,)*6,
                filtered_tcp_velocity=(.1,)*6, requested_joint_velocity=(.2,)*6,
                filtered_joint_velocity=(.1,)*6, bound_scale=.3, jog_pub=Mock(), queued_motion=None,
-               speed_scale=.2, servo_switched=True, heartbeat=Mock(), calibration_return=None)
+               servo_switched=True, heartbeat=Mock(), calibration_return=None,
+               workframe=None, work_rotation=None, step_settings=IncrementSettings(), last_step=None,
+               active_tcp=FLANGE_TCP, cartesian_jog=CartesianJogState(),
+               trace=None, feedback=FreshJoints(), interpolated=FreshJoints(), forwarded=FreshJoints(),
+               measurements=deque(maxlen=8), input_stamp=0.,
+               bound_direction=0, last_jog=(0.,)*6)
     for name, method in GamepadBackend.__dict__.items():
         if callable(method) and not name.startswith('__'):
             setattr(state, name, MethodType(method, state))
@@ -58,6 +74,7 @@ def backend(phase='ARMED'):
 def message(sequence=3, *, axes=(0.,)*4, dpad=(0,)*4, lb=False, b=False, home=False, connected=True):
     msg = GamepadInput(guid='fixture', generation=1, sequence=sequence, connected=connected,
                        axes=list(axes), dpad=list(dpad), lb=lb, b=b, home=home, source='fixture')
+    msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(time.time_ns(), 1_000_000_000)
     return msg
 
 
@@ -149,6 +166,32 @@ class GamepadBackendSelectionTests(unittest.TestCase):
                       'requested_joint_velocity', 'filtered_joint_velocity'):
             self.assertEqual(getattr(state, field), (0.,)*6)
 
+    def test_reference_frame_is_shared_and_requires_a_new_motion_permit(self):
+        state = backend()
+        request = SetBool.Request(data=True)
+        self.assertFalse(state.select_reference_frame(request, SetBool.Response()).success)
+        state.selection.select('cartesian', 1)
+        revision = state.selection.revision
+        self.assertTrue(state.select_reference_frame(request, SetBool.Response()).success)
+        self.assertEqual(state.selection.revision, revision+1)
+        self.assertIs(state.active_tcp, FLANGE_TCP)
+        self.assertFalse(state.control.neutral_seen)
+        self.assertEqual(state.phase, 'ARMED')
+        state.selection.select('cartesian_axis', 2)
+        self.assertEqual(state.selection.reference_frame, 'tool')
+        state.phase = 'ACTIVE'
+        self.assertFalse(state.select_reference_frame(SetBool.Request(data=False), SetBool.Response()).success)
+        self.assertEqual(state.selection.reference_frame, 'tool')
+
+    def test_queued_old_input_cannot_renew_an_active_lease(self):
+        state = backend('ACTIVE')
+        stale = message(lb=True)
+        stale.header.stamp.sec -= 1
+        state.on_input(stale)
+        self.assertEqual((state.phase, state.after_stop), ('STOPPING', 'LOCKED'))
+        self.assertIn('源时间', state.stop_reason)
+        self.assertFalse(state._fresh_input())
+
     def test_locked_or_active_selection_cannot_change_revision_or_unlock(self):
         for phase in ('ACTIVE', 'PREPARING', 'STOPPING', 'LOCKED', 'STOP_UNKNOWN'):
             state = backend(phase)
@@ -158,7 +201,6 @@ class GamepadBackendSelectionTests(unittest.TestCase):
             state.jog_pub.publish.assert_not_called()
 
     def test_tcp_selection_updates_both_kinematics_and_feedback_reference_at_rest(self):
-        from scipy.spatial.transform import Rotation
 
         state = backend()
         state.robot_description = URDF.read_text()
@@ -273,10 +315,12 @@ class GamepadBackendSelectionTests(unittest.TestCase):
                 state.on_input(message(6, dpad=down))
                 self.assertEqual(state.selection.joint_index, 4)
 
-    def test_speed_changes_only_update_current_mode_while_released_and_idle(self):
+    def test_speed_changes_update_shared_scale_while_released_and_idle(self):
         state = backend()
         state.on_speed(NS(data=.4))
-        self.assertEqual(state.selection.speed_scales, {'single_axis': .4, 'cartesian': .2, 'cartesian_axis': .2})
+        for mode in ('single_axis', 'cartesian', 'cartesian_axis'):
+            state.selection.select(mode, 1)
+            self.assertEqual(state.speed_scale, .4)
         state.phase = 'ACTIVE'; state.on_speed(NS(data=.6))
         self.assertEqual(state.selection.speed_scale, .4)
         state.phase = 'ARMED'
@@ -286,6 +330,49 @@ class GamepadBackendSelectionTests(unittest.TestCase):
 
 
 class GamepadCartesianAxisSimulationTests(unittest.TestCase):
+    def test_recorded_wrist_singularity_can_lift_and_reverse_at_the_same_permit(self):
+        # Real 20:28 session. Encoders and the admitted trajectory both stopped here.
+        initial = np.deg2rad([.105, .196, -.317, -11.249, 0., 11.328])
+        model = RobotModel(URDF.read_text(), tip='link6')
+        for mode, up in (('cartesian_axis', (.10158, -1., 0., 0.)),
+                         ('cartesian', (0., 0., 0., -1.)),
+                         ('cartesian', (0., 0., -.27147, -1.))):
+            with self.subTest(mode=mode, up=up), patch('time.monotonic', return_value=100.) as clock:
+                state = backend('ACTIVE')
+                state.mode, state.guard_state, state.model = 'real', 'running', model
+                state.selection.select(mode, 3)
+                state.config = state.velocity_config = load_config(CONFIG)
+                state.config.update(joint_speed=state.gp['joint_speed'], joint_acceleration=state.gp['joint_acceleration'])
+                q = initial.copy()
+                state.feedback = NS(get=lambda timeout: q, stamp=0.)
+                down = (0., 1., 0., 0.) if mode == 'cartesian_axis' else (0., 0., 0., 1.)
+
+                def move(axes, ticks):
+                    samples = []
+                    for _ in range(ticks):
+                        clock.return_value += .01
+                        state.input_seen = state.guard_seen = state.ui_seen = clock.return_value
+                        state.input = replace(state.input, received_at=clock.return_value, axes=axes, lb=True)
+                        state._control_tick()
+                        self.assertEqual(state.phase, 'ACTIVE', state.reason)
+                        q[:] = model.check_joints(q + .01 * np.array(state.last_jog))
+                        samples.append(model.pose(q))
+                    return np.array(samples)
+
+                origin = model.pose(q)
+                move(down, 8)  # At this start a downward command drives J2/J3 out of bounds.
+                np.testing.assert_array_equal(q, initial)
+                self.assertTrue(state.cartesian_jog.blocked)
+                lifted = move(up, 135)
+                self.assertGreater(lifted[-1, 2] - origin[2], .05)
+                self.assertLess(np.max(np.linalg.norm(lifted[:, :2] - origin[:2], axis=1)), .0004)
+                if not up[2]:
+                    for pose in lifted:
+                        self.assertLess(np.linalg.norm(pose_error(pose, origin)[1]), state.config['orientation_tolerance'])
+                returned = move(down, 70)
+                self.assertGreater(lifted[-1, 2] - returned[-1, 2], .015)
+                self.assertFalse(state.cartesian_jog.blocked)
+
     def test_all_directions_drive_the_model_and_clear_jog_on_stick_center_and_lb_release(self):
         model = RobotModel(URDF.read_text(), tip='link6')
         config = load_config(CONFIG)
@@ -303,7 +390,7 @@ class GamepadCartesianAxisSimulationTests(unittest.TestCase):
                     state = backend()
                     state.config = state.velocity_config = config
                     state.model = model
-                    state.feedback = NS(get=lambda timeout: q)
+                    state.feedback = NS(get=lambda timeout: q, stamp=time.time())
                     state.guard_client = Mock()
                     selection = SelectGamepadControl.Request(control_mode='cartesian_axis', joint_index=axis+1)
                     self.assertTrue(state.select_control(selection, SelectGamepadControl.Response()).success)
@@ -318,7 +405,8 @@ class GamepadCartesianAxisSimulationTests(unittest.TestCase):
                     clock.return_value = 100.20
                     state.on_input(message(6, lb=True))
                     self.assertEqual(state.phase, 'PREPARING')
-                    state.on_guard(NS(data=json.dumps(dict(state.guard_status, state='running', gate_closed=False))))
+                    state.on_guard(NS(data=json.dumps(dict(state.guard_status, state='running',
+                                                           epoch=state.prepare_guard_epoch + 1, gate_closed=False))))
                     self.assertEqual(state.phase, 'ACTIVE')
 
                     axes = (.6, -.65*sign, .8, -.4)
@@ -359,7 +447,149 @@ class GamepadCartesianAxisSimulationTests(unittest.TestCase):
                     self.assertEqual(tuple(state.jog_pub.publish.call_args.args[0].velocities), zero)
 
 
+class GamepadCartesianJogTests(unittest.TestCase):
+    def model(self):
+        return RobotModel(URDF.read_text(), tip='link6', tip_offset=(.001, -.003, .201, 0., 0., 0.))
+
+    def test_free_tool_rotation_step_reaches_selected_angle_without_requesting_a_pivot(self):
+        state = backend('ACTIVE')
+        state.model = self.model()
+        state.config = state.velocity_config = load_config(CONFIG)
+        state.selection.select('cartesian_axis', 5)
+        state.selection.reference_frame = 'tool'
+        state.step_settings = IncrementSettings(enabled=True)
+        q = np.array(state.config['initial_joints'])
+        start = state.model.transforms(q)[0]
+        state.input = replace(state.input, axes=(0., -1., 0., 0.), lb=True)
+        for tick in range(300):
+            now = 1. + .01 * tick
+            state.feedback.stamp = now
+            velocity = state._cartesian_velocity(q, now)
+            q += .01 * velocity
+            state.last_jog = velocity
+            if state.cartesian_jog.increment.status == '步进完成':
+                break
+        self.assertEqual(state.cartesian_jog.increment.status, '步进完成')
+        delta = Rotation.from_matrix(state.model.transforms(q)[0, :3, :3] @ start[:3, :3].T)
+        self.assertAlmostEqual(np.rad2deg(delta.as_rotvec() @ start[:3, 1]), 1., delta=.05)
+
+    def test_tangential_cartesian_jog_at_a_bound_discards_only_roundoff(self):
+        state = backend('ACTIVE')
+        state.selection.select('cartesian', 1)
+        state.guard_state = 'running'
+        state.model = self.model()
+        state.config = state.velocity_config = load_config(CONFIG)
+        q = np.array(state.config['initial_joints'])
+        q[3] = state.model.lower[3] + .005
+        state.feedback = NS(get=lambda timeout: q, stamp=time.time())
+        state.input = InputFrame('fixture', 1, 3, time.monotonic(), (0., -.8, 0., 0.), (0,)*4, True, False)
+        for delta, allowed in ((-1e-16, True), (-.001, False), (.003, True)):
+            state._cartesian_velocity = Mock(return_value=np.array([.12, 0., 0., delta, 0., 0.]))
+            state.tick()
+            jog = np.array(state.jog_pub.publish.call_args.args[0].velocities)
+            self.assertEqual(jog[0] > 0., allowed)
+            self.assertEqual(jog[3], max(delta, 0.))
+
+    def test_trace_keeps_raw_stages_and_each_side_of_the_event(self):
+        q = np.array(load_config(CONFIG)['initial_joints'])
+        warn = Mock()
+        with TemporaryDirectory() as output:
+            trace = JogTrace(output, 100., warn)
+            for i in range(451):
+                t = i/100.
+                if i == 300:
+                    trace.trigger(t, 'test', {'source_s': 123.})
+                trace.sample(t, dict(monotonic_s=t, axes=[np.float32(.8)], tcp=FLANGE_TCP.as_dict(),
+                                     measured={'source_s': t, 'q_rad': q.tolist()}, interpolated=None,
+                                     forwarded=None, tail=None))
+            trace.close()
+            warn.assert_not_called()
+            report = json.loads((Path(output)/'jog_event_0001.json').read_text())
+            self.assertEqual(report['events'][0]['details']['source_s'], 123.)
+            samples = report['samples']
+            self.assertEqual((samples[0]['monotonic_s'], samples[-1]['monotonic_s']), (1., 4.))
+            self.assertEqual(samples[0]['measured']['q_rad'], q.tolist())
+            self.assertIsNone(samples[0]['forwarded'])
+
 class GamepadBackendStopTests(unittest.TestCase):
+    def test_release_dwell_counts_during_stop_and_an_early_lb_press_cannot_start_motion(self):
+        for early_press in (False, True):
+            with self.subTest(early_press=early_press), patch('time.monotonic', return_value=100.) as clock:
+                state = backend('ACTIVE')
+                state._begin_prepare = Mock()
+                state.on_input(message(3))
+                clock.return_value += .10
+                state.on_input(message(4))
+                clock.return_value += .08
+                state.on_input(message(5))
+                self.assertTrue(state.control.neutral_seen)
+                if early_press:
+                    state.on_input(message(6, lb=True))
+                self.assertEqual(state.phase, 'STOPPING')
+                state._begin_prepare.assert_not_called()
+                state.on_guard(NS(data=json.dumps(dict(state.guard_status, state='holding',
+                    stop_generation=4, stop_requested_at=100., stop_confirmed=True))))
+                self.assertEqual(state.phase, 'ARMED')
+                clock.return_value += .01
+                state.on_input(message(7, lb=True))
+                self.assertEqual(state._begin_prepare.call_count, int(not early_press))
+                if early_press:
+                    state.on_input(message(8))
+                    clock.return_value += .17
+                    state.on_input(message(9))
+                    state.on_input(message(10, lb=True))
+                    state._begin_prepare.assert_called_once()
+
+    def test_lb_sample_from_before_stop_confirmation_arriving_late_requires_release(self):
+        state = backend('ARMED')
+        state.control.neutral_seen = True
+        state.rearm_after = time.monotonic() - .02
+        state._begin_prepare = Mock()
+        delayed = message(3, lb=True)
+        delayed.header.stamp.sec, delayed.header.stamp.nanosec = divmod(time.time_ns()-50_000_000, 1_000_000_000)
+        state.on_input(delayed)
+        state.on_input(message(4, lb=True))
+        self.assertFalse(state.control.neutral_seen)
+        state._begin_prepare.assert_not_called()
+
+    def test_guard_pause_recovers_only_after_the_matching_stop_and_a_new_press(self):
+        state = backend('ACTIVE')
+        now = time.monotonic()
+        pause = dict(state.guard_status, state='paused', reason='已暂停', pause_cause='gamepad_lb_released',
+                     epoch=3, stop_generation=4, stop_requested_at=now-.15, stop_confirmed=False)
+        state.on_guard(NS(data=json.dumps(pause)))
+        self.assertEqual((state.phase, state.after_stop), ('STOPPING', 'ARMED'))
+        state._request_guard.assert_not_called()
+        state.on_guard(NS(data=json.dumps(dict(pause, stop_confirmed=True))))
+        self.assertEqual(state.phase, 'ARMED')
+        state.on_input(message(3, lb=True))
+        self.assertEqual(state.phase, 'ARMED')
+
+    def test_new_hard_fault_overrides_a_recoverable_stop(self):
+        state = backend('ACTIVE')
+        pause = dict(state.guard_status, state='paused', reason='已松开 LB', pause_cause='gamepad_lb_released',
+                     stop_generation=4, stop_confirmed=False)
+        state.on_guard(NS(data=json.dumps(pause)))
+        state.on_guard(NS(data=json.dumps(dict(pause, state='fault', stop_generation=5, stop_confirmed=True,
+                                               reason='实测关节越界'))))
+        self.assertEqual((state.phase, state.reason), ('LOCKED', '实测关节越界'))
+
+    def test_hard_fault_after_rearming_requires_explicit_recovery(self):
+        state = backend('ARMED')
+        state.on_guard(NS(data=json.dumps(dict(state.guard_status, state='fault', epoch=3, reason='实测反馈中断'))))
+        self.assertEqual(state.after_stop, 'LOCKED')
+        self.assertNotEqual(state.phase, 'ARMED')
+
+    def test_previous_paused_epoch_cannot_cancel_next_prepare_or_authorize_jog(self):
+        state = backend('PREPARING')
+        state.prepare_guard_epoch = 2
+        status = dict(state.guard_status, state='paused', pause_cause='gamepad_lb_released')
+        state.on_guard(NS(data=json.dumps(status)))
+        state.on_guard(NS(data=json.dumps(dict(status, state='running'))))
+        self.assertEqual(state.phase, 'PREPARING')
+        state.on_guard(NS(data=json.dumps(dict(status, state='fault', epoch=3, reason='已停止'))))
+        self.assertEqual((state.phase, state.after_stop), ('STOPPING', 'LOCKED'))
+
     def test_stop_clears_both_mode_histories_and_publishes_zero_without_filter_tail(self):
         state = backend('ACTIVE')
         state.intent_filter.update((.3,)*6, 1.)

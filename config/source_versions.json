@@ -1,12 +1,13 @@
 {
   "created_at": "2026-11-09T16:16:09.667130+08:00",
-  "source": "Fresh GitHub clones; no old SDK/model patches",
+  "source": "Pinned repositories with versioned PiPER-L feedback and hold patches",
   "repositories": [
     {
       "name": "agx_arm_ros",
       "path": "piperl_ws/src/agx_arm_ros",
       "url": "https://github.com/agilexrobotics/agx_arm_ros.git",
-      "commit": "505111406c9b9f8e8bce377d9d50c04fc8590b02"
+      "commit": "747d0722074d4cebc095d8d44f3ef68d2023ba6f",
+      "patch": "config/agx_arm_ros_feedback.patch"
     },
     {
       "name": "agx_arm_urdf",
@@ -18,7 +19,8 @@
       "name": "pyAgxArm",
       "path": "external/pyAgxArm",
       "url": "https://github.com/agilexrobotics/pyAgxArm.git",
-      "commit": "d90e234ba8e408cfa964b38aa9120b3131fc9f85"
+      "commit": "d90e234ba8e408cfa964b38aa9120b3131fc9f85",
+      "patch": "config/pyAgxArm_feedback.patch"
     }
   ]
 }

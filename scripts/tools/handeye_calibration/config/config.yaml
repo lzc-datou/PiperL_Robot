@@ -1,13 +1,13 @@
 # 眼在手上：相机随末端运动，标定板固定在桌面。
-target: chessboard  # chessboard 或 aruco
+target: aruco  # chessboard 或 aruco
 chessboard:
   columns: 8  # 一行内角点数（不是格子数）
   rows: 11    # 一列内角点数
   square_size_mm: 15.0
 marker_id: 582
 # 打印后用尺/卡尺测量黑色方块外边长，单位米；不包含白边。
-# 填入实测值，例如实际为 69.6 mm 时填 0.0696，不要照抄示例。
-marker_size_m: null
+# 填入实测值，例如实际为 140 mm 时填 0.14，不要照抄示例。
+marker_size_m: 0.14
 camera_name: handeye_d405
 camera_namespace: handeye
 camera_serial: ''

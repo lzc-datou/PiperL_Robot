@@ -11,6 +11,13 @@ def braking_speed(distance, acceleration, latency):
 
 
 def limit_joint_velocity(q, velocity, lower, upper, acceleration, margin=.015, latency=.13, *, queued=None):
+    velocity, scale, _ = directional_joint_limit(q, velocity, lower, upper, acceleration,
+                                                  margin, latency, queued=queued)
+    return velocity, scale
+
+
+def directional_joint_limit(q, velocity, lower, upper, acceleration, margin=.015, latency=.13, *,
+                            queued=None, coordinated=False):
     """Scale the whole request to leave braking distance before soft bounds.
 
     Solve v*latency + v*v/(2*a) <= remaining distance for each moving joint.
@@ -38,17 +45,27 @@ def limit_joint_velocity(q, velocity, lower, upper, acceleration, margin=.015, l
         stop_time = max(map(abs, tail_velocity)) / acceleration
         stopped = tuple(position + speed * (reaction + .5 * stop_time)
                         for position, speed in zip(tail, tail_velocity))
-    scale = 1.
+    scale, direction = 1., 0
+    peak = max(map(abs, velocity))
     for index, (position, speed, low, high) in enumerate(zip(q, velocity, lower, upper)):
         if high - low <= 2 * margin:
             raise ValueError('关节范围不足以容纳限位余量')
-        if speed == 0.:
+        if speed == 0. or (coordinated and abs(speed) <= 64 * math.ulp(peak)):
             continue
         distance = high - margin - position if speed > 0 else position - low - margin
-        allowed = braking_speed(distance, acceleration, latency)
+        # Along a Cartesian path all axes brake together. A slow joint uses
+        # only its share of the acceleration available to the fastest one.
+        joint_acceleration = acceleration * abs(speed) / peak if coordinated else acceleration
+        allowed = braking_speed(distance, joint_acceleration, latency)
         if queued is not None:
             reference = max(tail[index], stopped[index]) if speed > 0 else min(tail[index], stopped[index])
             remaining = high - margin - reference if speed > 0 else reference - low - margin
-            allowed = min(allowed, braking_speed(remaining, acceleration, reaction))
-        scale = min(scale, allowed / abs(speed))
-    return tuple(v * scale for v in velocity), scale
+            allowed = min(allowed, braking_speed(remaining, joint_acceleration, reaction))
+        # Close the outward direction once braking permits less than a
+        # millidegree over 35 ms. Inward motion uses the opposite boundary.
+        if allowed < abs(speed) and allowed < .0005:
+            allowed = 0.
+        ratio = allowed / abs(speed)
+        if ratio < scale:
+            scale, direction = ratio, index + 1 if speed > 0. else -(index + 1)
+    return tuple(v * scale for v in velocity), scale, direction

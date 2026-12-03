@@ -4,8 +4,10 @@ There is no joint interpolation here. MoveIt plans and time-parameterizes; JTC
 samples the returned trajectory, and Guard checks/forwards its measured output.
 """
 from copy import deepcopy
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 import math
+import multiprocessing
+import signal
 import time
 import uuid
 import numpy as np
@@ -65,7 +67,7 @@ def joint_plan_request(start, goal, planning_time, velocity_scale, acceleration_
 
 
 class JointMotion:
-    def __init__(self, guard):
+    def __init__(self, guard, *, validator=None):
         from piper_servo_tracking.srv import PlanJointTarget, JointPlanCommand
         self.guard = guard
         self.planner = guard.create_client(GetMotionPlan, 'plan_kinematic_path')
@@ -94,7 +96,11 @@ class JointMotion:
         self.validation_epoch = 0
         self.validation_plan_id = ''
         self.validated_identity = self.validated_trajectory = None
-        self.validator = ThreadPoolExecutor(max_workers=1, thread_name_prefix='joint_plan_math')
+        # Dense polynomial checks must not compete with Guard's input, measured
+        # feedback and heartbeat callbacks for the Python interpreter.
+        self.validator = validator if validator is not None else ProcessPoolExecutor(
+            max_workers=1, mp_context=multiprocessing.get_context('spawn'),
+            initializer=signal.signal, initargs=(signal.SIGINT, signal.SIG_IGN))
         self.goal_handle = self.result_future = None
         self.owned_uuid = None
         # Keep actions across stop until an actual terminal result/status arrives.
@@ -376,7 +382,7 @@ class JointMotion:
                     )) > CALIBRATION_RETURN_JOINT_TOLERANCE_RAD:
                         raise ValueError('规划终点与记录点的关节误差过大')
                 self.guard.get_logger().info(
-                    f'MoveIt 轨迹端点 {plan_id}: '
+                    f'MoveIt 轨迹端点 {plan_id} ({len(trajectory.points)} 点): '
                     f'first t={first.time_from_start.sec + first.time_from_start.nanosec*1e-9:.9f}, '
                     f'v={list(first.velocities)}, a={list(first.accelerations)}; '
                     f'last t={last.time_from_start.sec + last.time_from_start.nanosec*1e-9:.9f}, '

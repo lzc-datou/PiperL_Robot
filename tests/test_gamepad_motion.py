@@ -3,7 +3,7 @@ from collections import deque
 import math
 import unittest
 
-from scripts.tools.gamepad_control.motion import limit_joint_velocity
+from scripts.tools.gamepad_control.motion import directional_joint_limit, limit_joint_velocity
 
 
 class GamepadJointBoundaryTests(unittest.TestCase):
@@ -26,6 +26,8 @@ class GamepadJointBoundaryTests(unittest.TestCase):
                     q, outward = [0.]*6, [0.]*6
                     q[axis] = sign*2.
                     outward[axis] = sign*.3
+                    _, _, limiting_joint = directional_joint_limit(q, outward, self.lower, self.upper, 1.5)
+                    self.assertEqual(limiting_joint, int(sign)*(axis+1))
                     stopped, scale = self.limit(q, outward)
                     self.assertEqual(tuple(stopped), (0.,)*6)
                     self.assertEqual(scale, 0.)

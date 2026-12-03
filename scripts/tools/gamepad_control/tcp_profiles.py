@@ -100,16 +100,19 @@ def save_tcp_profile(profile, path=TCP_PROFILES_PATH, *, replace_existing=None):
         else:
             updated = replace(profile, name=existing.name)
             profiles = tuple(updated if item == existing else item for item in profiles)
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as stream:
-            temporary = Path(stream.name)
-            try:
-                yaml.safe_dump({'profiles': [item.as_dict() for item in profiles]}, stream,
-                               allow_unicode=True, sort_keys=False)
-                stream.flush()
-                os.fsync(stream.fileno())
-                temporary.replace(path)
-            finally:
-                temporary.unlink(missing_ok=True)
+        write_yaml_atomic(path, {'profiles': [item.as_dict() for item in profiles]})
         return profiles
     finally:
         os.close(directory)
+
+
+def write_yaml_atomic(path, document):
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            yaml.safe_dump(document, stream, allow_unicode=True, sort_keys=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)

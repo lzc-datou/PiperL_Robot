@@ -12,7 +12,6 @@ joint_speed: 1.50
 joint_acceleration: 1.50
 default_speed_scale: 0.20
 input_filter_time_constant_s: 0.04
-dpad_scale: 0.35
 input_timeout_s: 0.20
 gui_timeout_s: 0.30
 command_timeout_s: 0.15

@@ -43,7 +43,8 @@ class ServoGuardRecoveryTests(unittest.TestCase):
     def guard(self, real=True):
         q = np.array([0., 1.4, -1.2, .3, 1., 0.])
         state = NS(real=real, state='idle', reason='idle', epoch=0, closed=True,
-                   gamepad_mode=False, gamepad_received=0., gamepad_error='',
+                   gamepad_mode=False, gamepad_received=100., gamepad_error='',
+                   gamepad_input=NS(lb=True, b=False), gamepad_input_timeout=.2,
                    calibration_return_lease=(0, 0.),
                    stop_has_been_requested=False, stop_requested_at=0., stop_generation=0,
                    stop_settled=False,
@@ -64,6 +65,7 @@ class ServoGuardRecoveryTests(unittest.TestCase):
         state.feedback.get.return_value = q.copy()
         state.commanded.get.return_value = q.copy()
         state.feedback.stamp = state.commanded.stamp = 100.
+        state.feedback.received = state.commanded.received = 100.
         state.model.condition_number.return_value = 10.
         state.model.planning_joints.side_effect = lambda angles, tolerance: np.asarray(angles).copy()
         state.output.get_subscription_count.return_value = 1

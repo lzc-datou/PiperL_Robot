@@ -353,6 +353,23 @@ def surface_vertex_colors(triangles):
     return shade[indices, None] * np.array([.16, .95, .45])
 
 
+def gamepad_stop_buttons(msg, previous_sequence):
+    """Apply safety edges even if DDS skipped the frame that first reported one."""
+    press, release = msg.b_press_sequence, msg.lb_release_sequence
+    if max(press, release) > msg.sequence:
+        raise ValueError('手柄按键事件序号晚于当前输入')
+    last = max(0, previous_sequence)
+    return bool(msg.lb and release <= last), bool(msg.b or press > last)
+
+
+def gamepad_sample_time(stamp, arrival, timeout):
+    """Translate the publisher timestamp to monotonic time for the input lease."""
+    age = time.time() - (stamp.sec + stamp.nanosec * 1e-9)
+    if not -.01 <= age <= timeout:
+        raise ValueError('手柄输入源时间已过期或无效')
+    return arrival - max(0., age)
+
+
 class FreshJoints:
     def __init__(self):
         self.q = None

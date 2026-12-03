@@ -1,5 +1,5 @@
 """Pure gamepad input, control selection, and velocity intent."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import math
 import time
 
@@ -27,6 +27,7 @@ CONTROL_MODE_LABELS = {
 }
 CONTROL_MODES = tuple(CONTROL_MODE_LABELS)
 CARTESIAN_AXES = ('X', 'Y', 'Z', 'Roll', 'Pitch', 'Yaw')
+REFERENCE_FRAMES = {'base': '基座轴', 'tool': '工具轴', 'work': '工件轴'}
 SELECTABLE_AXES = {
     'single_axis': tuple(f'J{i}' for i in range(1, 7)),
     'cartesian_axis': CARTESIAN_AXES,
@@ -35,21 +36,20 @@ SELECTABLE_AXES = {
 
 @dataclass
 class ControlSelection:
-    """Backend-owned mode, remembered axes and per-mode speed scales."""
+    """Backend-owned mode, remembered axes and a shared jog speed scale."""
     control_mode: str = 'single_axis'
     joint_index: int = 1
-    speed_scales: dict = field(default_factory=lambda: dict.fromkeys(CONTROL_MODES, .20))
+    speed_scale: float = .20
     revision: int = 0
     cartesian_axis_index: int = 1
+    reference_frame: str = 'base'
 
     def __post_init__(self):
         self.validate_choice(self.control_mode, self.joint_index)
         self.validate_choice('cartesian_axis', self.cartesian_axis_index)
-        self.speed_scales = dict(self.speed_scales)
-        if set(self.speed_scales) != set(CONTROL_MODES):
-            raise ValueError('所有控制模式均需设置速度比例')
-        for value in self.speed_scales.values():
-            self._validate_speed(value)
+        if self.reference_frame not in REFERENCE_FRAMES:
+            raise ValueError('未知点动参考轴')
+        self._validate_speed(self.speed_scale)
 
     @staticmethod
     def validate_choice(control_mode, axis_index):
@@ -67,13 +67,9 @@ class ControlSelection:
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not .05 <= value <= 1.:
             raise ValueError('速度比例必须在 5% 到 100% 之间')
 
-    @property
-    def speed_scale(self):
-        return self.speed_scales[self.control_mode]
-
     def set_speed(self, value):
         self._validate_speed(value)
-        self.speed_scales[self.control_mode] = float(value)
+        self.speed_scale = float(value)
 
     def select(self, control_mode, axis_index):
         self.validate_choice(control_mode, axis_index)
@@ -144,8 +140,8 @@ class VelocityIntentFilter:
 
 
 def map_velocity(frame: InputFrame, speed_scale=.20, deadzone=.08,
-                 linear_max=.30, angular_max=1.50, dpad_scale=.35, response_exponent=1.5):
-    """Return base_link [vx,vy,vz,wx,wy,wz], SI units per second."""
+                 linear_max=.30, angular_max=1.50, response_exponent=1.5):
+    """Return [vx,vy,vz,wx,wy,wz] in the selected axes, in SI units per second."""
     axes = _finite_axes(frame.axes)
     if not math.isfinite(speed_scale) or not .05 <= speed_scale <= 1.:
         raise ValueError('速度比例必须在 5% 到 100% 之间')
@@ -155,7 +151,7 @@ def map_velocity(frame: InputFrame, speed_scale=.20, deadzone=.08,
     up, down, left, right = frame.dpad
     def signed(pos, neg):
         return int(bool(pos)) - int(bool(neg))
-    angular = (signed(left, right)*dpad_scale, signed(up, down)*dpad_scale, angular[2])
+    angular = (signed(left, right), signed(up, down), angular[2])
     linear = _cap(tuple(v*linear_max*speed_scale for v in linear), linear_max*speed_scale)
     angular = _cap(tuple(v*angular_max*speed_scale for v in angular), angular_max*speed_scale)
     return linear + angular
@@ -170,7 +166,7 @@ def map_single_axis_velocity(frame: InputFrame, joint_index=1, speed_scale=.20,
 
 def map_cartesian_axis_velocity(frame: InputFrame, axis_index=1, speed_scale=.20,
                                 deadzone=.08, linear_max=.30, angular_max=1.50, response_exponent=1.5):
-    """Return a base-frame TCP velocity with at most one nonzero component."""
+    """Return a TCP velocity with one component in the selected axes."""
     ControlSelection.validate_choice('cartesian_axis', axis_index)
     maximum = linear_max if axis_index <= 3 else angular_max
     return _map_vertical_jog(frame, axis_index, speed_scale, deadzone, maximum, response_exponent)
@@ -238,12 +234,14 @@ class InputGate:
 
 def validate_tool_config(data):
     """Validate independent gamepad limits before any ROS node is launched."""
+    data = dict(data)
+    data.pop('dpad_scale', None)  # Legacy profiles applied an implicit fraction to digital turns.
     ranges = {
         'control_rate_hz': (20., 200.), 'deadzone': (0., .4),
         'neutral_dwell_s': (.05, 1.), 'response_exponent': (.5, 3.),
         'linear_speed_max': (.001, .30), 'angular_speed_max': (.001, 1.50),
         'joint_speed': (.01, 1.50), 'joint_acceleration': (.05, 1.50),
-        'default_speed_scale': (.05, 1.), 'dpad_scale': (0., 1.),
+        'default_speed_scale': (.05, 1.),
         'input_filter_time_constant_s': (.01, .10),
         'input_timeout_s': (.05, .20), 'gui_timeout_s': (.10, .30),
         'command_timeout_s': (.05, .20), 'stop_settle_window_s': (.10, 1.),
@@ -284,9 +282,24 @@ class ControlState:
 
     def start(self):
         self.session += 1
+        self.clear_neutral()
+
+    def clear_neutral(self):
         self.state, self.reason = 'ARMED', '等待松开 LB 并回中'
         self.neutral_seen = self.lb_was_down = False
         self.neutral_since = None
+
+    def observe_neutral(self, frame, now):
+        """Count fresh released, centered input without granting motion during a stop."""
+        if not self.neutral(frame, self.deadzone):
+            self.neutral_since = None
+            self.neutral_seen = False
+            self.reason = '请松开 LB' if frame.lb else '请松开按键并让摇杆、方向键回中'
+            return
+        if self.neutral_since is None:
+            self.neutral_since = now
+        self.neutral_seen = now - self.neutral_since >= self.neutral_dwell_s
+        self.reason = '等待按住 LB' if self.neutral_seen else '正在确认回中'
 
     def update(self, frame, healthy=True, now=None):
         now = frame.received_at if now is None else now
@@ -303,18 +316,11 @@ class ControlState:
             self.neutral_seen = False
             return False
         if self.state == 'ARMED' and not frame.lb:
-            if self.neutral(frame, self.deadzone):
-                if self.neutral_since is None:
-                    self.neutral_since = now
-                self.neutral_seen = now-self.neutral_since >= self.neutral_dwell_s
-            else:
-                self.neutral_since = None
-                self.neutral_seen = False
-            self.reason = '等待按住 LB' if self.neutral_seen else '请先松开 LB 并让摇杆回中'
+            self.observe_neutral(frame, now)
             return False
         if self.state == 'ARMED':
             if not self.neutral_seen:
-                self.reason = '请先松开 LB 并让摇杆回中'
+                self.observe_neutral(frame, now)
                 return False
             self.state, self.reason = 'ACTIVE', '控制中 · 松开 LB 停止'
             self.lb_was_down = True

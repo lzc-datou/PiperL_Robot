@@ -3,12 +3,13 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 import tempfile
 import os
+import shutil
 import sys
 ROOT_ENV = os.environ.get('PIPERL_ROOT')
 if ROOT_ENV and ROOT_ENV not in sys.path: sys.path.insert(0, ROOT_ENV)
 import yaml
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction, RegisterEventHandler, EmitEvent, TimerAction, LogInfo, SetEnvironmentVariable
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction, RegisterEventHandler, EmitEvent, TimerAction, LogInfo, SetEnvironmentVariable
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.substitutions import LaunchConfiguration
@@ -137,7 +138,7 @@ def build(context):
             has_acceleration_limits=True, max_acceleration=float(config['joint_acceleration']))
     ns = '/piper_servo'
     feedback = ns + ('/feedback/joint_states' if mode == 'real' else '/commanded_joint_states')
-    servo_feedback = ns+'/guard/servo_joint_states' if (vision or visit) and mode == 'real' else feedback
+    servo_feedback = ns+'/guard/servo_joint_states' if (vision or visit or gamepad_mode) and mode == 'real' else feedback
     remaps = [('/tf', ns+'/tf'), ('/tf_static', ns+'/tf_static'), ('joint_states', feedback)]
     model_parameters = [moveit.robot_description, moveit.robot_description_semantic,
                         moveit.robot_description_kinematics, moveit.joint_limits]
@@ -280,7 +281,18 @@ def build(context):
     control_log = f'Cartesian control source: {config["control_config"]}; algorithm={config["control"]["algorithm"]}'
     if config['control_legacy_overrides']:
         control_log += f'; legacy flat overrides applied, effective snapshot: {control_file}'
-    return [LogInfo(msg=control_log)]+handlers+nodes+spawners
+    actions = [LogInfo(msg=control_log)]+handlers+nodes+spawners
+    timing_file = LaunchConfiguration('gamepad_can_timing_file', default='').perform(context)
+    if gamepad_mode and mode == 'real' and timing_file:
+        from scripts.tools.monitoring.read_joint_angles import FILTER_MASK, POSITION_IDS
+        candump = shutil.which('candump')
+        if candump:
+            filters = ','.join(f'{can_id:03X}:{FILTER_MASK:X}' for can_id in POSITION_IDS)
+            actions.append(ExecuteProcess(cmd=[candump, '-f', timing_file, f'{config["can_port"]},{filters}'],
+                                          name='gamepad_can_timing', output='screen'))
+        else:
+            actions.append(LogInfo(msg='未找到 can-utils 的 candump，无法记录 CAN 分组接收时间'))
+    return actions
 
 
 def generate_launch_description():
@@ -302,6 +314,7 @@ def generate_launch_description():
         DeclareLaunchArgument('sim_input', default_value='pose', choices=['pose', 'image']),
         DeclareLaunchArgument('gamepad', default_value='false', choices=['true','false']),
         DeclareLaunchArgument('gamepad_config', default_value=''),
+        DeclareLaunchArgument('gamepad_can_timing_file', default_value=''),
         DeclareLaunchArgument('gamepad_tcp_profiles_file', default_value=str(TCP_PROFILES_PATH)),
         DeclareLaunchArgument('gamepad_input_source', default_value='fixture', choices=['evdev','fixture','external']),
         DeclareLaunchArgument('gamepad_device', default_value=''),

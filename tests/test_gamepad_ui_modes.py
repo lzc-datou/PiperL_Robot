@@ -10,6 +10,8 @@ from unittest.mock import patch
 from PyQt5 import QtCore, QtTest, QtWidgets
 from scripts.tools.gamepad_control.app import GamepadWindow
 from scripts.tools.gamepad_control.preview import PreviewBridge
+from scripts.tools.gamepad_control.workframes import load_workframes
+from scripts.tools.gamepad_control.workframe_dialog import WorkFrameDialog
 from scripts.tools.gamepad_control.tcp_profiles import FLANGE_TCP, TcpProfile, load_tcp_profiles, save_tcp_profile
 
 
@@ -21,6 +23,7 @@ class UiBridge(PreviewBridge):
         self.speeds = []
         self.selection_callback = None
         self.tcp_requests = []
+        self.frame_requests = []
 
     def select_control(self, control_mode, joint_index, callback=None):
         self.selections.append((control_mode, joint_index))
@@ -33,6 +36,16 @@ class UiBridge(PreviewBridge):
 
     def select_tcp(self, name, callback=None):
         self.tcp_requests.append(name)
+        self.selection_callback = callback
+        return object()
+
+    def select_reference_frame(self, frame, callback=None):
+        self.frame_requests.append(frame)
+        self.selection_callback = callback
+        return object()
+
+    def set_step(self, *, enabled, linear_m, angular_rad, callback):
+        self.status['step_settings'] = dict(enabled=enabled, linear_m=linear_m, angular_rad=angular_rad)
         self.selection_callback = callback
         return object()
 
@@ -71,10 +84,80 @@ class GamepadUiModeTests(unittest.TestCase):
         self.window.refresh()
         self.application.processEvents()
 
+    def test_kinematic_limit_shows_its_cause_even_while_guard_permits_motion(self):
+        self.refresh(state='ACTIVE', control_mode='cartesian_axis', joint_bound_limited=False,
+                     cartesian_direction_blocked=True, cartesian_constraint='方向不可达', guard_state='running')
+        self.window.details_button.click()
+        self.refresh()
+        self.assertEqual(self.window.diag.cells['方向受限'].text(), '方向不可达')
+        self.assertIn('方向不可达', self.window.hint.text())
+
+    def test_three_point_dialog_saves_only_after_valid_stationary_samples(self):
+        samples = iter([(0.,0.,0.), (.05,0.,0.), (.1,0.,0.), (0.,.05,0.)])
+        path = self.tcp_path.with_name('workframes.yaml')
+        dialog = WorkFrameDialog(self.window, lambda: ('法兰', next(samples)), path)
+        dialog.name.setText('台面')
+        for index in range(3):
+            dialog.capture(index)
+        self.assertFalse(dialog.save.isEnabled())
+        dialog.capture(2)
+        self.assertTrue(dialog.save.isEnabled())
+        self.assertIn('RPY', dialog.preview.text())
+        dialog.save.click()
+        self.assertEqual(load_workframes(path)[0].name, '台面')
+        self.window._load_workframes()
+        self.assertGreaterEqual(self.window.axes_picker.findData('work:台面'), 0)
+
+    def test_cartesian_heading_and_optional_precision_steps(self):
+        w = self.window
+        for mode in ('cartesian', 'cartesian_axis'):
+            self.refresh(control_mode=mode, selection_ready=True, selected_cartesian_axis=1)
+            self.assertEqual([c for c in w.work_card.findChildren(QtWidgets.QComboBox) if c.isVisible()],
+                             [w.axes_picker, w.tcp_picker])
+            self.assertFalse(w.feedback_title.isVisible())
+            self.assertEqual(w.axes_caption.text(), '参考轴')
+            self.assertEqual(w.tcp_caption.text(), 'TCP')
+            self.assertGreaterEqual(w.tcp_caption.x() - w.axes_picker.geometry().right(), 20)
+            self.assertLessEqual(w.axes_picker.width(), 150)
+            self.assertLessEqual(w.tcp_picker.width(), 200)
+            self.assertEqual(w.speed_label.text(), '20%')
+            self.assertGreaterEqual(w.axes_picker.findText('定义工件坐标系…'), 0)
+            self.assertFalse(w.step_indicator.isVisible())
+        w.axes_picker.activated[int].emit(w.axes_picker.findData('new'))
+        self.assertTrue(w.workframe_dialog.isVisible())
+        w.workframe_dialog.close()
+        w.details_button.click()
+        w.step_group.button(2).click()
+        self.bridge.complete_selection()
+        self.refresh()
+        w.details_button.click()
+        self.assertTrue(w.step_indicator.isVisible())
+        self.assertEqual(w.step_indicator.text(), '步进 1 mm')
+        w.step_indicator.click()
+        self.bridge.complete_selection()
+        self.refresh()
+        self.assertFalse(w.step_indicator.isVisible())
+
     def assert_selection_enabled(self, enabled):
         for button in (*self.window.mode_buttons.values(), *self.window.joint_buttons,
                        *self.window.cartesian_axis_buttons):
             self.assertEqual(button.isEnabled(), enabled, button.text())
+
+    def test_cartesian_panels_share_confirmed_axes_and_independent_tcp(self):
+        self.assertFalse(self.window.axes_picker.isVisible())
+        self.refresh(control_mode='cartesian', reference_frame='base', selection_ready=True)
+        picker = self.window.axes_picker
+        self.assertTrue(picker.isVisible() and picker.isEnabled())
+        picker.activated[int].emit(picker.findData('tool'))
+        self.assertEqual(self.bridge.frame_requests, ['tool'])
+        self.assertEqual(picker.currentData(), 'base')
+        self.assertFalse(picker.isEnabled())
+        self.bridge.complete_selection()
+        self.refresh(control_mode='cartesian_axis', reference_frame='tool')
+        self.assertEqual(picker.currentData(), 'tool')
+        self.assertFalse(self.bridge.tcp_requests)
+        self.refresh(state='ACTIVE', selection_ready=False)
+        self.assertFalse(picker.isEnabled())
 
     def test_single_axis_tiles_show_all_angles_and_confirmed_selection(self):
         self.assertEqual(self.window.control_mode, 'single_axis')
@@ -156,19 +239,19 @@ class GamepadUiModeTests(unittest.TestCase):
         self.assert_selection_enabled(True)
         self.assertTrue(self.window.speed.isEnabled())
 
-    def test_cartesian_pose_is_readonly_and_fine_rotation_is_visible(self):
+    def test_cartesian_pose_is_readonly_and_equal_dpad_speed_is_visible(self):
         self.refresh(control_mode='cartesian', speed_scale=.20)
         self.assertEqual([v.text() for v in self.window.pose_values],
                          ['250.0', '0.0', '300.0', '0.0', '0.0', '0.0'])
         page = self.window.motion_panel.currentWidget()
-        self.assertIn('位置（mm）', [label.text() for label in page.findChildren(QtWidgets.QLabel)])
+        self.assertIn('末端位置（mm）', [label.text() for label in page.findChildren(QtWidgets.QLabel)])
         self.assertFalse(page.findChildren(QtWidgets.QAbstractButton))
         self.assertTrue(all(page.isAncestorOf(v) for v in self.window.pose_values))
         self.assertTrue(self.window.frame_label.isHidden())
         self.assertTrue(self.window.tcp_picker.isVisible())
         self.assertFalse(self.window.mapping.single)
         tip = self.window.speed_label.toolTip()
-        for unit in ('mm/s', '°/s', '35%'):
+        for unit in ('mm/s', '°/s', '方向键'):
             self.assertIn(unit, tip)
         self.bridge.status['feedback']['age_s'] = 1.0
         self.refresh()
@@ -212,7 +295,7 @@ class GamepadUiModeTests(unittest.TestCase):
         window = self.window
         self.assertEqual(window.findChild(QtWidgets.QLabel, 'title').text(), 'PIPER-L手柄控制')
         self.assertEqual(window.tcp_picker.currentText(), FLANGE_TCP.name)
-        window.new_tcp.click()
+        window.tcp_picker.activated[int].emit(window.tcp_picker.findText('新建 TCP…'))
         dialog = window.tcp_dialog
         profile = TcpProfile('圆孔中心', (.035125, -.015, .11), (3., -5., 7.))
         xyz_mm = (35.125, -15., 110.)
@@ -224,7 +307,7 @@ class GamepadUiModeTests(unittest.TestCase):
         self.assertEqual(load_tcp_profiles(self.tcp_path), (profile,))
         self.assertEqual(window.tcp_picker.currentText(), FLANGE_TCP.name)
 
-        window.new_tcp.click()
+        window.tcp_picker.activated[int].emit(window.tcp_picker.findText('新建 TCP…'))
         duplicate = window.tcp_dialog
         duplicate.name.setText(profile.name)
         duplicate._save()
@@ -232,7 +315,7 @@ class GamepadUiModeTests(unittest.TestCase):
         self.assertEqual(load_tcp_profiles(self.tcp_path), (profile,))
         duplicate.close()
 
-        window.tcp_picker.activated[int].emit(window.tcp_picker.count() - 1)
+        window.tcp_picker.activated[int].emit(window.tcp_picker.findText('查看 TCP 参数…'))
         details = window.tcp_dialog
         details.name.setCurrentText(profile.name)
         self.assertIn('平移 XYZ（mm）', [label.text() for label in details.findChildren(QtWidgets.QLabel)])
@@ -243,6 +326,13 @@ class GamepadUiModeTests(unittest.TestCase):
         details.close()
 
         self.refresh(state='ACTIVE')
+        create = window.tcp_picker.findText('新建 TCP…')
+        self.assertFalse(window.tcp_picker.model().item(create).isEnabled())
+        window.tcp_picker.activated[int].emit(create)
+        self.assertIsNone(window.tcp_dialog)
+        window.tcp_picker.activated[int].emit(window.tcp_picker.findText('查看 TCP 参数…'))
+        self.assertTrue(window.tcp_dialog.fields[0].isReadOnly())
+        window.tcp_dialog.close()
         index = window.tcp_picker.findData(profile.name)
         self.assertFalse(window.tcp_picker.model().item(index).isEnabled())
         window.tcp_picker.activated[int].emit(index)
@@ -259,7 +349,7 @@ class GamepadUiModeTests(unittest.TestCase):
 
         updated = TcpProfile(profile.name, (.04, -.02, .13), (3., -5., 7.))
         save_tcp_profile(updated, self.tcp_path, replace_existing=profile)
-        window.tcp_picker.activated[int].emit(window.tcp_picker.count() - 1)
+        window.tcp_picker.activated[int].emit(window.tcp_picker.findText('查看 TCP 参数…'))
         details = window.tcp_dialog
         self.assertEqual(details.profiles[profile.name], updated)
         self.assertEqual(window.active_tcp, profile)
@@ -304,19 +394,19 @@ class GamepadUiModeTests(unittest.TestCase):
         try:
             demo.speed.setValue(35)
             demo.mode_buttons['cartesian'].click()
-            self.assertEqual(demo.speed.value(), 20)
+            self.assertEqual(demo.speed.value(), 35)
             demo.speed.setValue(25)
             demo.mode_buttons['cartesian_axis'].click()
-            self.assertEqual(demo.speed.value(), 20)
+            self.assertEqual(demo.speed.value(), 25)
             demo.speed.setValue(15)
             demo.cartesian_axis_buttons[5].click()
             demo.mode_buttons['single_axis'].click()
-            self.assertEqual(demo.speed.value(), 35)
+            self.assertEqual(demo.speed.value(), 15)
             demo.mode_buttons['cartesian_axis'].click()
             self.assertEqual(demo.speed.value(), 15)
             self.assertEqual(demo.selected_axis_name, 'Yaw')
             demo.mode_buttons['cartesian'].click()
-            self.assertEqual(demo.speed.value(), 25)
+            self.assertEqual(demo.speed.value(), 15)
             demo.start.click()
             demo.stop.click()
             self.assertEqual(demo.state, 'LOCKED')

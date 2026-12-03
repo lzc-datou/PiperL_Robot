@@ -40,7 +40,7 @@ elif mode == 'sim':
         def spin(self): pass
         def heartbeat(self): pass
         def request(self, name, callback=None):
-            assert name == 'stop'
+            assert name == 'shutdown'
             print('STOP_REQUESTED', flush=True)
             self.status = {'state': 'STOPPING', 'stop_generation_required': 1}
             def confirm():

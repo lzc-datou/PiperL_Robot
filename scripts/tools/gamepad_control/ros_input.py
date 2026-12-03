@@ -5,6 +5,7 @@ import time
 ROOT = os.environ.get('PIPERL_ROOT')
 if ROOT and ROOT not in sys.path: sys.path.insert(0, ROOT)
 import rclpy
+from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 from piper_servo_tracking.msg import GamepadInput
@@ -43,13 +44,20 @@ class InputNode(Node):
 
     def publish(self, snapshot):
         msg = GamepadInput()
-        msg.header.stamp = self.get_clock().now().to_msg()
+        stamp = self.get_clock().now()
+        if snapshot['connected'] and 'received_at' in snapshot:
+            # Transport delay must not renew a held stick or deadman lease.
+            age_s = max(0., time.monotonic() - snapshot['received_at'])
+            stamp = stamp - Duration(seconds=age_s)
+        msg.header.stamp = stamp.to_msg()
         msg.guid = str(snapshot['guid'])
         msg.source = str(snapshot['source'])
         msg.device_name = str(snapshot.get('device',{}).get('name',snapshot.get('name','虚拟输入 fixture')))
         msg.connection_type = str(snapshot.get('device',{}).get('connection','fixture' if snapshot['source']=='fixture' else 'unknown'))
         msg.generation = int(snapshot['generation'])
         msg.sequence = int(snapshot['sequence'])
+        msg.b_press_sequence = int(snapshot.get('b_press_sequence', 0))
+        msg.lb_release_sequence = int(snapshot.get('lb_release_sequence', 0))
         msg.connected = bool(snapshot['connected'])
         msg.link_verified = bool(snapshot['link_verified'])
         msg.mapping_verified = bool(snapshot.get('mapping_verified',False))

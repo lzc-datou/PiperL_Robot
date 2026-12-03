@@ -39,6 +39,20 @@ class GamepadRosBridgeTests(unittest.TestCase):
         self.assertFalse(sent[1].lb or sent[1].home or any(sent[1].axes))
         self.assertFalse(sent[2].mapping_verified or sent[2].link_verified)
 
+    def test_evdev_transport_preserves_source_age_and_timestamps_disconnect_when_seen(self):
+        from rclpy.time import Time
+        node = SimpleNamespace(pub=Mock(), get_clock=Mock())
+        node.get_clock.return_value.now.return_value = Time(seconds=10)
+        snapshot = dict(connected=True, received_at=5., guid='pad', source='evdev', generation=1,
+                        sequence=2, axes=(0.,)*4, dpad=(0,)*4, lb=True, b=False, link_verified=True)
+        with patch('scripts.tools.gamepad_control.ros_input.time.monotonic', return_value=5.125):
+            InputNode.publish(node, snapshot)
+            stamp = node.pub.publish.call_args.args[0].header.stamp
+            self.assertEqual((stamp.sec, stamp.nanosec), (9, 875_000_000))
+            InputNode.publish(node, dict(snapshot, connected=False))
+            stamp = node.pub.publish.call_args.args[0].header.stamp
+            self.assertEqual((stamp.sec, stamp.nanosec), (10, 0))
+
     def test_spin_drains_multiple_callbacks_without_an_unbounded_loop(self):
         with patch('scripts.tools.gamepad_control.ros_bridge.time.monotonic', return_value=1.), \
                 patch('scripts.tools.gamepad_control.ros_bridge.rclpy.spin_once') as spin:
@@ -60,9 +74,12 @@ class GamepadRosBridgeTests(unittest.TestCase):
         node = None
         try:
             node = GamepadBridge()
-            self.assertEqual(set(node.request_clients), {'start', 'end', 'stop', 'recover'})
+            self.assertEqual(set(node.request_clients), {'start', 'end', 'stop', 'recover', 'shutdown'})
             # Node.clients is a read-only public property. It must stay intact.
-            self.assertEqual(len(list(node.clients)), 8)
+            self.assertEqual(len(list(node.clients)), 12)
+            self.assertIn(node.workframe_client, list(node.clients))
+            self.assertIn(node.step_client, list(node.clients))
+            self.assertIn(node.axes_client, list(node.clients))
             self.assertIn(node.selection_client, list(node.clients))
             self.assertIn(node.tcp_client, list(node.clients))
         finally:
