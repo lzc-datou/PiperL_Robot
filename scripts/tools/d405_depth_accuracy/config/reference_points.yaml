@@ -1,9 +1,9 @@
-marker_id: 100
+marker_id: 400  # 与 experiment.yaml 一致，坐标填写这块板的实测值
 frame_id: base_link
 units: mm
 # 黑框外沿四角。左上以原码朝向为准，填写针尖 TCP 在基座系下的 XYZ。
 corners:
-  TL: [null, null, null]
-  TR: [null, null, null]
-  BR: [null, null, null]
-  BL: [null, null, null]
+  TL: [325.4, 504.3, 204.1]
+  TR: [380.1, 470.7, 208.7]
+  BR: [382.2, 470.2, 147.0]
+  BL: [325.6, 501.8, 145.3]

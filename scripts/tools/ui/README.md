@@ -1,5 +1,7 @@
 # Qt 界面公共资源
 
+查看控件效果可运行 `bash scripts/piperl/run.sh --python-only python scripts/tools/control_panel/preview.py`。修改样式后重新打开预览。
+
 此目录保存独立控制面板、手柄窗口和 TCP 标定窗口共用的视觉资源，由各工具的窗口入口加载。
 
 | 文件 | 用途 |

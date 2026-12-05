@@ -4,16 +4,16 @@
 
 ## 启动
 
-先在 [CAN 控制面板](../../tools/control_panel/README.md)选择机械臂端口，完成“CAN 连接”和“机械臂使能”，等待六轴使能确认，再启动本任务。驱动读取启动时的使能状态，不能先启动任务再靠面板使能来更新旧驱动。回零不是启动前置步骤。
+先在 [CAN 控制面板](../../tools/control_panel/README.md)选择机械臂端口，完成“CAN 连接”和“机械臂使能”，等待六轴使能确认，再启动本任务。回零不是启动前置步骤。
 
 在项目根目录运行：
 
 ```bash
 # 持续运行；不加载任务，可先使用官方 RViz 单点控制
-bash scripts/piperl/run.sh python scripts/task/multi_point/run.py --rviz --interactive
+PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/task/multi_point/run.py --rviz --interactive
 
 # 启动后加载并预览指定任务，不立即运动
-bash scripts/piperl/run.sh python scripts/task/multi_point/run.py \
+PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/task/multi_point/run.py \
   --config scripts/task/multi_point/config/config.yaml --rviz --interactive
 ```
 

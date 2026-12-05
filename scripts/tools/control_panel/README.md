@@ -1,7 +1,5 @@
 # PiPER-L CAN 控制面板
 
-面板负责 CAN 连接、机械臂使能、回零、重置和阻尼急停，直接使用 SocketCAN，不依赖 ROS 或 SDK。手柄、鼠标和规划任务的硬件准备统一从这里完成。
-
 ## 打开面板
 
 在项目根目录运行：
@@ -9,6 +7,8 @@
 ```bash
 bash scripts/piperl/run.sh --python-only python scripts/tools/control_panel/run.py
 ```
+
+面板负责 CAN 连接、机械臂使能、回零、重置和阻尼急停，直接使用 SocketCAN，不依赖 ROS 或 SDK。手柄、鼠标和规划任务的硬件准备统一从这里完成。
 
 离线查看界面可加 `--demo`。运行需要 Linux SocketCAN、iproute2、Python、PyQt5 与 QtSvg，接口激活通过系统图形授权工具 pkexec。默认窗口 900 × 720；屏幕可用区域不足时缩小。窗口可调整大小。
 
@@ -33,7 +33,7 @@ bash scripts/piperl/run.sh --python-only python scripts/tools/control_panel/prev
 1. 先结束使用同一机械臂的旧运动会话和驱动，再选择实际 CAN 适配器。
 2. 选中接口未启用时，点击“连接”并完成系统授权。已启用、1 Mbps 且正常的接口会自动接入，不必重复连接。
 3. 确认安装、支撑、活动空间和停止手段后，点击“机械臂使能”，等待“CAN 运动模式和六轴使能已确认”。
-4. 再启动手柄或规划任务。官方驱动启动时读取使能状态，外部使能不保证刷新已运行驱动的缓存。
+4. 再启动手柄或规划任务。
 
 “CAN 已连接”只表示接口和发送 socket 可用，不代表已使能或可以运动。多个端口时等待明确选择，不自动切到第一个；保存的端口缺失时保留选择并提示，不改用另一机械臂。
 

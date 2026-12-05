@@ -1,3 +1,5 @@
 # Match local D405 depth to color and retain hardware timestamps for exposure correction.
 enable_sync: true
 depth_module.global_time_enabled: false
+depth_module.color_profile: 640x480x30
+depth_module.depth_profile: 640x480x30

@@ -39,7 +39,7 @@ def select_robot_pose_topic(configured, publishers):
     choices = '、'.join(ROBOT_POSE_TOPICS)
     if not present:
         raise ValueError(f'未发现机器人 TCP 位姿发布者；已检查 {choices}。'
-                         '请确认本次使用的官方控制会话已启动；'
+                         '请确认控制会话已启动，并核对手柄、相机和采样终端的 PIPERL_ROS_DOMAIN_ID 是否相同（手柄实机示例为 64）；'
                          '若使用其他话题，请在 config/config.yaml 中明确填写 robot_pose_topic。')
     details = '；'.join(f'{topic}: ' + ', '.join(map(_publisher_description, endpoints))
                        for topic, endpoints in present.items())

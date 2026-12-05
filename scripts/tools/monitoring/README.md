@@ -1,22 +1,6 @@
 # 机械臂监控工具
 
-## 功能与文件
-
-| 文件                        | 功能                                                                                    |
-| --------------------------- | --------------------------------------------------------------------------------------- |
-| `read_joint_angles.py`    | 显示六轴角度、电机原始速度、反馈年龄和 TCP 位姿 |
-| `point_panel.py`          | 本地 FK、可选 MoveIt FK、实时点位显示与冻结保存 |
-| `point_snapshot.py`       | 同一组六轴数据的校验、任务格式转换和快照文件保存                                        |
-| `joint_range_recorder.py` | 配套模块：记录手动活动时观察到的关节极值，保存 JSON/CSV；通过监控入口启用，无需单独运行 |
-| `gamepad_trace.py` | 记录手柄输入、Guard 状态和机械臂反馈，供跟踪和停止问题排查 |
-
-工具被动接收 Linux SocketCAN 反馈。从同一组六轴关节角实时显示关节位置和 TCP 位姿。笛卡尔位姿默认由本地 Python 计算，可在仅有 CAN 反馈的情况下显示。
-
-## 运行条件
-
-- Linux 系统，已配置本项目 Python 环境。
-- CAN 接口已激活且有机械臂反馈；默认读取 `config/baseline.json` 中的 `can_port`（can0）。
-- 命令从项目根目录运行。接好 CAN 并确认接口开启、有反馈即可。CAN 设置见 [控制面板](../control_panel/README.md)。
+先用控制面板连接 CAN。在仓库根目录运行下面的命令即可读取关节反馈与本地 FK。使用 MoveIt FK 时才需要与规划会话同域。
 
 ## 实时监控
 
@@ -27,6 +11,12 @@ bash scripts/piperl/run.sh --python-only python scripts/tools/monitoring/read_jo
 默认 10 Hz 刷新，在同一终端屏幕更新。Ctrl+C 退出并恢复终端。窗口太小时按提示放大，或加 `--no-points` 仅显示原表格。
 `Pos age(ms)` 和 `Vel age(ms)` 分别表示距位置、速度反馈接收的时间；`*` 表示数据过期，数值为最后一次读数；`--` 表示尚未收到。
 这里显示的是原始电机速度，未做平滑滤波；终端刷新可能错过短暂峰值。
+
+## 运行条件
+
+- Linux 系统，已配置本项目 Python 环境。
+- CAN 接口已激活且有机械臂反馈；默认读取 `config/baseline.json` 中的 `can_port`（can0）。
+- 命令从项目根目录运行。接好 CAN 并确认接口开启、有反馈即可。CAN 设置见 [控制面板](../control_panel/README.md)。
 
 ## 记录观察范围
 
@@ -45,26 +35,19 @@ bash scripts/piperl/run.sh --python-only python scripts/tools/monitoring/read_jo
 
 观察范围仅代表本次收到的数据，不代表已验证的机械限位，不会自动写入控制器或规划配置。
 
-## 常用参数
+## 记录手柄控制链路
 
-| 参数                  | 用法                                                      |
-| --------------------- | --------------------------------------------------------- |
-| `--hz 5`            | 显示刷新率，默认 10 Hz，最大 100 Hz；不改变机械臂反馈频率 |
-| `--stale-after 0.5` | 反馈过期阈值，单位秒，默认 0.5                            |
-| `--seconds 10`      | 运行指定秒数后退出；默认持续运行                          |
-| `--fk-source local` | 默认。用本地 PiPER-L 模型从 CAN 关节反馈计算位姿 |
-| `--fk-source moveit` | 使用同一 ROS Domain 内运行中的官方 MoveIt FK 服务，适用于核对在线模型或使用在线自定义参考系、TCP |
-| `--record-dir 路径` | 启用范围记录并创建输出目录                                |
-| `--can can0`        | 核对接口名是否与 baseline.json 一致；不能覆盖配置         |
-| `--help`            | 查看完整参数，不连接 CAN                                  |
+`gamepad_trace.py` 只读订阅已运行的手柄输入、JointJog、Servo 轨迹、三层关节状态与 backend、guard 状态。它不发布控制命令、不调用服务、不启动控制栈，不生成或触发运动。
 
-## 常见情况
+先按[手柄说明](../gamepad_control/README.md)正常启动与操作，再在另一终端使用相同 ROS domain 采样：
 
-- 全部为 `--`：尚无反馈，检查配置中的接口名、CAN 激活状态及连接。
-- age 持续增加或带 `*`：反馈停止或延迟，显示的是旧数据。
-- 提示记录目录已存在：换一个新的目录，不覆盖旧数据。
+```bash
+PIPERL_ROS_DOMAIN_ID=64 bash scripts/piperl/run.sh python scripts/tools/monitoring/gamepad_trace.py --duration 10
+```
 
-共享配置由 `scripts/piperl/deployment.py` 读取 `config/baseline.json`。配套测试位于 `tests/test_read_joint_angles.py` 和 `tests/test_joint_range_recorder.py`，使用离线数据，不连接真实 CAN。
+`--duration` 默认 10 秒，最大 60 秒；Ctrl+C 提前结束也保存摘要。`--output-dir` 可指定尚不存在的目录，默认写入 `outputs/gamepad_control/traces/<上海时间>/`，包含逐条消息 `trace.jsonl` 和汇总 `summary.json`。`--help` 不初始化 ROS 节点。
+
+摘要包含每个话题的消息数、接收到达间隔均值与最大值、JointJog 逐帧关节速度最大变化、实测关节位置逐帧最大变化，以及 backend 的 ACTIVE 状态样本数。逐帧变化与到达间隔用于定位输入、计算或传输波动，不等同于加速度或硬件采样周期。backend JSON 保留请求速度与滤波速度等状态字段，非有限数字存为 `null`。没有 ACTIVE 样本时，不能据此判断抖动是否改善；有 ACTIVE 样本也需要与相同操作条件的记录比较。
 
 ## 笛卡尔与关节点位
 
@@ -84,7 +67,7 @@ bash scripts/piperl/run.sh --python-only python scripts/tools/monitoring/read_jo
 如果要以正在运行的 MoveIt 模型计算，可用带 ROS 环境的命令。
 
 ```bash
-bash scripts/piperl/run.sh python scripts/tools/monitoring/read_joint_angles.py --fk-source moveit
+PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/tools/monitoring/read_joint_angles.py --fk-source moveit
 ```
 
 监控以 YAML 紧凑写法显示点位。以下示例可直接放在任务配置的 `points` 列表。
@@ -124,7 +107,7 @@ points:
 使用保存的 TCP 点位规划。
 
 ```bash
-bash scripts/piperl/run.sh python scripts/task/multi_point/run.py \
+PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/task/multi_point/run.py \
   --config "outputs/points/<实际时间>/pose.yaml" --stack attach --rviz
 ```
 
@@ -134,16 +117,35 @@ bash scripts/piperl/run.sh python scripts/task/multi_point/run.py \
 
 反馈不完整、过期或各轴反馈时间差过大时，底部显示当前异常；数据恢复有效后自动清除。保存路径等操作结果不会被这些临时异常覆盖。
 
-## 记录手柄控制链路
+## 常用参数
 
-`gamepad_trace.py` 只读订阅已运行的手柄输入、JointJog、Servo 轨迹、三层关节状态与 backend、guard 状态。它不发布控制命令、不调用服务、不启动控制栈，不生成或触发运动。
+| 参数                  | 用法                                                      |
+| --------------------- | --------------------------------------------------------- |
+| `--hz 5`            | 显示刷新率，默认 10 Hz，最大 100 Hz；不改变机械臂反馈频率 |
+| `--stale-after 0.5` | 反馈过期阈值，单位秒，默认 0.5                            |
+| `--seconds 10`      | 运行指定秒数后退出；默认持续运行                          |
+| `--fk-source local` | 默认。用本地 PiPER-L 模型从 CAN 关节反馈计算位姿 |
+| `--fk-source moveit` | 使用同一 ROS Domain 内运行中的官方 MoveIt FK 服务，适用于核对在线模型或使用在线自定义参考系、TCP |
+| `--record-dir 路径` | 启用范围记录并创建输出目录                                |
+| `--can can0`        | 核对接口名是否与 baseline.json 一致；不能覆盖配置         |
+| `--help`            | 查看完整参数，不连接 CAN                                  |
 
-先按[手柄说明](../gamepad_control/README.md)正常启动与操作，再在另一终端使用相同 ROS domain 采样：
+## 常见情况
 
-```bash
-PIPERL_ROS_DOMAIN_ID=64 bash scripts/piperl/run.sh python scripts/tools/monitoring/gamepad_trace.py --duration 10
-```
+- 全部为 `--`：尚无反馈，检查配置中的接口名、CAN 激活状态及连接。
+- age 持续增加或带 `*`：反馈停止或延迟，显示的是旧数据。
+- 提示记录目录已存在：换一个新的目录，不覆盖旧数据。
 
-`--duration` 默认 10 秒，最大 60 秒；Ctrl+C 提前结束也保存摘要。`--output-dir` 可指定尚不存在的目录，默认写入 `outputs/gamepad_control/traces/<上海时间>/`，包含逐条消息 `trace.jsonl` 和汇总 `summary.json`。`--help` 不初始化 ROS 节点。
+共享配置由 `scripts/piperl/deployment.py` 读取 `config/baseline.json`。配套测试位于 `tests/test_read_joint_angles.py` 和 `tests/test_joint_range_recorder.py`，使用离线数据，不连接真实 CAN。
 
-摘要包含每个话题的消息数、接收到达间隔均值与最大值、JointJog 逐帧关节速度最大变化、实测关节位置逐帧最大变化，以及 backend 的 ACTIVE 状态样本数。逐帧变化与到达间隔用于定位输入、计算或传输波动，不等同于加速度或硬件采样周期。backend JSON 保留请求速度与滤波速度等状态字段，非有限数字存为 `null`。没有 ACTIVE 样本时，不能据此判断抖动是否改善；有 ACTIVE 样本也需要与相同操作条件的记录比较。
+## 功能与文件
+
+| 文件                        | 功能                                                                                    |
+| --------------------------- | --------------------------------------------------------------------------------------- |
+| `read_joint_angles.py`    | 显示六轴角度、电机原始速度、反馈年龄和 TCP 位姿 |
+| `point_panel.py`          | 本地 FK、可选 MoveIt FK、实时点位显示与冻结保存 |
+| `point_snapshot.py`       | 同一组六轴数据的校验、任务格式转换和快照文件保存                                        |
+| `joint_range_recorder.py` | 配套模块：记录手动活动时观察到的关节极值，保存 JSON/CSV；通过监控入口启用，无需单独运行 |
+| `gamepad_trace.py` | 记录手柄输入、Guard 状态和机械臂反馈，供跟踪和停止问题排查 |
+
+工具被动接收 Linux SocketCAN 反馈。从同一组六轴关节角实时显示关节位置和 TCP 位姿。笛卡尔位姿默认由本地 Python 计算，可在仅有 CAN 反馈的情况下显示。

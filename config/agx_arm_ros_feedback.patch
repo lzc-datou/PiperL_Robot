@@ -1,5 +1,5 @@
 diff --git a/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py b/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py
-index 87900bd00b11134b8597cebafde8c9aa171da7f6..e4c41a357123b877af18720d48d6656620b93c42 100644
+index 87900bd00b11134b8597cebafde8c9aa171da7f6..96b346a8c30e69a23336953bb2b41ca3989c7d10 100644
 --- a/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py
 +++ b/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py
 @@ -19,7 +19,7 @@ from rclpy.executors import ExternalShutdownException
@@ -11,7 +11,25 @@ index 87900bd00b11134b8597cebafde8c9aa171da7f6..e4c41a357123b877af18720d48d66566
  from geometry_msgs.msg import Pose, PoseStamped, PoseArray
  from scipy.spatial.transform import Rotation as R
  
-@@ -397,6 +397,7 @@ class AgxArmRosNode(Node):
+@@ -175,6 +175,7 @@ class AgxArmRosNode(Node):
+         self.is_switch_seamlessly = True
+         self.is_mit_mode = False
+         self.enable_flag = False
++        self.motors_ready_until = 0.0
+         self.control_ready = False
+         self._control_ready_logged = False
+         self.cpv_cv_configured_joints = set()
+@@ -219,9 +220,6 @@ class AgxArmRosNode(Node):
+         if self.auto_enable:
+             if not self._enable_arm(True, self.enable_timeout):
+                 self.get_logger().error("Failed to auto-enable the arm")
+-        else:
+-            time.sleep(0.1)
+-            self.enable_flag = self.agx_arm.get_joint_enable_status(255)
+ 
+         if self.firmware_version is None:
+             firmware = None
+@@ -397,6 +395,7 @@ class AgxArmRosNode(Node):
          self.create_service(SetBool, "control_enable", self._control_gate_callback)
          self.create_service(Empty, "move_home", self._move_home_callback)
          self.create_service(Empty, "emergency_stop", self._emergency_stop_callback)
@@ -19,18 +37,74 @@ index 87900bd00b11134b8597cebafde8c9aa171da7f6..e4c41a357123b877af18720d48d66566
          if not self.is_switch_seamlessly:
              self.create_service(Empty, "exit_teach_mode", self._exit_teach_mode_callback)
  
-@@ -527,7 +528,9 @@ class AgxArmRosNode(Node):
+@@ -527,7 +526,7 @@ class AgxArmRosNode(Node):
                  if not feedback_alive:
                      feedback_alive = True
                      self.get_logger().info("Agx_arm feedback recovered, restoring state")
 -                    if self.enable_flag:
-+                    if not self.auto_enable:
-+                        self.enable_flag = self.agx_arm.get_joint_enable_status(255)
-+                    elif self.enable_flag:
++                    if self.auto_enable and self.enable_flag:
                          self.get_logger().info("Re-enabling the arm after feedback recovery")
                          for attempt in range(1, 6):
                              if self._enable_arm(True, timeout=self.enable_timeout):
-@@ -1177,30 +1180,27 @@ class AgxArmRosNode(Node):
+@@ -551,6 +550,9 @@ class AgxArmRosNode(Node):
+                     self.get_logger().warn("Agx_arm feedback lost")
+                     self.cpv_cv_configured_joints.clear()
+                     self.control_ready = False
++                    self.motors_ready_until = 0.0
++                    if not self.auto_enable:
++                        self.enable_flag = False
+             now = time.perf_counter()
+             sleep_time = next_deadline - now
+             if sleep_time > 0:
+@@ -674,6 +676,7 @@ class AgxArmRosNode(Node):
+             "bus_current": "bus_current",
+             "status_raw": "foc_status_code",
+         }
++        ready_until = math.inf
+         for joint_index, joint_name in enumerate(self.arm_joint_names, start=1):
+             status = DiagnosticStatus()
+             status.name = joint_name
+@@ -694,6 +697,7 @@ class AgxArmRosNode(Node):
+                     and timestamp > 0.0
+                     and 0.0 <= age <= self._STATUS_TIMEOUT_S
+                 ):
++                    ready_until = min(ready_until, timestamp + self._STATUS_TIMEOUT_S)
+                     driver_state = feedback.msg
+                     enabled = driver_state.foc_status.driver_enable_status
+                     values["enabled"] = str(enabled).lower()
+@@ -716,8 +720,15 @@ class AgxArmRosNode(Node):
+                 KeyValue(key=key, value=value) for key, value in values.items()
+             ]
+             msg.status.append(status)
++        connected = self.agx_arm.is_ok()
++        motors_ready = connected and bool(msg.status) and all(
++            item.level == DiagnosticStatus.OK and item.message == "enabled" for item in msg.status
++        )
++        self.motors_ready_until = ready_until if motors_ready else 0.0
++        if not self.auto_enable:
++            self.enable_flag = motors_ready
+         self.motor_status_pub.publish(msg)
+-        if self.agx_arm.is_ok():
++        if connected:
+             self._publish_arm_status()
+             self._publish_effector_status()
+ 
+@@ -1168,6 +1179,14 @@ class AgxArmRosNode(Node):
+         return response
+ 
+     def _control_gate_callback(self, request, response):
++        if request.data and (
++            not self.control_ready or not self._check_arm_ready()
++            or not self.enable_flag or time.time() >= self.motors_ready_until
++        ):
++            self.control_enabled = False
++            response.success = False
++            response.message = "驱动未就绪，请检查关节反馈及各轴使能和故障状态"
++            return response
+         self.control_enabled = request.data
+         self._control_gate_block_logged = False
+         state = "opened" if request.data else "closed"
+@@ -1177,30 +1196,34 @@ class AgxArmRosNode(Node):
          return response
  
      def _emergency_stop_callback(self, request, response):
@@ -42,10 +116,13 @@ index 87900bd00b11134b8597cebafde8c9aa171da7f6..e4c41a357123b877af18720d48d66566
 -            if not self.enable_flag:
 -                self.get_logger().warn("Agx_arm is not enabled, cannot perform emergency stop")
 -                return response
-+        self._hold_position_callback(request, Trigger.Response())
++        self._hold_position_callback(request, Trigger.Response(), close_gate=False)
 +        return response
  
-+    def _hold_position_callback(self, request, response):
++    def _hold_position_callback(self, request, response, *, close_gate=True):
++        if close_gate:
++            # Reject queued external setpoints even when hold arrives before control_enable.
++            self.control_enabled = False
 +        try:
 +            if not self._check_arm_ready() or not self.enable_flag:
 +                raise ValueError("Drive disconnected or disabled")
@@ -61,7 +138,9 @@ index 87900bd00b11134b8597cebafde8c9aa171da7f6..e4c41a357123b877af18720d48d66566
 -                self.agx_arm.move_js(q)
 -                self.is_mit_mode = True
 -            else:
-+            if self.is_switch_seamlessly:
++            if len(q) != 6 or not all(math.isfinite(v) for v in q):
++                raise ValueError("Invalid six-axis feedback for position hold")
++            if self.is_switch_seamlessly and (not close_gate or not self.is_mit_mode):
                  self.agx_arm.move_j(q)
                  self.is_mit_mode = False
 -            self.get_logger().info(f"Emergency stop command sent to {self.arm_type}")
@@ -70,6 +149,8 @@ index 87900bd00b11134b8597cebafde8c9aa171da7f6..e4c41a357123b877af18720d48d66566
 +            else:
 +                self.agx_arm.move_js(q)
 +                self.is_mit_mode = True
++            family = "move_js" if self.is_mit_mode else "move_j"
++            self.get_logger().info(f"Position hold {family}, feedback_stamp={js.timestamp:.6f}, joints_rad={q}")
 +            response.success, response.message = True, "Hold command sent"
 +        except Exception as exc:
 +            response.success, response.message = False, str(exc)

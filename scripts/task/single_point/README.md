@@ -1,14 +1,14 @@
 # 官方单点规划与控制
 
-本目录提供 AgileX 官方 MoveIt 2 + RViz 操作说明，不新增规划执行程序。底层使用官方 ROS 驱动和 pyAgxArm，SDK 本身不是图形规划界面。
-
 ## 打开实机规划界面
 
 先完成 [环境准备](../../../docs/环境准备.md)，结束其他实机控制程序。按 [控制面板说明](../../tools/control_panel/README.md) 连接 CAN、点击“机械臂使能”并等待六轴确认，再启动：
 
 ```bash
-bash scripts/piperl/start_moveit.sh effector_type:=d405_connector
+PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/start_moveit.sh effector_type:=d405_connector
 ```
+
+本目录提供 AgileX 官方 MoveIt 2 + RViz 操作说明，不新增规划执行程序。底层使用官方 ROS 驱动和 pyAgxArm，SDK 本身不是图形规划界面。
 
 入口同时启动官方驱动、MoveIt 和 RViz。`effector_type:=d405_connector` 将连接件和相机纳入规划碰撞检测。实机启动会初始化 SDK，自动使能默认关闭。驱动默认参数见 [baseline.json](../../../config/baseline.json)。
 

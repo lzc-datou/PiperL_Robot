@@ -3,10 +3,11 @@ import os
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 
 import unittest
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 from PyQt5 import QtCore, QtTest, QtWidgets
 from scripts.tools.gamepad_control.app import GamepadWindow
 from scripts.tools.gamepad_control.preview import PreviewBridge
@@ -84,6 +85,107 @@ class GamepadUiModeTests(unittest.TestCase):
         self.window.refresh()
         self.application.processEvents()
 
+    def test_guard_refusal_takes_priority_over_lb_release_hint(self):
+        self.refresh(state='ARMED', neutral_seen=False, input_lb=True,
+                     reason='请松开 LB', prepare_rejection='机械臂模式未就绪')
+        self.assertEqual(self.window.status.text(), '上次点动未获许可')
+        self.assertIn('机械臂模式未就绪', self.window.hint.text())
+
+    def test_external_calibration_updates_picker_without_switching_tool(self):
+        first = TcpProfile('测针', (0., 0., .20), (0., 0., 0.))
+        save_tcp_profile(first, self.tcp_path)
+        self.window.next_tcp_check = 0.
+        self.refresh(state='ARMED')
+        self.assertIn(first, self.window.listed_tcps)
+        self.refresh(state='ACTIVE', active_tcp=first.as_dict(), builtin_tcps=[FLANGE_TCP.as_dict()])
+        updated = TcpProfile(first.name, (0., 0., .21), first.rpy_deg)
+        save_tcp_profile(updated, self.tcp_path, replace_existing=first)
+        self.window.next_tcp_check = 0.
+        self.refresh()
+        self.assertIn(updated, self.window.listed_tcps)
+        self.assertEqual(self.window.active_tcp, first)
+        self.assertIn('重新选择', self.window.tcp_picker.toolTip())
+        self.assertEqual(self.bridge.tcp_requests, [])
+
+    def test_main_and_each_editor_scale_from_their_own_window(self):
+        from scripts.tools.gamepad_control.tcp_dialog import TcpDialog
+        main = self.window
+        main.resize(1060, 700)
+        self.application.processEvents()
+        small = main.start.font().pixelSize()
+        main.resize(1920, 1080)
+        self.application.processEvents()
+        large = main.start.font().pixelSize()
+        self.assertGreater(large, small)
+        main.status_area.show_details()
+        status = main.status_area
+        work = WorkFrameDialog(main, lambda: None, self.tcp_path)
+        for dialog in (TcpDialog(main, [FLANGE_TCP], FLANGE_TCP.name),
+                       TcpDialog(main, [FLANGE_TCP], FLANGE_TCP.name, save=lambda _: None),
+                       work, status.dialog):
+            dialog.show()
+            self.application.processEvents()
+            field = dialog.findChild(QtWidgets.QPushButton)
+            original = dialog.size()
+            before = field.font().pixelSize()
+            dialog.resize(original * 1.6)
+            self.application.processEvents()
+            self.assertGreater(field.font().pixelSize(), before)
+            self.assertEqual(main.start.font().pixelSize(), large)
+            dialog.resize(original)
+            self.application.processEvents()
+            self.assertEqual(field.font().pixelSize(), before)
+            dialog.close()
+        main.resize(1060, 700)
+        self.application.processEvents()
+        self.assertEqual(main.start.font().pixelSize(), small)
+
+    def test_teach_dialog_scales_text_and_timestamp_column(self):
+        self.window._open_points()
+        dialog = self.window.teach_dialog
+        for width, height, size in [(820, 360, 18), (1060, 420, 22), (1920, 1080, 34), (1060, 420, 22)]:
+            dialog.resize(width, height)
+            self.application.processEvents()
+            for widget in (dialog.table, dialog.table.horizontalHeader(), dialog.buttons[2], dialog.notice):
+                self.assertEqual(widget.font().pixelSize(), size)
+            metrics = dialog.table.fontMetrics()
+            self.assertGreater(dialog.table.columnWidth(7), metrics.horizontalAdvance('2026-12-04 09:54:02'))
+            self.assertGreater(dialog.table.verticalHeader().defaultSectionSize(), metrics.height())
+        dialog.close()
+
+    def test_teach_point_capture_and_cancel_use_clicked_snapshot(self):
+        from scripts.tools.gamepad_control.teach_points import load_points
+        self.bridge.status_received = time.monotonic()
+        self.refresh()
+        initial = tuple(self.bridge.status['feedback']['joints_rad'])
+        def name(*args, **kwargs):
+            self.bridge.status['feedback']['joints_rad'] = [1.] * 6
+            return '取景点', True
+        with patch('scripts.tools.gamepad_control.app.NameDialog.prompt', side_effect=name):
+            self.window.record_point.click()
+        points = load_points(self.window.teach_file, 'sim')
+        self.assertEqual(points[0].joints_rad, initial)
+        self.assertEqual(load_points(self.window.teach_file, 'real'), [])
+        self.window.point_list.click()
+        dialog = self.window.teach_dialog
+        self.assertRegex(dialog.table.item(0, 7).text(), r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$')
+        self.assertEqual(dialog.table.item(0, 7).toolTip(), points[0].recorded_at)
+        dialog.table.selectRow(0)
+        self.bridge.teach_return = Mock()
+        self.bridge.cancel_teach_return = Mock()
+        self.window.speed.setValue(36)
+        dialog.buttons[2].click()
+        owner = dialog.owner
+        self.assertIsNotNone(owner)
+        self.assertFalse(dialog.buttons[2].isVisible())
+        self.assertTrue(dialog.buttons[3].isVisible())
+        self.assertIn('36%', dialog.speed_label.text())
+        self.assertEqual(self.bridge.teach_return.call_args.args[:3], (owner, initial, .36))
+        dialog.close()
+        self.bridge.cancel_teach_return.assert_called_once_with(owner)
+        self.bridge.status_received -= 1.
+        self.assertFalse(self.window.teach_ready())
+
     def test_kinematic_limit_shows_its_cause_even_while_guard_permits_motion(self):
         self.refresh(state='ACTIVE', control_mode='cartesian_axis', joint_bound_limited=False,
                      cartesian_direction_blocked=True, cartesian_constraint='方向不可达', guard_state='running')
@@ -108,6 +210,21 @@ class GamepadUiModeTests(unittest.TestCase):
         self.window._load_workframes()
         self.assertGreaterEqual(self.window.axes_picker.findData('work:台面'), 0)
 
+    def test_selector_text_fits_after_window_resize(self):
+        w = self.window
+        for mode in ('cartesian', 'cartesian_axis'):
+            self.refresh(control_mode=mode)
+            for width, height in ((1000, 760), (1920, 1080), (2560, 1440), (600, 480)):
+                w.resize(width, height)
+                self.application.processEvents()
+                for picker in (w.axes_picker, w.tcp_picker):
+                    option = QtWidgets.QStyleOptionComboBox()
+                    picker.initStyleOption(option)
+                    style = picker.style()
+                    field = style.subControlRect(style.CC_ComboBox, option, style.SC_ComboBoxEditField, picker)
+                    self.assertGreaterEqual(field.width(), option.fontMetrics.horizontalAdvance(option.currentText) + 4)
+                self.assertLessEqual(w.tcp_picker.geometry().right() + 16, w.selector_row.width())
+
     def test_cartesian_heading_and_optional_precision_steps(self):
         w = self.window
         for mode in ('cartesian', 'cartesian_axis'):
@@ -115,11 +232,11 @@ class GamepadUiModeTests(unittest.TestCase):
             self.assertEqual([c for c in w.work_card.findChildren(QtWidgets.QComboBox) if c.isVisible()],
                              [w.axes_picker, w.tcp_picker])
             self.assertFalse(w.feedback_title.isVisible())
+            self.assertTrue(w.selector_row.isVisible())
+            self.assertEqual(w.selector_row.layout().itemAt(0).widget().text(), '末端位姿')
             self.assertEqual(w.axes_caption.text(), '参考轴')
             self.assertEqual(w.tcp_caption.text(), 'TCP')
-            self.assertGreaterEqual(w.tcp_caption.x() - w.axes_picker.geometry().right(), 20)
-            self.assertLessEqual(w.axes_picker.width(), 150)
-            self.assertLessEqual(w.tcp_picker.width(), 200)
+            self.assertGreaterEqual(w.tcp_caption.x() - w.axes_picker.geometry().right(), 48)
             self.assertEqual(w.speed_label.text(), '20%')
             self.assertGreaterEqual(w.axes_picker.findText('定义工件坐标系…'), 0)
             self.assertFalse(w.step_indicator.isVisible())

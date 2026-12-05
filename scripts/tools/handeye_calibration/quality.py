@@ -117,3 +117,154 @@ def stationary_window(history, end_time, duration_s=1.0, max_translation_m=0.001
             'max_source_gap_s': max_gap, 'translation_from_start_mm': translation * 1000,
             'rotation_from_start_deg': rotation, 'max_translation_m': max_translation_m,
             'max_rotation_deg': max_rotation_deg}
+
+
+def _board_residuals(robot_matrices, marker_matrices, transform):
+    boards = np.array([a @ transform @ b for a, b in zip(robot_matrices, marker_matrices)])
+    t_mean = np.mean(boards[:, :3, 3], axis=0)
+    t_err_mm = np.linalg.norm(boards[:, :3, 3] - t_mean, axis=1) * 1000.0
+    rotations = Rotation.from_matrix(boards[:, :3, :3])
+    r_mean = rotations.mean()
+    r_err_deg = np.degrees((r_mean.inv() * rotations).magnitude())
+    return t_err_mm, r_err_deg, t_mean, r_mean
+
+
+def _nonlinear_refine(robot_matrices, marker_matrices, x_init):
+    from scipy.optimize import least_squares
+
+    _, _, t_y0, r_y0 = _board_residuals(robot_matrices, marker_matrices, x_init)
+    x0 = np.concatenate([
+        Rotation.from_matrix(x_init[:3, :3]).as_rotvec(),
+        x_init[:3, 3],
+        r_y0.as_rotvec(),
+        t_y0,
+    ])
+
+    def residuals(params):
+        rx = Rotation.from_rotvec(params[0:3]).as_matrix()
+        tx = params[3:6]
+        ry_t = Rotation.from_rotvec(params[6:9]).as_matrix().T
+        ty = params[9:12]
+        x = np.eye(4)
+        x[:3, :3], x[:3, 3] = rx, tx
+        out = []
+        for a, b in zip(robot_matrices, marker_matrices):
+            y = a @ x @ b
+            out.extend((y[:3, 3] - ty) * 1000.0)
+            out.extend(np.degrees(Rotation.from_matrix(ry_t @ y[:3, :3]).as_rotvec()) * 5.0)
+        return np.asarray(out, dtype=float)
+
+    solution = least_squares(residuals, x0, method='lm', max_nfev=300)
+    refined = np.eye(4)
+    refined[:3, :3] = Rotation.from_rotvec(solution.x[0:3]).as_matrix()
+    refined[:3, 3] = solution.x[3:6]
+    return checked_transform(refined)
+
+
+def solve_handeye_robust(robot_matrices, marker_matrices, method='horaud', *,
+                         outlier_reject=True, nonlinear_refine=True,
+                         outlier_max_mm=10.0, min_inliers=6,
+                         min_span_deg=15.0, min_axis_ratio=0.1):
+    """Solve AX=XB with optional iterative outlier rejection and SE(3) nonlinear refinement."""
+    import cv2
+
+    method_map = {
+        'tsai': cv2.CALIB_HAND_EYE_TSAI,
+        'park': cv2.CALIB_HAND_EYE_PARK,
+        'horaud': cv2.CALIB_HAND_EYE_HORAUD,
+        'andreff': cv2.CALIB_HAND_EYE_ANDREFF,
+        'daniilidis': cv2.CALIB_HAND_EYE_DANIILIDIS,
+    }
+    key = method.strip().lower()
+    if key not in method_map:
+        raise ValueError(f'handeye_method={method!r} 无效，可选值为 {", ".join(method_map)}。')
+    robots = [checked_transform(t) for t in robot_matrices]
+    markers = [checked_transform(t) for t in marker_matrices]
+    if len(robots) != len(markers) or len(robots) < 3:
+        raise ValueError('机械臂与标定板位姿数量不匹配或不足 3 组。')
+
+    def solve_linear(indices):
+        rot, trans = cv2.calibrateHandEye(
+            [robots[i][:3, :3] for i in indices],
+            [robots[i][:3, 3] for i in indices],
+            [markers[i][:3, :3] for i in indices],
+            [markers[i][:3, 3] for i in indices],
+            method=method_map[key],
+        )
+        if not np.isfinite(rot).all() or not np.isfinite(trans).all():
+            raise RuntimeError(f'{key} 求解失败，请补充绕不同轴旋转的姿态。')
+        mat = np.eye(4)
+        mat[:3, :3], mat[:3, 3] = rot, np.asarray(trans, dtype=float).reshape(3)
+        return checked_transform(mat)
+
+    inliers = list(range(len(robots)))
+    rejected = []
+    transform = solve_linear(inliers)
+
+    if outlier_reject:
+        max_drops = max(0, min(len(robots) - min_inliers, len(robots) // 4))
+        for _ in range(max_drops):
+            t_err, _, _, _ = _board_residuals(
+                [robots[i] for i in inliers], [markers[i] for i in inliers], transform)
+            worst_pos = int(np.argmax(t_err))
+            worst_err = float(t_err[worst_pos])
+            median = float(np.median(t_err))
+            mad = float(np.median(np.abs(t_err - median))) * 1.4826
+            threshold = max(float(outlier_max_mm), median + max(3.0 * mad, 4.0))
+            if worst_err <= threshold:
+                break
+            candidate = [idx for pos, idx in enumerate(inliers) if pos != worst_pos]
+            try:
+                check_observability([robots[i] for i in candidate],
+                                    min_span_deg=min_span_deg, min_axis_ratio=min_axis_ratio)
+                cand_transform = solve_linear(candidate)
+            except (ValueError, RuntimeError):
+                break
+            rejected.append(inliers[worst_pos])
+            inliers = candidate
+            transform = cand_transform
+
+    inlier_robots = [robots[i] for i in inliers]
+    inlier_markers = [markers[i] for i in inliers]
+    t_lin, r_lin, _, _ = _board_residuals(inlier_robots, inlier_markers, transform)
+    lin_rms = float(np.sqrt(np.mean(t_lin ** 2)))
+    refined_used = False
+    if nonlinear_refine:
+        try:
+            cand = _nonlinear_refine(inlier_robots, inlier_markers, transform)
+            t_ref, r_ref, _, _ = _board_residuals(inlier_robots, inlier_markers, cand)
+            ref_rms = float(np.sqrt(np.mean(t_ref ** 2)))
+            if ref_rms <= lin_rms + 1e-6:
+                transform = cand
+                refined_used = True
+        except (ValueError, RuntimeError):
+            pass
+
+    t_in, r_in, t_mean, r_mean = _board_residuals(inlier_robots, inlier_markers, transform)
+    all_boards = np.array([a @ transform @ b for a, b in zip(robots, markers)])
+    all_t_err = np.linalg.norm(all_boards[:, :3, 3] - t_mean, axis=1) * 1000.0
+    all_r_err = np.degrees((r_mean.inv() * Rotation.from_matrix(all_boards[:, :3, :3])).magnitude())
+    inlier_set = set(inliers)
+    per_sample = [
+        {
+            'index': i,
+            'used': i in inlier_set,
+            'target_dist_mm': float(np.linalg.norm(markers[i][:3, 3]) * 1000.0),
+            'translation_err_mm': float(all_t_err[i]),
+            'rotation_err_deg': float(all_r_err[i]),
+        }
+        for i in range(len(robots))
+    ]
+    diagnostics = {
+        'handeye_method': key,
+        'nonlinear_refined': refined_used,
+        'samples': len(inliers),
+        'samples_total': len(robots),
+        'rejected_indices': rejected,
+        'translation_spread_max_mm': float(np.max(t_in)),
+        'translation_spread_rms_mm': float(np.sqrt(np.mean(t_in ** 2))),
+        'rotation_spread_mean_deg': float(np.mean(r_in)),
+        'rotation_spread_max_deg': float(np.max(r_in)),
+        'per_sample': per_sample,
+    }
+    return transform, diagnostics

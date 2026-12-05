@@ -1,11 +1,12 @@
 """The gamepad's flange-relative TCP editor and read-only parameter view."""
+from .window_scale import ScaledDialog
 from PyQt5 import QtCore, QtWidgets
 
 from scripts.tools.ui.theme import apply_theme
 from .tcp_profiles import TcpProfile
 
 
-class TcpDialog(QtWidgets.QDialog):
+class TcpDialog(ScaledDialog):
     def __init__(self, parent, profiles, active_name, save=None, read_error=''):
         super().__init__(parent)
         self.save_profile = save
@@ -72,6 +73,8 @@ class TcpDialog(QtWidgets.QDialog):
             self.name.currentTextChanged.connect(self._show_profile)
             self._show_profile(self.name.currentText())
         content.addLayout(actions)
+        self.resize(self.sizeHint())
+        self.enable_scaling(self.width(), self.height())
 
     def _show_profile(self, name):
         profile = self.profiles[name]

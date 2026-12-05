@@ -179,12 +179,19 @@ class ServoJointMotionTests(unittest.TestCase):
         self.assertEqual(self.controller.calls, [])
 
     def test_calibration_return_uses_the_click_lease_and_expires_before_motion(self):
+        self.check_return_lease('calibration_return', .10)
+
+    def test_teach_return_at_minimum_slider_speed_expires_before_motion(self):
+        self.check_return_lease('teach_return', .05)
+
+    def check_return_lease(self, purpose, speed):
         self.g.real, self.g.gamepad_mode = False, True
         self.g.gamepad_input = NS(lb=False, b=False, home=False, axes=[0.]*4, dpad=[0]*4)
         self.g.gamepad_received = self.g.gui_heartbeat = 100.
         self.g.gamepad_input_timeout, self.g.gamepad_gui_timeout, self.g.gamepad_deadzone = .2, .3, .08
         self.g.calibration_return_lease = (0, 0.)
-        request = self.request('calibration_return', True)
+        request = self.request(purpose, True)
+        request.speed_scale = speed
         request.guard_epoch = self.g.epoch
         self.assertFalse(self.motion.plan(request, NS()).success)
         self.g.on_calibration_return_heartbeat(NS(data=request.target_revision))
@@ -198,7 +205,7 @@ class ServoJointMotionTests(unittest.TestCase):
         self.g.gamepad_received = self.g.gui_heartbeat = self.g.heartbeat = 100.8
         self.g.tick()
         self.assertEqual(self.g.state, 'paused')
-        self.assertIn('标定窗口回位许可已撤销', self.g.reason)
+        self.assertIn('记录点回位许可已撤销', self.g.reason)
         self.assertEqual(self.controller.calls, [])
 
     def test_explicit_uuid_exempts_only_the_owned_controller_goal(self):

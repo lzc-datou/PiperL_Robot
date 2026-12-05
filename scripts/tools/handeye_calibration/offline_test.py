@@ -99,7 +99,11 @@ def run():
     with tempfile.TemporaryDirectory(prefix='piperl-handeye-test-') as temp:
         probe = object.__new__(CheckedCalibration)
         probe.agx_arm_poses, probe.marker_poses, probe.output = robot, marker, Path(temp)
-        np.testing.assert_allclose(matrix(probe.process_handeye()), expected, atol=1e-8)
+        from collector import HANDEYE_METHODS, configured_method
+        assert configured_method({}) == 'tsai'
+        for name in HANDEYE_METHODS:
+            probe.handeye_method = configured_method({'handeye_method': name.upper()})
+            np.testing.assert_allclose(matrix(probe.process_handeye()), expected, atol=1e-8)
         assert (probe.output / 'samples.json').exists()
         generate(Path(temp))
         image = cv2.imread(str(Path(temp) / 'original_582_preview.png'))

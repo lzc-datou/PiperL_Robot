@@ -1,3 +1,4 @@
+from .window_scale import ScaledDialog
 from PyQt5 import QtCore, QtGui, QtWidgets
 from scripts.tools.ui.theme import InstrumentSurface, LineDrawing
 from .core import CONTROL_MODE_LABELS
@@ -26,6 +27,9 @@ class GamepadWidget(QtWidgets.QWidget):
         palette = self.palette()
         ink, line = palette.color(QtGui.QPalette.Text), palette.color(QtGui.QPalette.Mid)
         accent = palette.color(QtGui.QPalette.Link)
+        scale = self.height() / 220
+        p.scale(scale, scale)
+        width = self.width() / scale
         font = self.font(); font.setPixelSize(18); p.setFont(font)
         axes = self.frame['axes'] if self.frame else (0.,)*4
         mode = CONTROL_MODE_LABELS.get(self.control_mode)
@@ -35,9 +39,9 @@ class GamepadWidget(QtWidgets.QWidget):
         if self.frame is None:
             title = '等待新鲜输入'
         p.setPen(ink)
-        p.drawText(QtCore.QRect(0, 0, self.width(), 28), QtCore.Qt.AlignCenter, title)
+        p.drawText(QtCore.QRect(0, 0, int(width), 28), QtCore.Qt.AlignCenter, title)
         for index, name in enumerate(('左摇杆', '右摇杆')):
-            x, y = int(self.width() * (.25 if index == 0 else .75)), 91
+            x, y = int(width * (.25 if index == 0 else .75)), 91
             p.setPen(QtGui.QPen(line, 1.5))
             p.setBrush(palette.color(QtGui.QPalette.AlternateBase))
             p.drawEllipse(QtCore.QPoint(x,y), 35, 35)
@@ -49,7 +53,7 @@ class GamepadWidget(QtWidgets.QWidget):
             p.drawText(QtCore.QRect(x-75,31,150,25),QtCore.Qt.AlignCenter,name)
             values=f'{ax:+.2f}  /  {ay:+.2f}' if self.frame else '—  /  —'
             p.drawText(QtCore.QRect(x-75,132,150,28),QtCore.Qt.AlignCenter,values)
-        width = (self.width()-16)/3
+        width = (width-16)/3
         for index, (key, name) in enumerate((('lb','LB'),('b','B'),('home','Y'))):
             down = bool(self.frame and self.frame.get(key, False))
             rect = QtCore.QRectF(index*(width+8),177,width,34)
@@ -229,7 +233,7 @@ class SessionStatus(QtWidgets.QPushButton):
 
     def show_details(self):
         if self.dialog is None:
-            self.dialog = QtWidgets.QDialog(self, QtCore.Qt.Tool)
+            self.dialog = ScaledDialog(self, QtCore.Qt.Tool)
             self.dialog.setWindowTitle('手柄控制 · 状态详情')
             layout = QtWidgets.QVBoxLayout(self.dialog)
             self.detail_text = QtWidgets.QPlainTextEdit()
@@ -239,6 +243,7 @@ class SessionStatus(QtWidgets.QPushButton):
             close.rejected.connect(self.dialog.close)
             layout.addWidget(close)
             self.dialog.resize(480, 210)
+            self.dialog.enable_scaling(480, 210)
         self.detail_text.setPlainText(self.full_text())
         self.dialog.show()
         self.dialog.raise_()

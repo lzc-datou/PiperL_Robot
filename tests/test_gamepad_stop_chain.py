@@ -29,6 +29,32 @@ except ImportError:
 
 @unittest.skipUnless(ROS, 'Requires the project ROS environment')
 class GamepadStopChainTests(unittest.TestCase):
+    def test_manual_enable_after_startup_uses_fresh_status_for_control_gate(self):
+        from builtin_interfaces.msg import Time
+        status = NS(driver_enable_status=True, voltage_too_low=False, motor_overheating=False,
+                    driver_overcurrent=False, driver_overheating=False, collision_status=False,
+                    driver_error_status=False, stall_status=False)
+        feedback = NS(timestamp=time.time(), msg=NS(foc_status=status, vol=24, foc_temp=20,
+                      motor_temp=20, bus_current=0, foc_status_code=0))
+        driver = NS(enable_flag=False, auto_enable=False, control_ready=True, can_port='can0',
+                    arm_joint_names=JOINTS, _STATUS_TIMEOUT_S=2., agx_arm=Mock(),
+                    get_clock=lambda: NS(now=lambda: NS(to_msg=Time)), motor_status_pub=Mock(),
+                    get_logger=Mock(), _check_arm_ready=lambda: True,
+                    _publish_arm_status=Mock(), _publish_effector_status=Mock())
+        driver.agx_arm.is_ok.return_value = True
+        driver.agx_arm.get_driver_states.return_value = feedback
+        def gate(opened):
+            return AgxArmRosNode._control_gate_callback(driver, NS(data=opened), NS()).success
+        AgxArmRosNode._publish_status(driver)
+        self.assertTrue(driver.enable_flag)
+        self.assertTrue(gate(True))
+        driver.agx_arm.get_driver_states.side_effect = lambda axis: None if axis == 3 else feedback
+        AgxArmRosNode._publish_status(driver)
+        self.assertFalse(driver.enable_flag)
+        self.assertFalse(gate(True))
+        self.assertFalse(driver.control_enabled)
+        self.assertTrue(gate(False))
+
     def test_press_release_survives_subsequent_held_snapshot_until_consumed(self):
         pad = ev.EvdevInput()
         device = dict(bus=ev.BUS_USB, buttons=pad.key_codes, guid='pad', input_report=None)
@@ -130,6 +156,23 @@ class GamepadStopChainTests(unittest.TestCase):
         guard.gate.complete()
         guard.tick()
         self.assertTrue(guard.stop_confirmed)
+
+    def test_position_hold_closes_gate_before_read_and_blocks_late_setpoint(self):
+        for fast in (True, False):
+            driver = NS(control_ready=True, control_enabled=True, enable_flag=True,
+                        _control_gate_block_logged=False, _check_arm_ready=lambda: True, agx_arm=Mock(),
+                        is_switch_seamlessly=True, is_mit_mode=fast, get_logger=Mock())
+            driver._check_can_control = lambda: AgxArmRosNode._check_can_control(driver)
+            q = [.12] * 6
+            def read():
+                self.assertFalse(driver.control_enabled)
+                return NS(timestamp=time.time(), hz=200., msg=q)
+            driver.agx_arm.get_joint_angles.side_effect = read
+            self.assertTrue(AgxArmRosNode._hold_position_callback(driver, None, Trigger.Response()).success)
+            AgxArmRosNode._joint_states_callback(driver, JointState())
+            expected = driver.agx_arm.move_js if fast else driver.agx_arm.move_j
+            expected.assert_called_once_with(q)
+            self.assertEqual(len(driver.agx_arm.method_calls), 2)
 
     def test_driver_reports_hold_write_failure(self):
         driver = NS(_check_arm_ready=lambda:True, enable_flag=True, agx_arm=Mock(),

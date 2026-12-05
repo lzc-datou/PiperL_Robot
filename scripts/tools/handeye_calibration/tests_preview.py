@@ -25,7 +25,7 @@ def fixture_config():
             'marker_id': 123, 'marker_size_m': .045,
             'marker_pose_topic': '/preview_fixture/aruco/pose',
             'camera_name': 'fixture_d405', 'camera_namespace': 'preview_fixture',
-            'camera_serial': '', 'color_profile': '640x480x30',
+            'camera_serial': '', 'color_profile': '1280x720x30',
             'base_frame': 'base_link', 'end_frame': 'tcp_link'}
 
 
@@ -327,6 +327,19 @@ class PreviewChecks(unittest.TestCase):
             self.assertEqual(cli.preview_commands(with_depth=True)[role], expected)
         self.assertEqual(cli.preview_commands(tracking=True)['marker'], commands['marker'] + ['--tracking'])
 
+    def test_camera_profile_comes_from_current_device(self):
+        listing = """Device info:
+    Name : Intel RealSense D405
+    Serial Number : 123
+    (1.0) Color 1280x720 RGB8 @ 5 Hz
+    (2.0) Color 848x480 RGB8 @ 10 Hz
+    (3.0) Depth 848x480 Z16 @ 10 Hz
+"""
+        self.assertEqual(cli.best_camera_profile(listing, '', False), ('123', '1280x720x5'))
+        self.assertEqual(cli.best_camera_profile(listing, '123', True), ('123', '848x480x10'))
+        with self.assertRaises(ValueError):
+            cli.best_camera_profile(listing, '999', False)
+
     def test_tracking_camera_uses_typed_hardware_clock_option(self):
         process, directory = self.fixture('tracking-clock', tracking=True, workers={'view': {'mode': 'exit'}})
         self.finish(process, directory, 0)
@@ -336,11 +349,16 @@ class PreviewChecks(unittest.TestCase):
         self.assertEqual(options.parent, session.parent)
         for flags in (['--camera-options', str(options)], ['--tracking'], []):
             with patch.object(sys, 'argv', ['cli.py', 'camera', '--color-only', *flags]), \
+                    patch.object(cli, 'config', side_effect=fixture_config), \
                     patch.object(cli, 'PREVIEW_ROOT', self.root), patch.object(cli, 'ros_exec') as launch:
                 cli.main()
             configs = [x.split(':=', 1)[1] for x in launch.call_args.args[0] if x.startswith('config_file:=')]
+            expected = '640x480x30' if flags else '1280x720x30'
+            self.assertIn(f'depth_module.color_profile:={expected}', launch.call_args.args[0])
+            self.assertFalse(any(x.startswith('depth_module.depth_profile:=') for x in launch.call_args.args[0]))
             if flags:
                 self.assertEqual(len(configs), 1)
+                self.assertEqual(cli.yaml.safe_load(Path(configs[0]).read_text())['depth_module.color_profile'], '640x480x30')
                 self.assertIs(cli.yaml.safe_load(Path(configs[0]).read_text())['depth_module.global_time_enabled'], False)
             else:
                 self.assertEqual(configs, [])

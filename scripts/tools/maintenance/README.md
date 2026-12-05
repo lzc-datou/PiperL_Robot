@@ -1,7 +1,5 @@
 # 项目文档审计
 
-`audit_project.py` 只读检查第一方 Markdown，帮助维护文档链接与说明入口。只需 Python 3 标准库，不依赖 ROS。
-
 ## 运行
 
 在项目根目录运行：
@@ -9,6 +7,8 @@
 ```bash
 python3 scripts/tools/maintenance/audit_project.py
 ```
+
+`audit_project.py` 只读检查第一方 Markdown，帮助维护文档链接与说明入口。只需 Python 3 标准库，不依赖 ROS。
 
 输出 JSON：
 

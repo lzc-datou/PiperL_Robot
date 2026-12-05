@@ -40,7 +40,14 @@ def main():
         if actual != item['commit']:
             # Preserve any existing checkout rather than resetting user changes.
             raise SystemExit(f"Version mismatch in {repo}; expected {item['commit']}, got {actual}.")
-        if subprocess.check_output(['git', '-C', str(repo), 'status', '--porcelain', '--untracked-files=no'], text=True).strip():
+        diff = subprocess.check_output(['git', '-C', str(repo), 'diff', '--full-index', 'HEAD'])
+        if item['name'] == 'aruco_ros':
+            patch = TOOL / 'config/aruco_camera_info.patch'
+            if not diff:
+                subprocess.run(['git', '-C', str(repo), 'apply', str(patch)], check=True)
+            elif diff != patch.read_bytes():
+                raise SystemExit(f'Unexpected changes in patched dependency: {repo}')
+        elif diff:
             raise SystemExit(f'Modified dependency: {repo}')
     subprocess.run(['bash', str(ROOT / 'scripts/piperl/run.sh'), '--build', 'bash', str(TOOL / 'session.sh'), '__build'], check=True)
 

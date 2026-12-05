@@ -1,2 +1,4 @@
 # 交给原有手眼工具的 D405 相机启动入口。
 enable_sync: true
+depth_module.color_profile: 640x480x30
+depth_module.depth_profile: 640x480x30

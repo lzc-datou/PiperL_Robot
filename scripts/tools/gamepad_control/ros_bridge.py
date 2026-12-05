@@ -3,11 +3,11 @@ import json
 import time
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Float64, String
+from std_msgs.msg import Float64, String, UInt64
 from std_srvs.srv import Trigger
 from std_srvs.srv import SetBool
 from piper_servo_tracking.msg import GamepadInput
-from piper_servo_tracking.srv import SelectGamepadControl, SelectGamepadTcp, SelectGamepadFrame, SetGamepadStep
+from piper_servo_tracking.srv import GamepadTeachReturn, SelectGamepadControl, SelectGamepadTcp, SelectGamepadFrame, SetGamepadStep
 from .core import ControlSelection
 
 
@@ -23,6 +23,8 @@ class GamepadBridge(Node):
         self.axes_client = self.create_client(SetBool, '/piper_servo/gamepad/use_tool_axes')
         self.workframe_client = self.create_client(SelectGamepadFrame, '/piper_servo/gamepad/select_frame')
         self.step_client = self.create_client(SetGamepadStep, '/piper_servo/gamepad/set_step')
+        self.teach_client = self.create_client(GamepadTeachReturn, '/piper_servo/gamepad/teach_return')
+        self.teach_lease = self.create_publisher(UInt64, '/piper_servo/gamepad/calibration_return_heartbeat', 1)
         self.real_gate=self.create_client(SetBool,'/piper_servo/control_enable')
         self.real_hold=self.create_client(Trigger,'/piper_servo/hold_position')
         self.status={}; self.guard={}; self.input=None; self.last_reply=''; self.pending={}; self.guard_received=0.; self.status_received=0.
@@ -90,6 +92,17 @@ class GamepadBridge(Node):
             if callback: callback(success,self.last_reply)
         future.add_done_callback(completed)
         return future
+
+    def teach_return(self, owner, joints, scale, callback):
+        request = GamepadTeachReturn.Request(request_id=owner, joints=list(joints), speed_scale=scale)
+        return self._select('teach_return', self.teach_client, request, callback)
+
+    def cancel_teach_return(self, owner):
+        if self.teach_client.service_is_ready():
+            self.teach_client.call_async(GamepadTeachReturn.Request(request_id=owner, cancel=True))
+
+    def keep_teach_alive(self, owner):
+        self.teach_lease.publish(UInt64(data=owner))
 
     def select_control(self,control_mode,joint_index,callback=None):
         ControlSelection.validate_choice(control_mode, joint_index)

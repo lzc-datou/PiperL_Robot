@@ -5,6 +5,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -27,6 +28,27 @@ from scripts.tools.handeye_calibration.paths import PREVIEW_ROOT, RESULT_ROOT
 
 def config():
     return yaml.safe_load((TOOL / 'config/config.yaml').read_text())
+
+
+def best_camera_profile(listing, serial, with_depth):
+    candidates = []
+    for device in listing.split('Device info:')[1:]:
+        if not re.search(r'(?m)^\s*Name\s*:[^\n]*\bD405\b', device):
+            continue
+        match = re.search(r'(?m)^\s*Serial Number\s*:[ \t]*(\S+)', device)
+        if match and (not serial or match[1] == str(serial)):
+            candidates.append((match[1], device))
+    if len(candidates) != 1:
+        raise ValueError('未找到唯一匹配的 D405，请检查连接或在 config.yaml 填写 camera_serial')
+    selected, device = candidates[0]
+    rows = re.findall(r'(?m)^.*?\b(Color|Depth)\s+(\d+)x(\d+)\s+(RGB8|Z16)\s+@\s*(\d+)\s+Hz', device)
+    color = {(int(w), int(h), int(fps)) for stream, w, h, fmt, fps in rows if (stream, fmt) == ('Color', 'RGB8')}
+    if with_depth:
+        color &= {(int(w), int(h), int(fps)) for stream, w, h, fmt, fps in rows if (stream, fmt) == ('Depth', 'Z16')}
+    if not color:
+        raise ValueError('未枚举到所需的 D405 档位，请用 rs-enumerate-devices -v 查看实际列表')
+    width, height, fps = max(color, key=lambda p: (p[0] * p[1], p[2], p[0]))
+    return selected, f'{width}x{height}x{fps}'
 
 
 def marker_size(cfg):
@@ -73,7 +95,9 @@ def tracking_clock_options(directory):
     # rs_launch.py forwards typed YAML options to the sensor, including
     # dynamic SDK parameters absent from its list of launch arguments.
     options = directory / 'camera-options.yaml'
-    options.write_text(yaml.safe_dump({'depth_module.global_time_enabled': False}))
+    options.write_text(yaml.safe_dump({'depth_module.global_time_enabled': False,
+                                       'depth_module.color_profile': '640x480x30',
+                                       'depth_module.depth_profile': '640x480x30'}))
     return options
 
 
@@ -279,16 +303,28 @@ def main():
             directory = PREVIEW_ROOT / datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y%m%d_%H%M%S_%f_camera')
             directory.mkdir(parents=True)
             args.camera_options = tracking_clock_options(directory)
+        options = yaml.safe_load(args.camera_options.read_text()) or {} if args.camera_options else {}
+        profile = options.get('depth_module.color_profile', cfg['color_profile'])
+        serial = cfg['camera_serial']
+        if profile == 'auto':
+            try:
+                listing = subprocess.check_output(['rs-enumerate-devices', '--no-eth', '-v'],
+                                                  text=True, timeout=15)
+                serial, profile = best_camera_profile(listing, serial, not args.color_only)
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                parser.exit(2, f'D405 档位查询失败：{exc}。可以在 config.yaml 填写已验证的 color_profile。\n')
+            print(f'D405 {serial} 当前连接的最高可用档位：{profile}', flush=True)
         command = ['launch', 'realsense2_camera', 'rs_launch.py',
                    f'camera_namespace:={cfg["camera_namespace"]}', f'camera_name:={name}',
                    'enable_color:=true', 'enable_depth:=false' if args.color_only else 'enable_depth:=true',
                    'enable_infra1:=false',
                    'enable_infra2:=false', 'enable_gyro:=false', 'enable_accel:=false',
-                   f'depth_module.color_profile:={cfg["color_profile"]}',
-                   f'depth_module.depth_profile:={cfg["color_profile"]}',
+                   f'depth_module.color_profile:={profile}',
                    'depth_module.color_format:=RGB8', 'depth_module.enable_auto_exposure:=true']
-        if cfg['camera_serial']:
-            command.append(f'serial_no:=_{cfg["camera_serial"]}')
+        if not args.color_only:
+            command.append(f'depth_module.depth_profile:={options.get("depth_module.depth_profile", profile)}')
+        if serial:
+            command.append(f'serial_no:=_{serial}')
         if args.camera_options:
             command.append(f'config_file:={args.camera_options.resolve(strict=True)}')
         ros_exec(command)
@@ -307,7 +343,13 @@ def main():
         ros_exec(['run', 'rqt_image_view', 'rqt_image_view', preview_topic])
     elif args.command == 'calibrate':
         validate_target(cfg, kind)
-        cfg = {**cfg, 'target': kind, 'marker_pose_topic': pose_topic}
+        from collector import configured_method, run
+        try:
+            method = configured_method(cfg)
+        except ValueError as error:
+            parser.error(str(error))
+        cfg = {**cfg, 'target': kind, 'marker_pose_topic': pose_topic, 'handeye_method': method}
+        print(f'手眼标定算法：{method}', flush=True)
         if not sys.stdin.isatty():
             raise SystemExit('请在交互终端中运行采样。')
         output = RESULT_ROOT / datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y%m%d_%H%M%S_%f')
@@ -319,12 +361,10 @@ def main():
                     'ros_domain_id': os.environ.get('ROS_DOMAIN_ID'),
                     'tool_sources_sha256': {file: hashlib.sha256((TOOL / file).read_bytes()).hexdigest()
                                            for file in ('cli.py', 'collector.py', 'chessboard.py', 'quality.py', 'feedback.py',
-                                                        'config/config.yaml')},
+                                                        'config/config.yaml', 'config/aruco_camera_info.patch')},
                     'dependencies': json.loads((TOOL / 'config/dependencies.json').read_text())}
         (output / 'session.json').write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + '\n')
         print('结果目录:', output, flush=True)
-        # Reuse the upstream solver; the project sampler persists inputs and checks stillness/source time.
-        from collector import run
         run(cfg, output, camera_frame)
     elif args.command == 'board':
         from board import generate

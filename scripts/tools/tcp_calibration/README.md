@@ -1,7 +1,5 @@
 # PiPER-L 工具坐标系标定使用手册
 
-标定工具求出工具点 TCP 相对法兰 `link6` 的位置和朝向。工具点可以是测针尖、球心、孔口中心或夹爪的抓取中心。常用流程是用四个接触姿态求工具点位置，再用两次轴向平移定义工具朝向。
-
 ## 启动与连接
 
 在项目根目录运行。标定窗口可独立使用已有驱动的六轴实测反馈采样。**回到选中点** 需要保持实机手柄控制界面打开，两个窗口使用同一 ROS Domain，例如 64。实机手柄启动方式见[实机手柄说明](../gamepad_control/REAL_MACHINE.md)。
@@ -9,6 +7,8 @@
 ```bash
 PIPERL_ROS_DOMAIN_ID=64 bash scripts/tools/tcp_calibration/run.sh --topic /piper_servo/feedback/joint_states
 ```
+
+标定工具求出工具点 TCP 相对法兰 `link6` 的位置和朝向。工具点可以是测针尖、球心、孔口中心或夹爪的抓取中心。常用流程是用四个接触姿态求工具点位置，再用两次轴向平移定义工具朝向。
 
 直接运行 `bash scripts/tools/tcp_calibration/run.sh` 时，程序会在 `/piper_servo/feedback/joint_states` 和 `/feedback/joint_states` 中寻找唯一反馈源。若两处都有反馈，使用 `--topic` 选定一个话题。右上角出现 **已停稳** 时即可采样，此时最近 0.5 s 内六轴各自的变化范围均在 0.10° 以内。将鼠标移到状态标签上，可查看反馈话题或未就绪原因。
 
@@ -165,3 +165,5 @@ bash scripts/piperl/run.sh --python-only python -B -m unittest tests.test_tcp_ca
 | `solver.py`、`session.py` | 工具定义求解、姿态换算、会话读写与复核 |
 | `session.yaml` | 当前采样点、工具定义、最近一次有效求解及复核数据 |
 | `profile.yaml` | 独立导出的法兰到工具坐标系，供 MoveIt 或任务导入 |
+
+从标定窗口添加到手柄列表后，已打开的手柄窗口会自动刷新列表。同名覆盖后，停稳并在手柄窗口重新选择该 TCP 即可应用新参数。

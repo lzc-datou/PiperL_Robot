@@ -1,7 +1,7 @@
 """Read camera images, camera TF and official TCP feedback from ROS 2."""
 
 from bisect import bisect_left
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
 import time
 
@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 from geometry_msgs.msg import PoseStamped
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import CameraInfo, Image
@@ -18,8 +18,8 @@ from tf2_ros import Buffer, TransformException, TransformListener
 from scripts.tools.handeye_calibration.feedback import POSE_TYPE
 from scripts.tools.handeye_calibration.quality import interpolate_transform
 
-from .geometry import (CORNERS, METHODS, Estimate, Frame, depth_estimate, depth_grid_rays,
-                       marker_corners, pnp_estimate, transform_points, unit_rays)
+from .geometry import (CORNERS, METHODS, DepthHistory, Estimate, Frame, estimate_image, depth_grid_rays,
+                       marker_corners, pnp_estimate, transform_points)
 
 
 def stamp_ns(message):
@@ -91,9 +91,15 @@ class Observer(Node):
         self.cfg, self.calibration, self.detector, self.report = config, calibration, detector, report
         self.models = {}
         self.stream_metadata = {}
+        self.history = DepthHistory()
+        self.depth_status_counts = Counter()
+        self.depth_fused_count = 0
+        self.history_group = None
         self.depth_rays = None
         self.color_from_depth = None
-        self.pending = deque()
+        self.pending = deque(maxlen=12)
+        self.last_rgb = None
+        self.raw_pair = None
         self.depth_frames = deque(maxlen=30)
         self.recent_rgb = deque(maxlen=60)
         self.poses = {}
@@ -101,7 +107,6 @@ class Observer(Node):
         self.publisher = None
         self.pose_status = 'pose_source_missing'
         self.marker_points = marker_corners(config['marker_size_mm'] / 1000)
-        self.rng = np.random.default_rng(405)
         self.tf = Buffer()
         self.listener = TransformListener(self.tf, self)
         self.pose_topic = config['robot_pose_topic']
@@ -112,7 +117,12 @@ class Observer(Node):
                                  lambda msg: self.on_info('color', msg), qos_profile_sensor_data)
         self.create_subscription(CameraInfo, prefix + '/depth/camera_info',
                                  lambda msg: self.on_info('depth', msg), qos_profile_sensor_data)
-        self.create_subscription(PoseStamped, self.pose_topic, self.on_pose, qos_profile_sensor_data)
+        pose_qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=100,
+        )
+        self.create_subscription(PoseStamped, self.pose_topic, self.on_pose, pose_qos)
         self.create_timer(0.25, self.check_pose_source)
 
     def on_info(self, stream, info):
@@ -162,7 +172,7 @@ class Observer(Node):
         except ValueError:
             self.poses.pop(key, None)
             return
-        while len(self.poses) > 240:
+        while len(self.poses) > 600:
             self.poses.pop(min(self.poses))
 
     def pose_at(self, stamp):
@@ -199,7 +209,21 @@ class Observer(Node):
         self.pending.popleft()
         if depth_item is not None:
             self.used_depth.append(depth_item[0])
-        frame = self.measure(image, depth_item[1] if depth_item else None, base_from_feedback, gap)
+        depth = depth_item[1] if depth_item else None
+        self.last_rgb = image
+        self.raw_pair = (image, depth, base_from_feedback)
+        group = (self.report.group if self.report.started_at is not None
+                 and received >= self.report.started_at else None)
+        if group != self.history_group:
+            self.history.frames.clear()
+            self.history_group = group
+        frame = self.measure(image, depth, base_from_feedback, gap)
+        estimate = frame.estimates['depth']
+        self.depth_status_counts[estimate.status] += 1
+        if estimate.metrics.get('depth_source_frames', 1) > 1:
+            self.depth_fused_count += 1
+        if 'depth_processing_ms' not in estimate.metrics:
+            self.history.frames.clear()
         return frame, received
 
     def measure(self, rgb, depth, base_from_feedback, gap):
@@ -226,13 +250,14 @@ class Observer(Node):
             pnp = pnp_estimate(cv2, frame.pixels, color, self.marker_points, self.cfg['pnp_max_reprojection_px'])
         except cv2.error:
             pnp = Estimate('pnp_no_solution')
-        depth_result = self.measure_depth(depth, color, frame.pixels)
+        depth_result = self.measure_depth(depth, color, frame.pixels, frame.rgb_stamp_ns, base_from_feedback)
         frame.estimates = dict(depth=depth_result, pnp=pnp)
         base_from_camera = (base_from_feedback @ self.calibration['end_T_camera']
                             if base_from_feedback is not None else None)
         for estimate in frame.estimates.values():
             if estimate.points_m is None:
                 continue
+            estimate.camera_points_m = estimate.points_m.copy()
             if base_from_camera is None:
                 estimate.status = 'pose_gap' if gap is not None else self.pose_status
                 estimate.points_m = None
@@ -240,7 +265,7 @@ class Observer(Node):
             estimate.points_m = transform_points(base_from_camera, estimate.points_m)
         return frame
 
-    def measure_depth(self, depth, color, pixels):
+    def measure_depth(self, depth, color, pixels, stamp, pose):
         if depth is None:
             return Estimate('depth_missing')
         model = self.models.get('depth')
@@ -268,12 +293,14 @@ class Observer(Node):
         elif self.report.metadata['depth_input']['encoding'] != depth.encoding:
             return Estimate('depth_encoding')
         try:
-            stride = settings['pixel_stride']
             if self.depth_rays is None:
-                self.depth_rays = depth_grid_rays(cv2, model, stride)
-            depth_m = image_array(depth, dtype)[::stride, ::stride].ravel() * scale
-            rays = unit_rays(cv2, pixels, color)
-            return depth_estimate(cv2, rays, depth_m, self.depth_rays, self.color_from_depth, settings, self.rng)
+                self.depth_rays = depth_grid_rays(cv2, model, 1).reshape(model.height, model.width, 3)
+            started = time.perf_counter()
+            result = estimate_image(cv2, pixels, color, model, image_array(depth, dtype), scale,
+                                    self.color_from_depth, self.depth_rays, settings,
+                                    np.random.default_rng(stamp), settings['method'], self.history, stamp, pose)
+            result.metrics['depth_processing_ms'] = (time.perf_counter() - started) * 1000
+            return result
         except (ValueError, cv2.error, np.linalg.LinAlgError):
             return Estimate('depth_invalid')
 

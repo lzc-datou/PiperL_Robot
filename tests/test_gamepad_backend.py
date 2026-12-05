@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 from scipy.spatial.transform import Rotation
 from piper_servo_tracking.msg import GamepadInput
-from piper_servo_tracking.srv import (GamepadCalibrationReturn, PlanJointTarget, SelectGamepadControl,
+from piper_servo_tracking.srv import (GamepadCalibrationReturn, GamepadTeachReturn, PlanJointTarget, SelectGamepadControl,
                                       SelectGamepadTcp)
 from sensor_msgs.msg import JointState
 from std_srvs.srv import SetBool
@@ -35,7 +35,7 @@ class BackendState(NS):
 
 def backend(phase='ARMED'):
     now = time.monotonic()
-    state = BackendState(phase=phase, reason='', mode='sim', gp=load_tool_config(),
+    state = BackendState(phase=phase, reason='', prepare_rejection='', mode='sim', gp=load_tool_config(),
                selection=ControlSelection(), selection_observer=NS(confirmed=Mock(return_value=True), reset=Mock()),
                input=InputFrame('fixture', 1, 2, now, (0.,)*4, (0,)*4, False, False),
                input_seen=now, input_error='', input_gate=InputGate(),
@@ -56,7 +56,7 @@ def backend(phase='ARMED'):
     for name, method in GamepadBackend.__dict__.items():
         if callable(method) and not name.startswith('__'):
             setattr(state, name, MethodType(method, state))
-    state._healthy = Mock(return_value=True)
+    state._feedback_error = Mock(return_value='')
     state._request_guard = Mock(return_value=NS())
     state.get_logger = Mock(return_value=Mock())
     state.get_clock = Mock(return_value=NS(now=lambda: NS(to_msg=lambda: __import__('builtin_interfaces.msg', fromlist=['Time']).Time())))
@@ -79,6 +79,24 @@ def message(sequence=3, *, axes=(0.,)*4, dpad=(0,)*4, lb=False, b=False, home=Fa
 
 
 class GamepadCalibrationReturnTests(unittest.TestCase):
+    def test_teach_return_pins_slider_speed_and_b_locks(self):
+        for speed in (.05, .36, 1.):
+            state = backend()
+            state.model = RobotModel(URDF.read_text(), tip='link6')
+            state.home_client = Mock()
+            state.home_client.call_async.return_value = Future()
+            request = GamepadTeachReturn.Request(request_id=42, joints=[.2, 1.4, -1.2, .3, 1., .1], speed_scale=speed)
+            state.selection.control_mode = 'cartesian'
+            self.assertFalse(state.set_teach_return(request, GamepadTeachReturn.Response()).success)
+            state.selection.control_mode = 'single_axis'
+            self.assertTrue(state.set_teach_return(request, GamepadTeachReturn.Response()).success)
+            state.guard_status['calibration_return_lease_id'] = 42
+            state.tick()
+            plan = state.home_client.call_async.call_args.args[0]
+            self.assertEqual((plan.purpose, plan.speed_scale, plan.target_revision), ('teach_return', speed, 42))
+            state.on_input(message(b=True))
+            self.assertEqual((state.after_stop, state.calibration_return.state), ('LOCKED', 'stopped'))
+
     def test_saved_goal_launches_from_the_click_with_neutral_gamepad(self):
         state = backend()
         state.model = RobotModel(URDF.read_text(), tip='link6')
@@ -610,7 +628,7 @@ class GamepadBackendStopTests(unittest.TestCase):
             self.assertEqual(state._begin_stop.call_args.args[0], destination)
 
     def test_armed_bad_feedback_transitions_the_backend_to_stopping_locked(self):
-        state = backend(); state._healthy.return_value = False
+        state = backend(); state._feedback_error.return_value = 'joint3 越界'
         state.on_input(message())
         self.assertEqual(state.phase, 'STOPPING')
         self.assertEqual(state.after_stop, 'LOCKED')
@@ -623,6 +641,14 @@ class GamepadBackendStopTests(unittest.TestCase):
             response = state.recover_session(None, NS(success=None, message=''))
             self.assertFalse(response.success)
             self.assertEqual(state.phase, 'LOCKED')
+
+    def test_guard_rejection_survives_following_lb_frames(self):
+        state = backend('PREPARING')
+        state._prepared(NS(result=lambda: NS(success=False, message='机械臂模式未就绪')), state.epoch)
+        for seq, held in [(3, True), (4, True), (5, False)]:
+            state.on_input(message(seq, lb=held))
+            self.assertEqual(state.phase, 'ARMED')
+            self.assertEqual(state.prepare_rejection, '机械臂模式未就绪')
 
     def test_running_before_successful_same_epoch_permit_ack_stays_active(self):
         state = backend('ACTIVE')

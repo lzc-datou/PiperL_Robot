@@ -1,0 +1,35 @@
+diff --git a/aruco_ros/src/aruco_ros_utils.cpp b/aruco_ros/src/aruco_ros_utils.cpp
+index 707ea97f1d97a17e48b0d9e6aac8aeed66df5fe8..7ea771076894e5dc69d0efdcfa4147174cbb5909 100644
+--- a/aruco_ros/src/aruco_ros_utils.cpp
++++ b/aruco_ros/src/aruco_ros_utils.cpp
+@@ -39,21 +39,19 @@ aruco::CameraParameters aruco_ros::rosCameraInfo2ArucoCamParams(
+       distorsionCoeff.at<double>(i, 0) = 0;
+     }
+   } else {
+-    cv::Mat cameraMatrixFromK(3, 3, CV_64FC1, 0.0);
+-    for (int i = 0; i < 9; ++i) {
+-      cameraMatrixFromK.at<double>(i % 3, i - (i % 3) * 3) = cam_info.k[i];
++    // CameraInfo K is row-major. Leave the translation column zero for raw images.
++    for (int row = 0; row < 3; ++row) {
++      for (int col = 0; col < 3; ++col) {
++        cameraMatrix.at<double>(row, col) = cam_info.k[3 * row + col];
++      }
+     }
+-    cameraMatrixFromK.copyTo(cameraMatrix(cv::Rect(0, 0, 3, 3)));
+-
+ 
+-    if (cam_info.d.size() == 4) {
+-      for (int i = 0; i < 4; ++i) {
+-        distorsionCoeff.at<double>(i, 0) = cam_info.d[i];
+-      }
++    if (cam_info.d.size() == 4 || cam_info.d.size() == 5) {
++      distorsionCoeff = cv::Mat(cam_info.d, true);
+     } else {
+       RCLCPP_WARN(
+-        rclcpp::get_logger(
+-          "aruco_ros"), "length of camera_info D vector is not 4, assuming zero distortion...");
++        rclcpp::get_logger("aruco_ros"),
++        "Unsupported camera_info D length %zu, assuming zero distortion...", cam_info.d.size());
+       for (int i = 0; i < 4; ++i) {
+         distorsionCoeff.at<double>(i, 0) = 0;
+       }

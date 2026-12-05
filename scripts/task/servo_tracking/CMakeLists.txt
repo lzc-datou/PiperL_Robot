@@ -11,7 +11,7 @@ find_package(trajectory_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/VisionMotion.srv" "srv/PlanJointTarget.srv" "srv/JointPlanCommand.srv"
   "srv/SelectGamepadControl.srv" "srv/SelectGamepadTcp.srv" "srv/GamepadCalibrationReturn.srv" "msg/GamepadInput.msg"
-  "srv/SetGamepadStep.srv" "srv/SelectGamepadFrame.srv"
+  "srv/GamepadTeachReturn.srv" "srv/SetGamepadStep.srv" "srv/SelectGamepadFrame.srv"
   "srv/ExecutePreparedPlan.srv"
   "srv/SelectVisualTarget.srv" "msg/ArucoMarker.msg" "msg/ArucoFrame.msg"
   DEPENDENCIES std_msgs trajectory_msgs)

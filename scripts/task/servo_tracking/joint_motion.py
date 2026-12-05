@@ -26,7 +26,9 @@ JOINT_BUSY_STATES = ('joint_pausing', 'joint_planning', 'joint_syncing',
 JOINT_STATES = JOINT_BUSY_STATES + ('joint_ready',)
 JOINT_FORWARD_STATES = ('joint_executing', 'joint_settling')
 CALIBRATION_RETURN = 'calibration_return'
-GAMEPAD_JOINT_PURPOSES = ('home', CALIBRATION_RETURN)
+TEACH_RETURN = 'teach_return'
+POINT_RETURNS = (CALIBRATION_RETURN, TEACH_RETURN)
+GAMEPAD_JOINT_PURPOSES = ('home', *POINT_RETURNS)
 CALIBRATION_RETURN_JOINT_TOLERANCE_RAD = math.radians(.10)
 CALIBRATION_RETURN_LEASE_S = .75
 # Only explicit kinematic cap failures may request a slower *official* plan.
@@ -206,7 +208,7 @@ class JointMotion:
 
     def plan(self, request, response):
         g = self.guard
-        calibration = request.purpose == CALIBRATION_RETURN
+        calibration = request.purpose in POINT_RETURNS
         response.success, response.plan_id = False, ''
         try:
             if not self.can_plan():
@@ -215,7 +217,7 @@ class JointMotion:
                 raise ValueError('未知关节规划用途')
             if g.gamepad_mode:
                 if request.purpose not in GAMEPAD_JOINT_PURPOSES:
-                    raise ValueError('手柄会话只允许显式回零或标定回位关节计划')
+                    raise ValueError('手柄会话只允许回零或记录点回位')
                 if int(request.guard_epoch) != g.epoch:
                     raise ValueError('手柄关节运动许可已过期，请重新请求')
                 if not calibration:
@@ -225,8 +227,9 @@ class JointMotion:
             if bool(request.auto_execute) != (request.purpose != 'point'):
                 raise ValueError('单点计划须单独确认执行，其他用途需要完整执行许可')
             scale = float(request.speed_scale)
-            if not math.isfinite(scale) or not .1 <= scale <= 1.:
-                raise ValueError('速度比例必须在 10%～100% 之间')
+            minimum = .05 if request.purpose == TEACH_RETURN else .1
+            if not math.isfinite(scale) or not minimum <= scale <= 1.:
+                raise ValueError(f'规划速度比例必须在 {minimum:.0%}～100% 之间')
             goal = g.model.check_joints(request.joints,
                                         0. if request.purpose in GAMEPAD_JOINT_PURPOSES else g.config['joint_margin'])
             if request.purpose == 'home' and np.max(np.abs(goal)) > 1e-12:
@@ -375,7 +378,7 @@ class JointMotion:
             trajectory = deepcopy(result.trajectory.joint_trajectory)
             if trajectory.points:
                 first, last = trajectory.points[0], trajectory.points[-1]
-                if self.purpose == CALIBRATION_RETURN:
+                if self.purpose in POINT_RETURNS:
                     end = dict(zip(trajectory.joint_names, last.positions))
                     if set(end) != set(JOINTS) or np.max(np.abs(
                             np.array([end[name] for name in JOINTS]) - self.goal_q
@@ -605,7 +608,7 @@ class JointMotion:
     def tick(self, q, now):
         g = self.guard
         elapsed = now-g.stage_time
-        arrival_tolerance = CALIBRATION_RETURN_JOINT_TOLERANCE_RAD if self.purpose == CALIBRATION_RETURN else .01
+        arrival_tolerance = CALIBRATION_RETURN_JOINT_TOLERANCE_RAD if self.purpose in POINT_RETURNS else .01
         if g.state in ('joint_pausing', 'joint_planning', 'joint_validating') and now > self.plan_deadline:
             raise ValueError('关节路径规划和检查累计超时')
         if g.state in ('joint_pausing', 'joint_syncing', 'joint_opening', 'joint_finishing') and elapsed > 3.:
@@ -652,5 +655,5 @@ class JointMotion:
             g.reason = ('准备姿态已到位' if self.purpose == 'ready' else
                         '关节调整已到位' if self.purpose == 'limit_recovery' else
                         '已回零' if self.purpose == 'home' else
-                        '已到达选中记录点' if self.purpose == CALIBRATION_RETURN else '目标点已到位')
+                        '已到达选中记录点' if self.purpose in POINT_RETURNS else '目标点已到位')
             g.get_logger().info(f'关节运动 {self.plan_id} complete; {g.condition_snapshot(q)}')

@@ -1,9 +1,5 @@
 # PiPER-L 双相机 ArUco 多点模拟采摘
 
-操作员先用手柄示教全局拍摄位。任务到位停稳后，使用全局相机确认首批可见板，按实际观测安排访问。MoveIt 执行预接近，腕部 D405 持续观察，并用 RGB-D 局部伺服让工作 TCP 在板前 200 mm 对准和停稳。板号用于关联与去重。队列清空且还有未见板号时，机械臂回观察位继续等候。
-
-一块板的接近、对准与撤离提交后，动作执行到正常撤离交接点。两路相机在此期间都能确认新板。协调器以预计撤离关节姿态为起点，枚举剩余板的访问顺序，用各段预计关节运动时间排序，并异步预规划。交接优先取最新路线中已复核的首段。新规划仍在处理时，可接续仍有效的候选轨迹。实际起点偏离预计位置超过 0.005 rad 时，以实测位置重新规划。
-
 ## 仿真
 
 初始化递归子模块，在项目的 ROS 2 Jazzy 环境构建，再启动任务。
@@ -11,7 +7,7 @@
 ```bash
 git submodule update --init --recursive
 bash scripts/piperl/build.sh
-bash scripts/piperl/run.sh python scripts/task/aruco_board_visit/run.py \
+PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/task/aruco_board_visit/run.py \
   --mode sim --effector-type d405_connector
 ```
 
@@ -24,9 +20,13 @@ bash scripts/piperl/run.sh python scripts/task/aruco_board_visit/run.py \
 `--preview` 开放观察和停止入口。仿真可加 `--no-rviz`，通过以下请求启动或停止。
 
 ```bash
-bash scripts/piperl/run.sh ros2 service call /piper_servo/start std_srvs/srv/Trigger '{}'
-bash scripts/piperl/run.sh ros2 service call /piper_servo/stop std_srvs/srv/Trigger '{}'
+PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh ros2 service call /piper_servo/start std_srvs/srv/Trigger '{}'
+PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh ros2 service call /piper_servo/stop std_srvs/srv/Trigger '{}'
 ```
+
+操作员先用手柄示教全局拍摄位。任务到位停稳后，使用全局相机确认首批可见板，按实际观测安排访问。MoveIt 执行预接近，腕部 D405 持续观察，并用 RGB-D 局部伺服让工作 TCP 在板前 200 mm 对准和停稳。板号用于关联与去重。队列清空且还有未见板号时，机械臂回观察位继续等候。
+
+一块板的接近、对准与撤离提交后，动作执行到正常撤离交接点。两路相机在此期间都能确认新板。协调器以预计撤离关节姿态为起点，枚举剩余板的访问顺序，用各段预计关节运动时间排序，并异步预规划。交接优先取最新路线中已复核的首段。新规划仍在处理时，可接续仍有效的候选轨迹。实际起点偏离预计位置超过 0.005 rad 时，以实测位置重新规划。
 
 ## 实机配置
 
@@ -53,14 +53,14 @@ bash scripts/piperl/run.sh ros2 service call /piper_servo/stop std_srvs/srv/Trig
 先在一个终端启动 D405。下面的[相机参数](config/camera_options.yaml)启用帧同步并保留设备硬件时间，用来校正曝光时刻。相机默认同时开启彩色与原生深度。
 
 ```bash
-bash scripts/tools/handeye_calibration/run.sh camera \
+PIPERL_ROS_DOMAIN_ID=43 bash scripts/tools/handeye_calibration/run.sh camera \
   --camera-options scripts/task/aruco_board_visit/config/camera_options.yaml
 ```
 
 在另一个终端加载手眼工作区中的 RealSense 消息定义，再启动任务。以下将 `real.yaml` 替换为上一步填好的文件。
 
 ```bash
-bash scripts/piperl/run.sh bash -c '
+PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh bash -c '
   source .deps/handeye_ws/install/local_setup.bash
   exec "$PIPER_PYTHON" scripts/task/aruco_board_visit/run.py \
     --mode real --config "$1" --effector-type d405_connector

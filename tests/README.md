@@ -6,7 +6,7 @@
 
 | 类别 | 代表入口 | 运行条件与范围 |
 | --- | --- | --- |
-| 控制数学和边界 | `test_cartesian_control.py`、`test_servo_damped_velocity.py`、`test_joint_bounds.py`、`test_gamepad_core.py`、`test_gamepad_modes.py`、`test_gamepad_motion.py` | 纯数值或文件输入，无 ROS 节点、SDK 和 CAN |
+| 控制数学和边界 | `test_cartesian_control.py`、`test_servo_damped_velocity.py`、`test_joint_bounds.py`、`test_gamepad_teach_points.py`、`test_gamepad_core.py`、`test_gamepad_modes.py`、`test_gamepad_motion.py` | 纯数值或文件输入，无 ROS 节点、SDK 和 CAN |
 | 假服务和状态机 | `test_servo_guard_recovery.py`、`test_servo_joint_motion.py`、`test_gamepad_backend.py`、`test_task_ros_messages.py` | 使用 ROS 消息类型和假服务，需要项目 ROS 环境，实际请求由测试夹具接管；手柄用例不初始化 ROS 节点 |
 | Python 界面和生命周期 | `test_control_panel_ui.py`、`test_gamepad_input_lifecycle.py`、`test_gamepad_stack_cleanup.py`、`test_gamepad_ui_modes.py` | Qt 离屏窗口、假设备或自有测试子进程，不控制机械臂 |
 | 通用 TCP 标定 | `test_tcp_calibration.py` | 四点及两轴求解、独立复核、会话恢复、分量输入、菜单采样和 TCP 参数保存 |

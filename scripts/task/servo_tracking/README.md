@@ -1,11 +1,5 @@
 # RViz 六轴伺服与单点控制
 
-[软件验证记录](VALIDATION.md) · [算法公式与输入输出](../../../docs/Servo控制接口.md) · [独立控制参数](config/control.yaml)
-
-在 RViz 拖动 TCP 目标的箭头和圆环，分别控制 XYZ 和姿态。独立笛卡尔控制器输出 TCP 速度，阻尼最小二乘（DLS）将其转换为有界关节速度，再交给官方 MoveIt Servo 的 `JOINT_JOG` 输入。Servo 生成连续关节轨迹，官方 JointTrajectoryController 执行，独立看门狗检查并转发官方驱动接口。任务不直接发送 CAN、不自行插值关节轨迹、不自动使能实机。
-
-手柄使用所选 TCP 的雅可比和当前参考轴。纯平移时跟踪 TCP 直线并校正姿态。纯旋转时对零线速度和请求角速度做阻尼速度逆解。三种点动模式共用一个速度百分比。[点动可达性](../../tools/gamepad_control/REFERENCE.md#点动可达性) · [自由旋转](../../tools/gamepad_control/REFERENCE.md#自由旋转)
-
 ## 启动与模式切换
 
 使用手柄时，见 [手柄控制工具](../../tools/gamepad_control/README.md)。手柄提供单关节、笛卡尔组合及笛卡尔单轴控制，两个笛卡尔模式支持基座轴、工具轴、工件轴和所选 TCP 的自由旋转，边界采用整体限速并支持反向退回。本页介绍鼠标目标控制。
@@ -16,10 +10,10 @@
 bash scripts/piperl/build.sh
 
 # 默认纯仿真，不启动 SDK/CAN 驱动
-bash scripts/piperl/run.sh python scripts/task/servo_tracking/run.py --mode sim
+PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/task/servo_tracking/run.py --mode sim
 
 # 实机：先结束旧控制栈，在控制面板完成 CAN 连接和使能确认
-bash scripts/piperl/run.sh python scripts/task/servo_tracking/run.py --mode real
+PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/task/servo_tracking/run.py --mode real
 ```
 
 省略 `--mode` 等同 `--mode sim`。面板顶部显示实际模式。实机/仿真切换时先停止、确认停稳、退出任务，再用另一种模式重新启动；不支持运行中热切换。面板的“控制”下拉用于在当前实机或仿真内切换“伺服 / 单点”，无需退出任务；切换会先停止当前动作并取消旧计划。
@@ -33,9 +27,9 @@ bash scripts/piperl/run.sh python scripts/task/servo_tracking/run.py --mode real
 使用随附配置时，仿真和实机省略 `--effector-type` 都启动裸法兰。按所需模式选择一条命令加载 D405 装配。
 
 ```bash
-bash scripts/piperl/run.sh python scripts/task/servo_tracking/run.py \
+PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/task/servo_tracking/run.py \
   --mode sim --effector-type d405_connector
-bash scripts/piperl/run.sh python scripts/task/servo_tracking/run.py \
+PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/task/servo_tracking/run.py \
   --mode real --effector-type d405_connector
 ```
 
@@ -129,6 +123,12 @@ Servo 在运动中继续检查碰撞、关节速度/加速度和软边界；当�
 - 后端失联由独立看门狗停止；RViz 面板心跳中断、拖动事件超时、Servo 输出/状态中断、反馈超时或过大误差均撤销许可。启动器还监测后端和看门狗心跳。
 - 官方 `/emergency_stop` 的当前实现是向当前测得的关节位置发保持请求；名字不代表硬件级急停。服务返回也不是机械臂物理停稳证明。系统不是安全认证控制器，实机首次使用需要现场低速验证停止距离、响应与固件行为，保留可用的物理急停。
 - 默认改为与多点任务一致的官方 `fast_mode=false → move_j`，保留原 Servo/JTC 平滑与限速。此前的 `move_js` 无 SDK 内部平滑/轨迹规划，反馈闭环行为与普通关节接口不同；旧自定义配置仍可选择，但不能据纯仿真结果判断实机效果。本次没有热切换或驱动实机。
+
+[软件验证记录](VALIDATION.md) · [算法公式与输入输出](../../../docs/Servo控制接口.md) · [独立控制参数](config/control.yaml)
+
+在 RViz 拖动 TCP 目标的箭头和圆环，分别控制 XYZ 和姿态。独立笛卡尔控制器输出 TCP 速度，阻尼最小二乘（DLS）将其转换为有界关节速度，再交给官方 MoveIt Servo 的 `JOINT_JOG` 输入。Servo 生成连续关节轨迹，官方 JointTrajectoryController 执行，独立看门狗检查并转发官方驱动接口。任务不直接发送 CAN、不自行插值关节轨迹、不自动使能实机。
+
+手柄使用所选 TCP 的雅可比和当前参考轴。纯平移时跟踪 TCP 直线并校正姿态。纯旋转时对零线速度和请求角速度做阻尼速度逆解。三种点动模式共用一个速度百分比。[点动可达性](../../tools/gamepad_control/REFERENCE.md#点动可达性) · [自由旋转](../../tools/gamepad_control/REFERENCE.md#自由旋转)
 
 ## 文件与参数
 

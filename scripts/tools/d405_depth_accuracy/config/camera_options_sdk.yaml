@@ -1,0 +1,14 @@
+# 官方 ROS 驱动滤波；配合验证工具 --sdk-filtered-input 使用。
+enable_sync: true
+depth_module.color_profile: 640x480x30
+depth_module.depth_profile: 640x480x30
+disparity_filter.enable: true
+disparity_to_depth.enable: true
+spatial_filter.enable: true
+spatial_filter.filter_smooth_alpha: 0.6
+spatial_filter.filter_smooth_delta: 8
+spatial_filter.filter_magnitude: 2
+spatial_filter.holes_fill: 0
+temporal_filter.enable: false
+decimation_filter.enable: false
+hole_filling_filter.enable: false

@@ -21,7 +21,7 @@ from action_msgs.msg import GoalStatusArray
 from action_msgs.srv import CancelGoal
 from .core import JOINTS, FreshJoints, RobotModel, gamepad_sample_time, gamepad_stop_buttons, load_config, validate_trajectory, validate_arm_mode, joint_speed_limits, HARDWARE_JOINT_SPEED_LIMITS
 from .joint_motion import (JointMotion, JOINT_STATES, JOINT_FORWARD_STATES, HomeCanceled,
-                           CALIBRATION_RETURN, CALIBRATION_RETURN_LEASE_S, GAMEPAD_JOINT_PURPOSES)
+                           POINT_RETURNS, CALIBRATION_RETURN_LEASE_S, GAMEPAD_JOINT_PURPOSES)
 from .stop_observer import StopObserver
 
 
@@ -158,7 +158,7 @@ class Guard(Node):
     def calibration_return_authority(self, request_id):
         owner, stamp = self.calibration_return_lease
         if not request_id or request_id != owner or time.monotonic()-stamp > CALIBRATION_RETURN_LEASE_S:
-            raise HomeCanceled('标定窗口回位许可已撤销')
+            raise HomeCanceled('记录点回位许可已撤销')
 
     def on_gamepad_input(self, msg):
         now = time.monotonic()
@@ -200,7 +200,7 @@ class Guard(Node):
                 elif not msg.lb:
                     self.stop('已松开 LB，撤销运动许可', paused=True, pause_cause='gamepad_lb_released')
             elif self.state in JOINT_STATES and self.joint.purpose in GAMEPAD_JOINT_PURPOSES:
-                calibration = self.joint.purpose == CALIBRATION_RETURN
+                calibration = self.joint.purpose in POINT_RETURNS
                 stick_active = any(msg.dpad) or any(abs(v) > self.gamepad_deadzone for v in msg.axes)
                 buttons_changed = (msg.lb or msg.home) if calibration else (not msg.lb or not msg.home)
                 if msg.b:
@@ -208,7 +208,7 @@ class Guard(Node):
                 elif stick_active or buttons_changed:
                     # Revoke in the input callback, before a queued planner or
                     # gate-open reply can advance this action's epoch.
-                    reason = ('检测到手柄操作，已取消标定回位' if calibration else
+                    reason = ('检测到手柄操作，已取消记录点回位' if calibration else
                               '回零已取消，松开 LB/Y 并回中后重新操作')
                     self.stop(reason,
                               paused=True, pause_cause='gamepad_home_canceled')
@@ -234,12 +234,12 @@ class Guard(Node):
         purpose = joint.purpose if joint is not None and self.state in JOINT_STATES else ''
         if msg.b:
             raise ValueError('手柄 B 停止锁定')
-        if purpose == CALIBRATION_RETURN:
+        if purpose in POINT_RETURNS:
             calibration_return_id = joint.target_revision
         if calibration_return_id is not None:
             self.calibration_return_authority(calibration_return_id)
             if msg.lb or msg.home or any(msg.dpad) or any(abs(v) > self.gamepad_deadzone for v in msg.axes):
-                raise HomeCanceled('检测到手柄操作，已取消标定回位')
+                raise HomeCanceled('检测到手柄操作，已取消记录点回位')
         else:
             homing = require_home or purpose == 'home'
             if require_lb and not msg.lb:
@@ -816,7 +816,7 @@ class Guard(Node):
                 if sample is not None and sample.b:
                     self.stop('手柄 B 停止锁定', fault=True)
                     return
-                calibration = self.state in JOINT_STATES and self.joint.purpose == CALIBRATION_RETURN
+                calibration = self.state in JOINT_STATES and self.joint.purpose in POINT_RETURNS
                 if sample is not None and not sample.lb and not calibration:
                     self.stop('已松开 LB，撤销运动许可', paused=True,
                               pause_cause='gamepad_home_canceled'

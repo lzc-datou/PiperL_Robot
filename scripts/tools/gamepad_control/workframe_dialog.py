@@ -1,10 +1,11 @@
 """Modeless three-point acquisition for a stationary workpiece."""
+from .window_scale import ScaledDialog
 from PyQt5 import QtWidgets
 
 from .workframes import WorkFrame, save_workframe
 
 
-class WorkFrameDialog(QtWidgets.QDialog):
+class WorkFrameDialog(ScaledDialog):
     def __init__(self, parent, read_point, path):
         super().__init__(parent)
         self.read_point, self.path = read_point, path
@@ -31,6 +32,8 @@ class WorkFrameDialog(QtWidgets.QDialog):
         self.save.clicked.connect(self.commit)
         layout.addWidget(self.save)
         self.name.textChanged.connect(self.refresh)
+        self.resize(self.sizeHint())
+        self.enable_scaling(self.width(), self.height())
         self.refresh()
 
     def capture(self, index):

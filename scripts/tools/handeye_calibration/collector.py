@@ -15,10 +15,26 @@ from rclpy.executors import ExternalShutdownException
 from geometry_msgs.msg import PoseStamped
 from sensor_msgs.msg import CameraInfo, Image
 from scipy.spatial.transform import Rotation
-from handeye_calibration_ros.agx_arm_calibration import AgxArmCalibrationNode, PoseMartix
+from handeye_calibration_ros.agx_arm_calibration import AgxArmCalibrationNode, PoseMartix, create_pose_from_martix
 
-from quality import check_observability, interpolate_transform, stationary_window
+from quality import check_observability, interpolate_transform, solve_handeye_robust, stationary_window
 from feedback import resolve_robot_pose_topic
+
+
+HANDEYE_METHODS = {
+    'tsai': cv2.CALIB_HAND_EYE_TSAI,
+    'park': cv2.CALIB_HAND_EYE_PARK,
+    'horaud': cv2.CALIB_HAND_EYE_HORAUD,
+    'andreff': cv2.CALIB_HAND_EYE_ANDREFF,
+    'daniilidis': cv2.CALIB_HAND_EYE_DANIILIDIS,
+}
+
+
+def configured_method(cfg):
+    value = cfg.get('handeye_method', 'horaud')
+    if isinstance(value, str) and value.strip().lower() in HANDEYE_METHODS:
+        return value.strip().lower()
+    raise ValueError(f'handeye_method={value!r} 无效，可选值为 {", ".join(HANDEYE_METHODS)}。')
 
 
 DEFAULT_CAPTURE = {
@@ -77,7 +93,11 @@ def header_record(msg):
 
 
 class CheckedCalibration(AgxArmCalibrationNode):
-    def __init__(self, output, camera_frame, capture_config=None, camera_topic=None):
+    def __init__(self, output, camera_frame, capture_config=None, camera_topic=None,
+                 handeye_method='horaud', outlier_reject=True, nonlinear_refine=True):
+        self.handeye_method = handeye_method
+        self.outlier_reject = bool(outlier_reject)
+        self.nonlinear_refine = bool(nonlinear_refine)
         super().__init__()
         self.output = output
         self.camera_frame = camera_frame
@@ -342,22 +362,33 @@ class CheckedCalibration(AgxArmCalibrationNode):
     def process_handeye(self):
         samples = self._write_samples()
         observability = self._observability()
-        result = super().process_handeye()
-        transform = matrix(result)
-        if not np.isfinite(transform).all():
-            raise RuntimeError('标定结果不是有限数值，请重新采集包含多轴旋转的姿态。')
-        boards = np.array([matrix(a) @ transform @ matrix(b)
-                           for a, b in zip(self.agx_arm_poses, self.marker_poses)])
-        spread_mm = np.linalg.norm(boards[:, :3, 3] - np.mean(boards[:, :3, 3], axis=0), axis=1) * 1000
-        rotations = Rotation.from_matrix(boards[:, :3, :3])
-        spread_deg = np.degrees((rotations.mean().inv() * rotations).magnitude())
-        report = {'samples': len(samples), 'translation_spread_max_mm': float(max(spread_mm)),
-                  'translation_spread_rms_mm': float(np.sqrt(np.mean(spread_mm ** 2))),
-                  'rotation_spread_max_deg': float(max(spread_deg)), 'observability': observability,
-                  'note': 'Training-sample consistency only; not independent accuracy validation.'}
+        settings = getattr(self, 'capture', DEFAULT_CAPTURE)
+        transform, diag = solve_handeye_robust(
+            [matrix(p) for p in self.agx_arm_poses],
+            [matrix(p) for p in self.marker_poses],
+            method=self.handeye_method,
+            outlier_reject=getattr(self, 'outlier_reject', True),
+            nonlinear_refine=getattr(self, 'nonlinear_refine', True),
+            min_inliers=max(6, min(len(samples), getattr(self, 'min_num', 6))),
+            min_span_deg=settings['min_span_deg'],
+            min_axis_ratio=settings['min_axis_ratio'],
+        )
+        result = PoseMartix(create_pose_from_martix(transform[:3, 3].reshape(3, 1), transform[:3, :3]))
+        report = {
+            **diag,
+            'observability': observability,
+            'note': 'Training-sample consistency only; not independent accuracy validation.',
+        }
         atomic_json(self.output / 'T_end_camera.json', transform.tolist())
         atomic_json(self.output / 'consistency.json', report)
-        print('标记在基坐标系中的一致性（仅采样内残差）:', report, flush=True)
+        print(f'手眼标定完成（method={diag["handeye_method"]}, nl={diag["nonlinear_refined"]}, '
+              f'有效={diag["samples"]}/{diag["samples_total"]}, 剔除={diag["rejected_indices"]}）：'
+              f'平移 RMS={diag["translation_spread_rms_mm"]:.2f} mm, 最大={diag["translation_spread_max_mm"]:.2f} mm, '
+              f'旋转最大={diag["rotation_spread_max_deg"]:.2f}°', flush=True)
+        for item in diag['per_sample']:
+            flag = 'OK' if item['used'] else 'REJECTED'
+            print(f'  样本 {item["index"]:2d} [{flag:8s}]: dist={item["target_dist_mm"]:5.1f}mm '
+                  f't_err={item["translation_err_mm"]:5.2f}mm r_err={item["rotation_err_deg"]:4.2f}°', flush=True)
         return result
 
 
@@ -377,7 +408,10 @@ def run(cfg, output, camera_frame):
     try:
         capture = {**cfg.get('capture', {}), 'base_frame': cfg['base_frame']}
         topic = f'/{cfg["camera_namespace"]}/{cfg["camera_name"]}/color'
-        node = CheckedCalibration(output, camera_frame, capture_config=capture, camera_topic=topic)
+        node = CheckedCalibration(output, camera_frame, capture_config=capture, camera_topic=topic,
+                                  handeye_method=configured_method(cfg),
+                                  outlier_reject=cfg.get('outlier_reject', True),
+                                  nonlinear_refine=cfg.get('nonlinear_refine', True))
         node.agx_arm_topic = resolve_robot_pose_topic(node, cfg['robot_pose_topic'])
         session_path = output / 'session.json'
         if session_path.exists():

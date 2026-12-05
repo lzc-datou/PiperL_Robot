@@ -1,7 +1,5 @@
 # RViz 多点任务面板
 
-多点任务和避障交互入口共用 `piper_multi_point_rviz/TaskPanel`。单点规划执行仍使用官方 MotionPlanning。
-
 ## 打开面板
 
 实机任务启动前，先在 [CAN 控制面板](../../../tools/control_panel/README.md)完成 CAN 连接和六轴使能确认，再启动任务驱动。回零不是前置步骤。正常运动中不要在控制面板点击回零、重置或重复使能；面板可保留供阻尼急停使用。阻尼急停后结束旧任务，再按控制面板说明重置、使能并重新启动任务。
@@ -10,8 +8,10 @@
 
 ```bash
 bash scripts/piperl/build.sh
-bash scripts/piperl/run.sh python scripts/task/multi_point/run.py --rviz --interactive
+PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/task/multi_point/run.py --rviz --interactive
 ```
+
+多点任务和避障交互入口共用 `piper_multi_point_rviz/TaskPanel`。单点规划执行仍使用官方 MotionPlanning。
 
 新窗口自动加载；旧窗口通过 **Panels → Add New Panel → piper_multi_point_rviz/TaskPanel** 添加。找不到插件时，使用项目环境重新打开 RViz。插件更新后需退出旧入口并关闭其 RViz，再重新启动，窗口不会热更新。
 

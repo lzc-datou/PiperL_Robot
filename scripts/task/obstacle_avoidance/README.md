@@ -1,16 +1,37 @@
 # 多点、多障碍物避障对比
 
-对同一组有序点位生成两套规划：红色为移除本任务障碍物时得到的无避障基准，绿色为加入全部障碍物后得到的避障路径。当前点序、关节角和障碍物以 [config/config.yaml](config/config.yaml) 与 [config/scene.yaml](config/scene.yaml) 为准；文档示例不覆盖已保存的点位或场景。
+## 纯虚拟对比预览
+
+在项目根目录运行：
+
+```bash
+bash scripts/piperl/run.sh python scripts/task/obstacle_avoidance/run.py --domain 87
+```
+
+不加 `--interactive` 的纯虚拟模式使用独立 ROS 域 87，只启动禁用执行功能的 MoveIt、模型发布器和 RViz，不连接 CAN、不启动实机驱动。实体模型显示虚拟起点 A，不代表实机位置。
+
+启动后自动完成：移除本任务障碍物 → 按点序规划各段基准路径 → 加入全部障碍物 → 检查每段基准碰撞 → 扩大障碍物留边并逐段规划绕行 → 在原始场景中逐段复查 → 播放整条绿色轨迹。各段都从上一段的**实际规划终点**接续，不重置到名义目标，不瞬移回第一个点。
+
+这里的“连续”指各段位置接续并连续回放；每段独立时间参数化，在中间目标处可能减速至停止，不保证以非零速度平滑穿过所有点。纯虚拟对比动画不插入 `hold_seconds` 停留；交互实机执行仍使用配置中的各点停留时间。
+
+| RViz 显示        | 含义                                        |
+| ---------------- | ------------------------------------------- |
+| 原色实体机械臂   | 第一个配置点的虚拟姿态                      |
+| 原色透明机械臂   | 当前选择的整条规划轨迹回放                  |
+| 橙色半透明障碍物 | 参与 MoveIt 碰撞检测的几何物体              |
+| 绿色线           | 有避障规划的 TCP 路径                       |
+| 红色线           | 无避障基准的 TCP 路径；加回障碍物后存在碰撞 |
+| 点名标记         | 所有配置目标的 TCP 位置及名称               |
 
 ## 同一窗口：双路径执行与场景编辑
 
-实机使用前，先在 [CAN 控制面板](../../tools/control_panel/README.md)完成“CAN 连接”和“机械臂使能”，等待六轴使能确认，再启动交互任务。驱动读取启动时的使能状态；若先启动任务后才使能，应结束旧任务后重新启动。回零不是前置步骤。
+实机使用前，先在 [CAN 控制面板](../../tools/control_panel/README.md)完成“CAN 连接”和“机械臂使能”，等待六轴使能确认，再启动交互任务。回零不是前置步骤。
 
 更新面板后，启动交互控制入口：
 
 ```bash
 bash scripts/piperl/build.sh
-bash scripts/piperl/run.sh python scripts/task/obstacle_avoidance/run.py --interactive
+bash scripts/piperl/run.sh python scripts/task/obstacle_avoidance/run.py --interactive --control-domain 43
 ```
 
 更新后需要重新打开加载该面板的 RViz，已打开的窗口不会热更新。交互入口默认使用实机域 43，沿用 `multi_point` 的官方驱动/MoveIt 链路和左侧面板，不自动使能或执行；已有完整链路会复用。只允许接入既有链路时，加 `--control-stack attach`；更换实机域用 `--control-domain`。也可直接运行 `scripts/task/obstacle_avoidance/control.py --stack attach`。
@@ -49,6 +70,8 @@ bash scripts/piperl/run.sh python scripts/task/obstacle_avoidance/run.py --inter
 
 控制会话日志在 `outputs/tasks/obstacle_avoidance/control/`，各轮 `preview_mode.json` 标记有/无避障模式；执行日志引用对应的预览目录。实机到位、停止和恢复约束见[多点任务说明](../multi_point/README.md)。
 
+对同一组有序点位生成两套规划：红色为移除本任务障碍物时得到的无避障基准，绿色为加入全部障碍物后得到的避障路径。当前点序、关节角和障碍物以 [config/config.yaml](config/config.yaml) 与 [config/scene.yaml](config/scene.yaml) 为准；文档示例不覆盖已保存的点位或场景。
+
 ## 实测起点越界
 
 若运动页显示“起点越界 · joint2 -2.60°”，表示真实反馈约为 `-0.045361 rad`，小于当前模型的 joint2 下限 `0 rad`。这是生成轨迹前的起点检查失败，与障碍物编辑无关。任务不会将反馈截成 0°、扩大限位、自动使能或生成可执行预览。
@@ -56,29 +79,6 @@ bash scripts/piperl/run.sh python scripts/task/obstacle_avoidance/run.py --inter
 未使能时的自然下垂可能造成这一情况；未使能本身并不禁止预览，使能本身也不保证姿态回到模型范围。先按机械臂正常操作流程恢复有效姿态，再点击规划；若反馈与实际姿态不符，需核对零位和模型。不能通过反复规划或修改场景消除越界。
 
 面板只显示一行状态，完整错误可悬停查看，并保留在终端与日志。每轮 `initial_feedback.json` 记录未经修改的六关节反馈、时间戳和模型限位；`result.json` 的 `error_details` 列出全部越界关节。失败后仍可编辑场景或返回单点，但不会绕过官方规划器对起点的检查。
-
-## 纯虚拟对比预览
-
-在项目根目录运行：
-
-```bash
-bash scripts/piperl/run.sh python scripts/task/obstacle_avoidance/run.py
-```
-
-不加 `--interactive` 的纯虚拟模式使用独立 ROS 域 87，只启动禁用执行功能的 MoveIt、模型发布器和 RViz，不连接 CAN、不启动实机驱动。实体模型显示虚拟起点 A，不代表实机位置。
-
-启动后自动完成：移除本任务障碍物 → 按点序规划各段基准路径 → 加入全部障碍物 → 检查每段基准碰撞 → 扩大障碍物留边并逐段规划绕行 → 在原始场景中逐段复查 → 播放整条绿色轨迹。各段都从上一段的**实际规划终点**接续，不重置到名义目标，不瞬移回第一个点。
-
-这里的“连续”指各段位置接续并连续回放；每段独立时间参数化，在中间目标处可能减速至停止，不保证以非零速度平滑穿过所有点。纯虚拟对比动画不插入 `hold_seconds` 停留；交互实机执行仍使用配置中的各点停留时间。
-
-| RViz 显示        | 含义                                        |
-| ---------------- | ------------------------------------------- |
-| 原色实体机械臂   | 第一个配置点的虚拟姿态                      |
-| 原色透明机械臂   | 当前选择的整条规划轨迹回放                  |
-| 橙色半透明障碍物 | 参与 MoveIt 碰撞检测的几何物体              |
-| 绿色线           | 有避障规划的 TCP 路径                       |
-| 红色线           | 无避障基准的 TCP 路径；加回障碍物后存在碰撞 |
-| 点名标记         | 所有配置目标的 TCP 位置及名称               |
 
 ## 终端操作
 

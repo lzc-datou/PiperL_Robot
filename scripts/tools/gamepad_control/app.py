@@ -1,5 +1,6 @@
 """Qt gamepad workspace with fixed actions and a shared desktop theme."""
 import time
+from datetime import datetime
 from math import degrees, isfinite, radians
 from pathlib import Path
 from PyQt5 import QtCore, QtGui, QtWidgets
@@ -8,7 +9,10 @@ from scripts.tools.ui.theme import StatusIndicator, action_icon, apply_theme
 from .gamepad_widget import DiagnosticTable, GamepadWidget, MappingCard, ModeButton, SessionStatus
 from .core import CARTESIAN_AXES, CONTROL_MODE_LABELS, CONTROL_MODES, REFERENCE_FRAMES, SELECTABLE_AXES, stop_confirmed_for_generation
 from .settings import load_tool_config
+from .window_scale import NameDialog, WindowScale, confirm_point
 from .tcp_dialog import TcpDialog
+from .teach_points import TeachPoint, load_points, update_point
+from .teach_dialog import TeachDialog
 from .workframe_dialog import WorkFrameDialog
 from .workframes import load_workframes
 from .tcp_profiles import FLANGE_TCP, TCP_PROFILES_PATH, TcpProfile, load_tcp_profiles, save_tcp_profile
@@ -32,13 +36,31 @@ class NumericReading(QtWidgets.QLabel):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         width = self.contentsRect().width()
-        size = max(12, min(42, int(42 * width / self.reference_width)))
+        size = max(12, min(72, int(42 * width / self.reference_width), int(self.contentsRect().height() * .75)))
         if size != self.reading_size:
             self.reading_size = size
             self.setStyleSheet(f'font-size: {size}px;')
 
 
-class TcpPicker(QtWidgets.QComboBox):
+class SelectorPicker(QtWidgets.QComboBox):
+    def __init__(self, standard_text):
+        super().__init__()
+        self.standard_text = standard_text
+        self.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
+
+    def sizeHint(self):
+        option = QtWidgets.QStyleOptionComboBox()
+        self.initStyleOption(option)
+        option.rect.setWidth(512)
+        style = self.style()
+        field = style.subControlRect(style.CC_ComboBox, option, style.SC_ComboBoxEditField, self)
+        hint = super().sizeHint()
+        hint.setWidth(option.fontMetrics.horizontalAdvance(self.standard_text) + 512 - field.width() + 8)
+        return hint
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
     def paintEvent(self, event):
         painter = QtWidgets.QStylePainter(self)
         option = QtWidgets.QStyleOptionComboBox()
@@ -50,7 +72,7 @@ class TcpPicker(QtWidgets.QComboBox):
         painter.drawControl(style.CE_ComboBoxLabel, option)
 
 
-class GamepadWindow(QtWidgets.QWidget):
+class GamepadWindow(WindowScale, QtWidgets.QWidget):
     def __init__(self, mode='demo', input_adapter=None, bridge=None, config=None, device_selector=None,
                  tcp_profiles_file=TCP_PROFILES_PATH):
         super().__init__()
@@ -71,11 +93,15 @@ class GamepadWindow(QtWidgets.QWidget):
         self.reference_frame = 'base'
         self.workframe_name = ''
         self.workframes_file = Path(tcp_profiles_file).with_name('workframes.yaml')
+        self.teach_file = Path(tcp_profiles_file).with_name("teach_points.yaml")
+        self.teach_dialog = None
         self.workframes = ()
         self.workframe_dialog = None
         self.step_settings = dict(enabled=False, linear_m=.001, angular_rad=radians(1.))
         self.selection_request_pending=False
-        self.tcp_profiles_file = tcp_profiles_file
+        self.tcp_profiles_file = Path(tcp_profiles_file)
+        self.tcp_file_revision = ()
+        self.next_tcp_check = 0.
         self.builtin_tcps = (FLANGE_TCP,)
         self.active_tcp = FLANGE_TCP
         self.saved_tcps, self.listed_tcps = (), ()
@@ -218,6 +244,7 @@ class GamepadWindow(QtWidgets.QWidget):
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
         self.setFocus()
         self.resize(self.initial_size)
+        self.enable_scaling(1280, 700 if mode == "input" else 820)
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(50)
@@ -230,42 +257,49 @@ class GamepadWindow(QtWidgets.QWidget):
         self.feedback_title = QtWidgets.QLabel(objectName='sectionTitle')
         self.frame_label = QtWidgets.QLabel(objectName='caption')
         heading.addWidget(self.feedback_title)
-        heading.addStretch()
         heading.addWidget(self.frame_label)
+        heading.addStretch()
+        self.record_point = QtWidgets.QPushButton('记录当前点')
+        self.point_list = QtWidgets.QPushButton('示教点列表')
+        self.record_point.clicked.connect(self._record_point)
+        self.point_list.clicked.connect(self._open_points)
+        heading.addWidget(self.record_point)
+        heading.addWidget(self.point_list)
         self.step_indicator = QtWidgets.QPushButton()
         self.step_indicator.setToolTip('停稳后点击，恢复连续点动')
         self.step_indicator.clicked.connect(lambda: self._select_step(0))
         heading.addWidget(self.step_indicator)
         layout.addLayout(heading)
-        selectors = QtWidgets.QHBoxLayout()
+        self.selector_row = QtWidgets.QWidget()
+        selectors = QtWidgets.QHBoxLayout(self.selector_row)
+        selectors.setContentsMargins(0, 0, 16, 0)
+        selectors.addWidget(QtWidgets.QLabel('末端位姿', objectName='sectionTitle'))
+        selectors.addStretch(1)
         selectors.setSpacing(6)
-        self.axes_picker = QtWidgets.QComboBox()
+        self.axes_picker = SelectorPicker('基座轴')
         self.axes_picker.setAccessibleName('点动参考轴')
         self.axes_picker.setToolTip('选择平移与旋转的轴向。位姿读数相对基座。')
         self._load_workframes()
-        self.axes_picker.setStyleSheet('QComboBox { font-size: 16px; min-height: 34px; }')
+        self.axes_picker.setMinimumHeight(34)
         self.axes_picker.activated[int].connect(self._select_reference_frame)
         self.axes_picker.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.axes_picker.setMinimumContentsLength(5)
         self.axes_caption = QtWidgets.QLabel('参考轴')
         self.axes_caption.setBuddy(self.axes_picker)
         selectors.addWidget(self.axes_caption)
-        self.axes_picker.setMaximumWidth(150)
         selectors.addWidget(self.axes_picker)
-        selectors.addSpacing(20)
-        self.tcp_picker = TcpPicker()
+        selectors.addSpacing(42)
+        self.tcp_picker = SelectorPicker(FLANGE_TCP.name)
         self.tcp_picker.setAccessibleName('当前 TCP')
         self.tcp_picker.setMinimumContentsLength(12)
-        self.tcp_picker.setMaximumWidth(200)
         self.tcp_picker.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.tcp_picker.setStyleSheet('QComboBox { font-size: 16px; min-height: 34px; padding: 0 22px 0 10px; }')
+        self.tcp_picker.setStyleSheet('QComboBox { min-height: 34px; padding: 0 22px 0 10px; }')
         self.tcp_picker.activated[int].connect(self._select_tcp_item)
         self.tcp_caption = QtWidgets.QLabel('TCP')
         self.tcp_caption.setBuddy(self.tcp_picker)
         selectors.addWidget(self.tcp_caption)
         selectors.addWidget(self.tcp_picker)
-        selectors.addStretch(1)
-        layout.addLayout(selectors)
+        layout.addWidget(self.selector_row)
         self.motion_panel = QtWidgets.QStackedWidget()
         layout.addWidget(self.motion_panel, 1)
         self.joint_panel, self.joint_values, self.joint_buttons = self._build_feedback_page('single_axis')
@@ -392,7 +426,13 @@ class GamepadWindow(QtWidgets.QWidget):
         width = event.size().width()
         row, column = QtWidgets.QBoxLayout.LeftToRight, QtWidgets.QBoxLayout.TopToBottom
         for button in self.mode_buttons.values():
-            button.setFixedWidth(112 if width < 690 else 132)
+            button.setFixedWidth(max(112 if width < 690 else 132, button.sizeHint().width()))
+        for button in (self.start, self.end, self.recover):
+            button.setFixedWidth(max(124, button.sizeHint().width()))
+        self.mapping.key.setFixedHeight(self.mapping.key.sizeHint().height() + 4)
+        self.diag.verticalHeader().setDefaultSectionSize(max(32, self.diag.fontMetrics().height() + 6))
+        self.diag.setColumnWidth(0, max(144, self.diag.fontMetrics().horizontalAdvance('TCP 预测偏差（mm）') + 12))
+        self.pad.setFixedHeight(round(220 * max(1, self._body_size / 19)))
         self.workspace.setDirection(column if width < 900 else row)
         self.details_layout.setDirection(column if width < 760 else row)
         self.session_layout.setDirection(column if width < 760 else row)
@@ -487,8 +527,9 @@ class GamepadWindow(QtWidgets.QWidget):
         if homing:
             returning = status.get('calibration_return', {}).get('state') in ('waiting', 'moving')
             self.speed_caption.setText('回位速度' if returning else '回零速度')
-            self.speed_label.setText('10%')
-            self.speed_label.setToolTip('回位使用独立的规划速度比例。' if returning else '回零使用独立的规划速度比例。')
+            scale = status.get('calibration_return', {}).get('speed_scale', .1) if returning else .1
+            self.speed_label.setText(f'{scale:.0%}')
+            self.speed_label.setToolTip('本次回位的规划速度比例。' if returning else '回零使用独立的规划速度比例。')
             return
         limits=status.get('speed_limits',{})
         linear=limits.get('linear_m_s',self.config['linear_speed_max'])*1000*value/100
@@ -527,7 +568,8 @@ class GamepadWindow(QtWidgets.QWidget):
         for mode, buttons in self.axis_buttons.items():
             for index, button in enumerate(buttons, 1):
                 button.setChecked(index == self._selected_axis_index(mode))
-        self.frame_label.setText('单位 °')
+        self.frame_label.setText('(°)')
+        self.selector_row.setVisible(not single)
         self.frame_label.setVisible(single)
         self.reference_frame = status.get('reference_frame', self.reference_frame)
         self.workframe_name = status.get('workframe_name', self.workframe_name)
@@ -545,6 +587,8 @@ class GamepadWindow(QtWidgets.QWidget):
         self._render_tcp_picker()
         self.feedback_title.setText('关节角度')
         self.feedback_title.setVisible(single)
+        for button in (self.record_point, self.point_list):
+            button.setVisible(single and self.mode in ('sim', 'real'))
         axis = self.selected_axis_name if self.control_mode == 'cartesian_axis' else None
         self.mapping.set_mode(self.control_mode in SELECTABLE_AXES, axis)
         self.motion_panel.setCurrentWidget(self.motion_pages[self.control_mode])
@@ -589,6 +633,51 @@ class GamepadWindow(QtWidgets.QWidget):
             self.reply_error = str(exc)
         self.axes_picker.insertSeparator(self.axes_picker.count())
         self.axes_picker.addItem('定义工件坐标系…', 'new')
+
+    def teach_ready(self):
+        status = self.bridge.status if self.bridge else {}
+        return (self.mode in ('sim', 'real') and self.close_requested_at is None and
+                self.control_mode == 'single_axis' and status.get('state') in ('WAITING', 'ARMED') and
+                bool(status.get('selection_ready')) and not self.selection_request_pending and
+                time.monotonic() - getattr(self.bridge, 'status_received', 0.) < .35 and
+                self._fresh_feedback(status.get('feedback')) and self._input_released(neutral=True))
+
+    def _open_points(self):
+        if self.teach_dialog is None:
+            self.teach_dialog = TeachDialog(self)
+            self.teach_dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+            self.teach_dialog.finished.connect(lambda _: setattr(self, 'teach_dialog', None))
+        self.teach_dialog.show()
+        self.teach_dialog.raise_()
+
+    def _record_point(self):
+        if not self.teach_ready():
+            return
+        try:
+            angles = tuple(self.bridge.status['feedback'].get('joints_rad', ()))
+            stamp = datetime.now().astimezone().isoformat(timespec='seconds')
+            rows = load_points(self.teach_file, self.mode)
+            names = {p.name.casefold(): p for p in rows}
+            number = 1
+            while f'点位 {number:03d}' in names:
+                number += 1
+            name, ok = NameDialog.prompt(self, '记录当前点', '点位名称', text=f'点位 {number:03d}')
+            if not ok:
+                return
+            point = TeachPoint(name, angles, stamp)
+            old = names.get(point.name.casefold())
+            if old and not confirm_point(self, '覆盖示教点', f'覆盖“{old.name}”的六轴角度？'):
+                return
+            update_point(self.teach_file, self.mode, old, point)
+            self._open_points()
+            self.teach_dialog.reload()
+            for index, saved in enumerate(self.teach_dialog.rows):
+                if saved == point:
+                    self.teach_dialog.table.selectRow(index)
+                    break
+            self.teach_dialog.notice.setText(f'已保存示教点 {point.name}')
+        except (OSError, ValueError) as exc:
+            self._reply(False, str(exc))
 
     def _capture_workpoint(self):
         status = self.bridge.status if self.bridge else {}
@@ -672,6 +761,25 @@ class GamepadWindow(QtWidgets.QWidget):
         except (OSError, ValueError) as exc:
             self.tcp_profiles_error = str(exc)
 
+    def _refresh_external_tcps(self):
+        now = time.monotonic()
+        if self.mode == 'input' or now < self.next_tcp_check:
+            return
+        self.next_tcp_check = now + .4
+        try:
+            stat = self.tcp_profiles_file.stat()
+            revision = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        except FileNotFoundError:
+            revision = None
+        except OSError as exc:
+            self.tcp_profiles_error = str(exc)
+            self.tcp_file_revision = ()
+            return
+        if revision != self.tcp_file_revision:
+            self.tcp_file_revision = revision
+            self._load_tcp_profiles()
+            self._render_tcp_picker()
+
     def _render_tcp_picker(self):
         profiles = {profile.name: profile for profile in self.builtin_tcps + self.saved_tcps}
         listed_active = profiles.setdefault(self.active_tcp.name, self.active_tcp)
@@ -689,6 +797,8 @@ class GamepadWindow(QtWidgets.QWidget):
         tip = f'当前遥控 TCP · {self.active_tcp.name}'
         if listed_active != self.active_tcp:
             tip += '。参数已更新，停稳后重新选择以应用'
+        if self.tcp_profiles_error:
+            tip += f'。TCP 列表读取失败：{self.tcp_profiles_error}'
         self.tcp_picker.setToolTip(tip)
 
     def _select_tcp_item(self, index):
@@ -795,7 +905,8 @@ class GamepadWindow(QtWidgets.QWidget):
         self.end.setEnabled(state in ('ARMED','ACTIVE','PREPARING','STOPPING','STOP_UNKNOWN')+HOME_STATES)
         stopped = (self.mode == 'demo' and self.bridge is None) or bool(status.get('stop_confirmed'))
         self.recover.setEnabled(state in ('LOCKED','STOP_UNKNOWN') and stopped and self._input_released(neutral=True))
-        self.speed.setEnabled(state in ('WAITING','ARMED') and self._input_released())
+        self.record_point.setEnabled(bool(self.teach_ready()))
+        self.speed.setEnabled(not return_pending and state in ('WAITING','ARMED') and self._input_released())
         choose=(state in ('WAITING','ARMED') and self._input_released(neutral=True) and
                 (not self.bridge or bool(status.get('selection_ready'))) and not self.selection_request_pending)
         selection_buttons = (*self.mode_buttons.values(), *self.joint_buttons, *self.cartesian_axis_buttons)
@@ -866,7 +977,7 @@ class GamepadWindow(QtWidgets.QWidget):
         state=status.get('state','WAITING')
         return_info = status.get('calibration_return', {})
         returning = return_info.get('state') in ('waiting', 'moving')
-        action = '标定回位' if returning else '回零'
+        action = ('示教点回位' if return_info.get('purpose') == 'teach_return' else '标定回位') if returning else '回零'
         titles={'WAITING':'等待开始','ARMED':'按住 LB 操作','PREPARING':'正在准备',
                 'ACTIVE':'控制中','STOPPING':'正在停止','LOCKED':'已锁定','STOP_UNKNOWN':'停稳未知',
                 'HOME_ARMING':f'正在确认{action}','HOME_PLANNING':f'正在规划{action}','HOMING':f'{action}中'}
@@ -892,8 +1003,9 @@ class GamepadWindow(QtWidgets.QWidget):
                 hint = '上次暂停 · ' + last_stop + ('。' + hint if hint else '')
             if status.get('reason','').startswith(('回零', '已回零', '保持 Y', '请先松开 LB/Y')):
                 hint=status['reason']
-            if status.get('reason','').startswith('看门狗暂不可准备'):
-                hint=status['reason']; tone='warning'
+            if status.get('prepare_rejection'):
+                title, tone = '上次点动未获许可', 'warning'
+                hint = status['prepare_rejection'] + '。排除原因后，松键回中再按 LB。'
         elif state=='ACTIVE' and step_hint:
             title, hint = step['status'], step_hint
         elif state=='ACTIVE' and (status.get('joint_bound_limited') or status.get('joint_limit_direction')):
@@ -918,7 +1030,7 @@ class GamepadWindow(QtWidgets.QWidget):
         elif state in ('LOCKED','STOP_UNKNOWN','STOPPING'):
             hint=status.get('reason','')
         if returning and state in ('WAITING', 'ARMED'):
-            title, hint = '等待标定回位', return_info['message']
+            title, hint = f'等待{action}', return_info['message']
         speed = (status.get('measured_tcp_speed') or {}).get('angular_rad_s')
         if state == 'ACTIVE' and speed is not None and title == '自由旋转':
             hint = ' · '.join(filter(None, (hint, f'实测 {degrees(speed):.1f}°/s')))
@@ -936,7 +1048,7 @@ class GamepadWindow(QtWidgets.QWidget):
             elif not status.get('selection_ready'):
                 hint = '等待后台确认可切换模式。'
         if state in HOME_STATES:
-            hint=('标定窗口可取消，B 停止 · 速度 10%' if returning else '保持 Y + LB · 松开取消 · 回零 10%')
+            hint=(f"回位窗口可取消，B 停止 · 速度 {return_info.get('speed_scale', .1):.0%}" if returning else '保持 Y + LB · 松开取消 · 回零 10%')
         if self.reply_error is not None:
             if self.reply_error[0]==state: hint=self.reply_error[1]
             else: self.reply_error=None
@@ -945,7 +1057,10 @@ class GamepadWindow(QtWidgets.QWidget):
         self._set_status(title, tone, hint)
 
     def refresh(self):
+        self._refresh_external_tcps()
         diagnostic_frame = None
+        if self.teach_dialog is not None:
+            self.teach_dialog.refresh()
         if self.bridge:
             self.bridge.spin(); self.bridge.heartbeat()
             status=self.bridge.status; state=status.get('state','WAITING')
@@ -1015,6 +1130,8 @@ class GamepadWindow(QtWidgets.QWidget):
             event.ignore()
             if self.close_requested_at is None:
                 self.close_requested_at=time.monotonic()
+                if self.teach_dialog:
+                    self.teach_dialog.cancel()
                 status=self.bridge.status
                 guard=self.bridge.guard
                 guard_generation=int(guard.get('stop_generation',0))

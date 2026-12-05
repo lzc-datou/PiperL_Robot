@@ -11,14 +11,17 @@ marker_size_m: 0.14
 camera_name: handeye_d405
 camera_namespace: handeye
 camera_serial: ''
-color_profile: 640x480x30
+color_profile: auto  # 按当前 D405 连接枚举，优先选择最高彩色分辨率
 # auto 在单点控制 /feedback/tcp_pose 与手柄 /piper_servo/feedback/tcp_pose 中
 # 选择唯一有发布者的官方 TCP 话题；也可显式填写绝对话题名。
 robot_pose_topic: auto
 marker_pose_topic: /aruco_single/pose
 base_frame: base_link
 end_frame: tcp_link
-min_samples: 20
+handeye_method: horaud  # horaud / park / tsai / andreff / daniilidis（horaud/park 较 tsai 稳定）
+outlier_reject: true  # 求解时自动剔除明显离群样本（如超远距跳变帧）
+nonlinear_refine: true  # 线性初值后做 SE(3) 非线性联合精修
+min_samples: 10
 # 采样时只读反馈，不控制机械臂。停稳阈值相对窗口起点，不代表标定精度。
 capture:
   duration_s: 1.0

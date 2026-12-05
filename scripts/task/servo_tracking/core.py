@@ -35,7 +35,8 @@ def validate_arm_mode(values):
     except (KeyError, ValueError, TypeError):
         raise ValueError('机械臂控制模式反馈无效')
     if not normal or not control:
-        raise ValueError('机械臂处于示教、外部控制或异常模式')
+        raise ValueError(f"机械臂模式未就绪：ctrl_mode={values['ctrl_mode']}（允许 0/1），"
+                         f"arm_status={values['arm_status']}、teach_status={values['teach_status']}（均需为 0）")
 
 
 def vector(values, size):

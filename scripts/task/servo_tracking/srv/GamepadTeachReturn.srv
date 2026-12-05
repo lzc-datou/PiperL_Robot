@@ -1,0 +1,7 @@
+uint64 request_id
+float64[6] joints
+float64 speed_scale
+bool cancel
+---
+bool success
+string message
