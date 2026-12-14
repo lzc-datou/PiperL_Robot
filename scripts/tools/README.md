@@ -11,6 +11,7 @@
 | [tcp_calibration](tcp_calibration/README.md) | 工具点与工具轴标定、独立复核、MoveIt / 手柄导出 |
 | [handeye_calibration](handeye_calibration/README.md) | D405 三合一预览与眼在手上标定 |
 | [d405_depth_accuracy](d405_depth_accuracy/README.md) | D405 深度、RGB PnP 与测针参考四角精度对比 |
+| [jasmine_edge_kit](jasmine_edge_kit/README.md) | 茉莉花三类识别与 BoT-SORT 跟踪、SAM2 首帧框选跟踪及二维观测回放 |
 | [maintenance](maintenance/README.md) | 项目 Markdown 链接与规范只读审计 |
 | [ui](ui/README.md) | 独立 PyQt5 工具共用的样式与图标资源 |
 

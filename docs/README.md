@@ -18,6 +18,7 @@
 | 工具点 / 工具轴标定 | [TCP 标定](../scripts/tools/tcp_calibration/README.md) |
 | D405 预览与眼在手上标定 | [手眼标定](../scripts/tools/handeye_calibration/README.md) |
 | D405 深度与 PnP 精度验证 | [D405 深度精度验证](../scripts/tools/d405_depth_accuracy/README.md) |
+| 茉莉花识别、跟踪与二维观测回放 | [茉莉花视觉工具](../scripts/tools/jasmine_edge_kit/README.md) |
 
 ## 环境、架构与参考
 

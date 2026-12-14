@@ -36,6 +36,7 @@ PiPER-L 机械臂控制项目，基于 AgileX 官方 ROS 2、MoveIt 2 和 `pyAgx
 | 工具点与工具轴标定 | [TCP 标定](scripts/tools/tcp_calibration/README.md) | 离线复算 / 现场采样 |
 | D405 预览与眼在手上标定 | [手眼标定](scripts/tools/handeye_calibration/README.md) | 仅采样，不自动移动机械臂 |
 | D405 深度与 PnP 精度验证 | [D405 深度精度验证](scripts/tools/d405_depth_accuracy/README.md) | 只读图像、深度与位姿 |
+| 茉莉花识别与目标跟踪 | [YOLO26s、BoT-SORT 与 SAM2](scripts/tools/jasmine_edge_kit/README.md) | 离线或只读相机，输出二维观测 |
 
 ## 环境与核心文档
 

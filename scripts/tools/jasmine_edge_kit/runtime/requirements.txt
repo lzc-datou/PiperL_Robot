@@ -1,0 +1,3 @@
+# Install a platform-compatible PyTorch and torchvision pair first.
+ultralytics==8.4.153
+lap==0.5.12

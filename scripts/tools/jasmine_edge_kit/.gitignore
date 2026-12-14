@@ -1,0 +1,12 @@
+# Keep local models, recordings and predictions out of source control.
+*.pt
+!/models/best.pt
+*.onnx
+*.engine
+*.bag
+*.mp4
+*.jsonl
+/samples/
+/checks/
+/outputs/
+/.venv*/

@@ -1,0 +1,27 @@
+{
+  "detection": {
+    "imgsz": 960,
+    "rect": true,
+    "batch": 1,
+    "half": false,
+    "conf": 0.1,
+    "max_det": 300,
+    "iou": 0.7,
+    "extra_class_agnostic_dedup": 0.7
+  },
+  "tracker": {
+    "track_high_thresh": 0.25,
+    "track_low_thresh": 0.1,
+    "new_track_thresh": 0.25,
+    "track_buffer": 30,
+    "match_thresh": 0.8,
+    "fuse_score": true,
+    "gmc_method": "sparseOptFlow",
+    "proximity_thresh": 0.5,
+    "appearance_thresh": 0.8,
+    "with_reid": false,
+    "model": "auto",
+    "frame_rate": 30
+  },
+  "report_confidence": 0.25
+}

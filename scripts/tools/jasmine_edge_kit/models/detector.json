@@ -1,0 +1,13 @@
+{
+  "path": "models/best.pt",
+  "sha256": "6ab85506f27dc59fc6c300cc1a384c2704e046fa7786d994519d2c2424efe7e0",
+  "training_run": "detect_s960",
+  "model": "YOLO26s",
+  "imgsz": 960,
+  "classes": [
+    "bud_mature",
+    "bud_immature",
+    "flower_opened"
+  ],
+  "validation_loaded_checkpoint_sha256": "6ab85506f27dc59fc6c300cc1a384c2704e046fa7786d994519d2c2424efe7e0"
+}
