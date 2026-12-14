@@ -45,8 +45,8 @@ v188 起力矩字段由 8 位加 CRC 改为 12 位无 CRC。核对 L 型时注�
 
 - [面板说明](../scripts/tools/control_panel/README.md) · [模式帧](../scripts/tools/control_panel/core.py#L12) · [使能](../scripts/tools/control_panel/backend.py#L230) · [恢复](../scripts/tools/control_panel/recovery.py) · [回零参数](../scripts/tools/control_panel/mit_home.py#L22) · [SocketCAN 编码](../scripts/tools/control_panel/mit_home.py#L82) · [本地日志](../outputs/control_panel/mit_home/)
 - 默认回零为 MoveJ。[MIT 单次回零](../scripts/tools/control_panel/mit_home.py#L305)发送一帧模式和六帧零位目标，kp=3、kd=0.15、速度和前馈力矩参考为零，随后监测反馈。没有上位机轨迹限速。
-- [六轴独立 MIT 伺服回零](../scripts/tools/control_panel/mit_home.py#L413)按 100 Hz 根据逐轴反馈更新，不预规划轨迹。启动、运动及停稳阶段均不执行面板软件关节限位，kp=10、kd=0.8。默认各轴参考上限依次为 18、19.5、18、22.5、22.5、22.5 °/s，最大约 0.393 rad/s。[跟随误差处理](../scripts/tools/control_panel/mit_home.py#L445)比较实际角与上次参考。
-- [积分力矩补偿](../scripts/tools/control_panel/mit_home.py#L64)仅供[离线仿真](../tests/test_control_panel_integral.py)，实机入口仍使用零前馈。
+- [六轴独立 MIT 伺服回零](../scripts/tools/control_panel/mit_home.py#L413)按 100 Hz 根据逐轴反馈更新，不预规划轨迹。启动、运动及停稳阶段均不执行面板软件关节限位，kp=10、kd=0.8。默认各轴参考上限依次为 18、19.5、18、22.5、22.5、22.5 °/s，最大约 0.393 rad/s。[跟随误差处理](../scripts/tools/control_panel/mit_home.py#L447)比较实际角与上次参考。
+- [积分力矩补偿](../scripts/tools/control_panel/mit_home.py#L64)可用 `--home-mode trajectory --mit-integral` 显式启用。完成前撤除补偿并复核停稳，见[离线仿真](../tests/test_control_panel_integral.py)。
 - [视觉伺服说明](../scripts/task/visual_servo/README.md) · [任务配置](../scripts/task/visual_servo/config/control_common.yaml) · [位置反馈与前馈](../scripts/task/visual_servo/exposure_control.py#L163) · [关节速度计算](../scripts/task/visual_servo/velocity.py#L122) · [驱动写入](../scripts/task/servo_tracking/velocity_driver.py#L123) · [逐轴 SDK 调用](../scripts/task/common/piper_l.py#L33)
 - 官方 ROS 节点可对照[百分比设置](../piperl_ws/src/agx_arm_ros/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py#L262)及[MIT 消息转发](../piperl_ws/src/agx_arm_ros/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py#L1089)。面板直接使用 SocketCAN。
 - [厂家性能参数确认单](../scripts/task/visual_servo/VENDOR_PARAMETERS.md)记录了其他待核对的动态性能问题。
