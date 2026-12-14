@@ -1,4 +1,5 @@
 """Independently receive global images and local D405 RGB-D exposures."""
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import json
 import time
@@ -53,18 +54,18 @@ class LatestDetection:
         self.color_info = msg
 
     def poll(self):
+        result = None
         if self.future is not None and self.future.done():
             future, self.future = self.future, None
             try:
                 result = future.result()
             except (ValueError, cv2.error) as exc:
                 self.reason = str(exc)
-            else:
-                if self.source_ok:
-                    self.on_result(*result)
         if self.latest is not None and self.future is None:
             packet, self.latest = self.latest, None
             self.future = self.worker.submit(self.process, *packet)
+        if result is not None and self.source_ok:
+            self.on_result(*result)
 
     def close(self):
         self.worker.shutdown(wait=False, cancel_futures=True)
@@ -73,7 +74,8 @@ class LatestDetection:
 class GlobalCamera(LatestDetection):
     def __init__(self, node, config, on_result):
         self.options = options = config['global_camera']
-        self.pending_image = self.depth = None
+        self.pending_images = deque(maxlen=12)
+        self.depth = None
         super().__init__(node, config, on_result, 'aruco_global')
         self.reason = '等候全局相机图像与内参'
         node.create_subscription(Image, options['image_topic'], self.on_image, qos_profile_sensor_data)
@@ -82,22 +84,26 @@ class GlobalCamera(LatestDetection):
             node.create_subscription(Image, options['aligned_depth_topic'], self.on_depth, qos_profile_sensor_data)
 
     def on_image(self, image):
-        waiting_since = self.pending_image[1] if self.pending_image is not None else time.monotonic()
-        self.pending_image = image, waiting_since
+        self.pending_images.append((image, time.monotonic()))
 
     def on_depth(self, image):
         self.depth = image
 
     def poll(self):
-        if self.pending_image is not None and self.color_info is not None:
-            image, received = self.pending_image
+        if self.pending_images and self.color_info is not None:
             slop = self.config['rgbd_slop_s']
             depth = self.depth
-            paired = (depth is not None and abs(stamp_ns(image)-stamp_ns(depth)) <= slop*1e9
-                      and depth.header.frame_id == image.header.frame_id
-                      and (depth.width, depth.height) == (image.width, image.height))
-            if paired or not self.options['aligned_depth_topic'] or time.monotonic()-received >= slop:
-                self.pending_image = None
+            now = time.monotonic()
+            # Prefer the newest usable exposure and preserve later frames still awaiting depth.
+            for index in reversed(range(len(self.pending_images))):
+                image, received = self.pending_images[index]
+                paired = (depth is not None and abs(stamp_ns(image)-stamp_ns(depth)) <= slop*1e9
+                          and depth.header.frame_id == image.header.frame_id
+                          and (depth.width, depth.height) == (image.width, image.height))
+                if self.options['aligned_depth_topic'] and not paired and now-received < slop:
+                    continue
+                for _ in range(index+1):
+                    self.pending_images.popleft()
                 try:
                     info = self.color_info
                     if image.header.frame_id != self.options['frame_id'] or info.header.frame_id != image.header.frame_id:
@@ -113,6 +119,7 @@ class GlobalCamera(LatestDetection):
                     self.received, self.reason = time.monotonic(), ''
                 except ValueError as exc:
                     self.reason = str(exc)
+                break
         super().poll()
 
     def process(self, image, camera, stamp, depth):
@@ -122,15 +129,35 @@ class GlobalCamera(LatestDetection):
                 array = depth_array(depth.data, depth.height, depth.width, depth.step,
                                     depth.encoding, depth.is_bigendian, self.options['depth_scale_m'])
             except ValueError:
-                pass  # Optional depth can drop out while RGB PnP remains available.
+                raise ValueError('全局对齐深度无效')
         return stamp, *self.detector.coarse(gray_image(image), camera, stamp, array)
 
 
 class RealSense(LatestDetection):
-    def __init__(self, node, config, on_result):
+    def __init__(self, node, config, on_result, on_coarse=None, need_coarse=lambda: True):
         from realsense2_camera_msgs.msg import Extrinsics, Metadata
         from scripts.tools.handeye_calibration.chessboard import CaptureClock
-        super().__init__(node, config, on_result, 'aruco_local')
+        self.on_coarse = on_coarse
+        self.need_coarse = need_coarse
+        self.color_count = self.depth_count = self.meta_count = 0
+        self.paired = self.overwritten = self.completed = 0
+        self.last_report = time.monotonic()
+
+        def deliver(stamp, local, coarse):
+            if coarse is not None:
+                on_coarse(stamp, *coarse)
+            self.completed += 1
+            now = time.monotonic()
+            if now-self.last_report >= 1.:
+                node.event('rgbd_pipeline', color=self.color_count, depth=self.depth_count, metadata=self.meta_count,
+                           pairs=self.paired, overwritten=self.overwritten,
+                           completed=self.completed, window_s=now-self.last_report)
+                self.color_count = self.depth_count = self.meta_count = 0
+                self.paired = self.overwritten = self.completed = 0
+                self.last_report = now
+            on_result(stamp, *local)
+
+        super().__init__(node, config, deliver, 'aruco_local')
         self.capture_clock = CaptureClock()
         self.depth_info = self.extrinsic = None
         self.reason = '等候 D405 彩色、深度与元数据'
@@ -139,6 +166,8 @@ class RealSense(LatestDetection):
         self.topics = [base+'/color/image_raw', base+'/depth/image_rect_raw', base+'/color/metadata']
         color = message_filters.Subscriber(node, Image, self.topics[0], qos_profile=qos_profile_sensor_data)
         depth = message_filters.Subscriber(node, Image, self.topics[1], qos_profile=qos_profile_sensor_data)
+        color.registerCallback(self.count_color)
+        depth.registerCallback(self.count_depth)
         self.sync = message_filters.ApproximateTimeSynchronizer([color, depth], 6, config['rgbd_slop_s'])
         self.sync.registerCallback(self.pair)
         node.create_subscription(Metadata, self.topics[2], self.on_metadata, qos_profile_sensor_data)
@@ -177,12 +206,20 @@ class RealSense(LatestDetection):
             self.extrinsic = None
             self.reason = str(exc)
 
+    def count_color(self, _):
+        self.color_count += 1
+
+    def count_depth(self, _):
+        self.depth_count += 1
+
     def pair(self, color, depth):
+        self.paired += 1
         key = stamp_ns(color)
         self.pairs[key] = color, depth
         self.collect(key)
 
     def on_metadata(self, msg):
+        self.meta_count += 1
         key = stamp_ns(msg)
         self.metadata[key] = msg
         self.collect(key)
@@ -208,8 +245,9 @@ class RealSense(LatestDetection):
                 if now-exposure > self.config['vision_timeout_s']*1e9:
                     raise ValueError('D405 曝光已过期')
                 self.color_model = camera_model(self.color_info)
+                self.overwritten += int(self.latest is not None)
                 self.latest = (color, depth, self.color_model, camera_model(self.depth_info),
-                               self.extrinsic, exposure*1e-9)
+                               self.extrinsic, exposure*1e-9, self.need_coarse())
                 self.received = time.monotonic()
                 self.reason = ''
             except (KeyError, ValueError, TypeError) as exc:
@@ -218,8 +256,13 @@ class RealSense(LatestDetection):
             while len(pending) > 12:
                 pending.pop(next(iter(pending)))
 
-    def process(self, color, depth, camera, depth_camera, extrinsic, stamp):
+    def process(self, color, depth, camera, depth_camera, extrinsic, stamp, enable_coarse=True):
         depth_m = depth_array(depth.data, depth.height, depth.width, depth.step,
                               depth.encoding, depth.is_bigendian, self.config['depth_scale_m'])
-        return stamp, *self.detector.detect(gray_image(color), depth_m, camera, depth_camera, extrinsic, stamp)
-
+        gray = gray_image(color)
+        corners = self.detector.detect_corners(gray)
+        local = self.detector.detect(gray, depth_m, camera, depth_camera, extrinsic, stamp, corners=corners)
+        coarse = (self.detector.coarse(gray, camera, stamp, corners=corners,
+                                      measured_boards={board.id: board for board in local[0]})
+                  if self.on_coarse and enable_coarse else None)
+        return stamp, local, coarse

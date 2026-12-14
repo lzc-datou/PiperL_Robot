@@ -32,6 +32,9 @@ class Frame:
     estimates: dict[str, Estimate]
     pixels: np.ndarray | None = None
     pose_gap_ms: float | None = None
+    pose_valid: bool = False
+    feedback_pose: np.ndarray | None = None
+    camera_reference_mm: np.ndarray | None = None
 
 
 def transform_points(transform, points):
@@ -307,6 +310,7 @@ def local_median(z, distances, max_iqr_mm):
 
 def local_plane_z(uv_rel, z, max_iqr_mm, min_m, max_m):
     """Fit a robust local plane z(du, dv) = z0 + a*du + b*dv around the corner (0, 0)."""
+    failure = 'local_depth_missing'
     for radius in (5.5, 8.5):
         mask = np.max(np.abs(uv_rel), axis=1) <= radius
         if np.count_nonzero(mask) < 5:
@@ -316,7 +320,8 @@ def local_plane_z(uv_rel, z, max_iqr_mm, min_m, max_m):
         q1, q3 = np.percentile(sub_z, [25, 75])
         spread = q3 - q1
         if spread * 1000 > max_iqr_mm and len(sub_z) < 8:
-            return None, 'local_depth_spread'
+            failure = 'local_depth_spread'
+            continue
         med = float(np.median(sub_z))
         kept = (sub_z >= q1 - 1.5 * spread) & (sub_z <= q3 + 1.5 * spread)
         if np.count_nonzero(kept) < 5:
@@ -341,8 +346,8 @@ def local_plane_z(uv_rel, z, max_iqr_mm, min_m, max_m):
                     return z0, 'ok'
         if spread * 1000 <= max_iqr_mm:
             return float(np.median(kz)), 'ok'
-        return None, 'local_depth_spread'
-    return None, 'local_depth_missing'
+        failure = 'local_depth_spread'
+    return None, failure
 
 
 def local_corners(cv, pixels, rays, color, crop, depth_rays, extrinsic, settings,
@@ -385,6 +390,23 @@ def local_corners(cv, pixels, rays, color, crop, depth_rays, extrinsic, settings
     return Estimate(status, corners if count else None, {'depth_valid_corners': count}, cells, states)
 
 
+def marker_depth_mask(crop, region_rays, extrinsic, rays, lo, hi):
+    """Test depth samples against the four sides of the colour-camera marker frustum."""
+    z = crop.ravel()
+    valid = np.isfinite(z) & (z >= lo) & (z <= hi)
+    rotation, translation = extrinsic[:3, :3], extrinsic[:3, 3]
+    # A colour-space point is R @ (depth_ray * z) + t. Evaluate the
+    # inward half-spaces there without allocating a full projected point cloud.
+    normals = np.cross(rays, np.roll(rays, -1, axis=0))
+    normals *= np.sign(normals @ rays.mean(axis=0))[:, None]
+    with np.errstate(invalid='ignore'):
+        for normal in normals:
+            slope = np.einsum('ij,j->i', region_rays, normal @ rotation)
+            valid &= slope * z + normal @ translation >= 0
+        valid &= np.einsum('ij,j->i', region_rays, rotation[2]) * z + translation[2] > 0
+    return valid.reshape(crop.shape)
+
+
 def estimate_image(cv, pixels, color, depth, raw, scale, extrinsic, grid, settings, rng, method,
                    history=None, stamp=0, pose=None):
     rays = unit_rays(cv, pixels, color)
@@ -417,8 +439,8 @@ def estimate_image(cv, pixels, color, depth, raw, scale, extrinsic, grid, settin
         lo, hi = settings['min_mm'] / 1000, settings['max_mm'] / 1000
         if (method != 'raw_pixel' and history is not None
                 and settings.get('temporal_frames', 1) > 1):
-            valid = np.isfinite(crop) & (crop >= lo) & (crop <= hi)
-            if valid.sum() >= 20 and pose is not None:
+            valid = marker_depth_mask(crop, region_rays, extrinsic, rays, lo, hi) if pose is not None else None
+            if valid is not None and valid.sum() >= 20:
                 masked = np.where(valid, crop, np.nan)
                 frames = history.update(stamp, pose, pixels, masked, (x, y), settings['temporal_frames'])
                 if len(frames) >= 2:

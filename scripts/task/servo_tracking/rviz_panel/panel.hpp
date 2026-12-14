@@ -7,6 +7,7 @@
 #include <std_srvs/srv/trigger.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 #include <piper_servo_tracking/srv/select_visual_target.hpp>
+#include <piper_servo_tracking/msg/sim_tracking_result.hpp>
 #include <QLabel>
 #include <QPushButton>
 #include <QSlider>
@@ -38,12 +39,14 @@ private:
   rclcpp::Node::SharedPtr node_;
   rclcpp::executors::SingleThreadedExecutor executor_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr status_;
+  rclcpp::Subscription<msg::SimTrackingResult>::SharedPtr display_result_;
+  msg::SimTrackingResult::ConstSharedPtr display_frame_;
   rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr heartbeat_, speed_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr workspace_;
   std::map<std::string,rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr> clients_;
   rclcpp::Client<std_srvs::srv::SetBool>::SharedPtr mode_client_;
   rclcpp::Client<piper_servo_tracking::srv::SelectVisualTarget>::SharedPtr visual_client_;
-  QLabel *mode_, *state_, *position_error_, *orientation_error_, *reach_, *posture_, *speed_label_, *speed_limits_;
+  QLabel *mode_, *state_, *position_error_, *orientation_error_, *roll_error_, *reach_, *posture_, *speed_label_, *speed_limits_;
   QLabel *flow_hint_;
   QPlainTextEdit *state_detail_;
   QPushButton *start_, *stop_, *reset_, *home_, *plan_, *execute_;
@@ -57,7 +60,7 @@ private:
   QCheckBox *show_;
   QTimer timer_;
   QElapsedTimer received_;
-  bool visual_mode_=false;
+  bool visual_mode_=false, paired_display_=false;
   bool visual_has_selection_=false, visual_selectable_=false, aruco_=false, visual_switching_=false;
   int visual_id_=-1;
   bool board_visit_=false, preview_=false;

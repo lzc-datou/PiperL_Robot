@@ -9,6 +9,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 from .cartesian_control import CartesianController, load_control_config, validate_control_config
 
+
 JOINTS = [f'joint{i}' for i in range(1, 7)]
 # PiPER-L user manual V1.1 (January 2025), section 1.2, maximum joint speeds:
 # J1/J3 180, J2 195, J4/J5/J6 225 degrees/s. These are hardware ceilings,
@@ -17,6 +18,7 @@ JOINTS = [f'joint{i}' for i in range(1, 7)]
 HARDWARE_JOINT_SPEED_LIMITS = np.deg2rad([180., 195., 180., 225., 225., 225.])
 HARDWARE_JOINT_SPEED_LIMITS.setflags(write=False)
 MAX_ZERO_FEEDBACK_TOLERANCE = math.radians(.1)
+MIT_ZERO_START_TOLERANCE = math.radians(1.)
 SERVO_MAX_EXPECTED_LATENCY_S = .08
 
 
@@ -29,14 +31,17 @@ def _zero_feedback_tolerance(value):
 
 def validate_arm_mode(values):
     # Official diagnostic OK also includes teach record/play/pause. Those are not Servo-ready.
+    # After exiting drag-teach via the physical button, PiPER-L latches teach_status=2
+    # (STOP_RECORDING) or 6 (TERMINATE_EXECUTION) even after returning to CAN mode (ctrl_mode=1, arm_status=0).
     try:
-        normal = int(values['arm_status']) == 0 and int(values['teach_status']) == 0
+        normal = int(values['arm_status']) == 0 and int(values['teach_status']) in (0, 2, 6)
         control = int(values['ctrl_mode']) in (0, 1)  # standby or CAN command mode
     except (KeyError, ValueError, TypeError):
         raise ValueError('机械臂控制模式反馈无效')
     if not normal or not control:
         raise ValueError(f"机械臂模式未就绪：ctrl_mode={values['ctrl_mode']}（允许 0/1），"
-                         f"arm_status={values['arm_status']}、teach_status={values['teach_status']}（均需为 0）")
+                         f"arm_status={values['arm_status']}（需为 0）、"
+                         f"teach_status={values['teach_status']}（允许 0/2/6）")
 
 
 def vector(values, size):
@@ -91,7 +96,7 @@ def tracking_twist(target, actual, config, scale):
     return CartesianController(settings).update(target, actual, now=0., target_time=0., speed_scale=scale)
 
 
-def damped_joint_velocity(q, twist, model, config, scale=1.):
+def damped_joint_velocity(q, twist, model, config, scale=1., *, normal_axis=None):
     """Map a base-frame TCP twist to bounded joint velocities, without a trajectory.
 
     A fixed positive damping regularizes even a rank-deficient Jacobian; no
@@ -112,6 +117,18 @@ def damped_joint_velocity(q, twist, model, config, scale=1.):
     if jacobian.shape != (6, 6) or not np.all(np.isfinite(jacobian)):
         raise ValueError('雅可比矩阵必须为 6×6 有限数值')
     weighted_jacobian, weighted_twist = weights[:, None] * jacobian, weights * twist
+    if normal_axis is not None:
+        # Normal alignment constrains two angular degrees of freedom. Retain
+        # a small roll penalty so the wrist can use redundancy without drift
+        # being preferable to a solution with identical translation and tilt.
+        axis = vector(normal_axis, 3)
+        length = np.linalg.norm(axis)
+        if length < 1e-12:
+            raise ValueError('法向轴长度为零')
+        axis = axis / length
+        angular_weight = np.eye(3)-.85*np.outer(axis, axis)
+        weighted_jacobian[3:] = angular_weight @ weighted_jacobian[3:]
+        weighted_twist[3:] = angular_weight @ weighted_twist[3:]
     if not np.all(np.isfinite(weighted_jacobian)) or not np.all(np.isfinite(weighted_twist)):
         raise ValueError('阻尼逆解输入超出有限数值范围')
     try:
@@ -131,6 +148,58 @@ def damped_joint_velocity(q, twist, model, config, scale=1.):
     return velocity / max(1., ratio)
 
 
+def braking_limited_velocity(velocity, jacobian, goal, actual, config):
+    """Bound speed along the requested direction by remaining TCP travel.
+
+    Parameterize the local path by its fastest joint (rad). A speed u needs
+    u*T + u²/(2*A) travel to stop including a reaction and filter interval.
+    """
+    speed = float(np.max(abs(velocity)))
+    if speed < 1e-12:
+        return velocity
+    direction = jacobian @ (velocity/speed)
+    error = np.concatenate(pose_error(goal, actual))
+    weight = config['dls_rotation_weight']
+    direction[3:] *= weight
+    error[3:] *= weight
+    norm2 = float(direction @ direction)
+    if norm2 < 1e-16:
+        return np.zeros(6)
+    distance = max(0., float(direction @ error)/norm2)
+    acceleration = config['joint_acceleration']
+    delay = 1./config['rate'] + acceleration/config['control']['joint_jerk_limit']
+    cap = 2.*distance/(np.sqrt(delay*delay+2.*distance/acceleration)+delay)
+    return velocity*min(1., cap/speed)
+
+
+def moving_reference_velocity(command, reference, jacobian, goal, actual, config, scale, *, predicted_goal):
+    """Only exempt target-matching motion while its stopping travel is short."""
+    control = config['control']
+    acceleration = config['joint_acceleration']
+    stop_time = (1./config['rate'] + acceleration/control['joint_jerk_limit'] +
+                 np.max(abs(reference))/(2.*acceleration))
+    twist = jacobian @ reference
+    travel_ratio = stop_time*max(np.linalg.norm(twist[:3])/control['linear_braking_distance'],
+                                 np.linalg.norm(twist[3:])/control['angular_braking_distance'])
+    # Blend back to absolute braking between one and two travel budgets.
+    fraction = np.clip(2.-travel_ratio, 0., 1.)
+    fraction = fraction*fraction*(3.-2.*fraction)
+    # A damping or Cartesian rate limit may already request less speed
+    # along this direction. Braking must never restore that removed speed.
+    norm2 = float(reference @ reference)
+    if norm2 > 1e-16:
+        reference = reference*np.clip((command @ reference)/norm2, 0., 1.)
+    velocity = reference+braking_limited_velocity(command-reference, jacobian, predicted_goal, actual, config)
+    if fraction < 1.:
+        absolute = braking_limited_velocity(command, jacobian, goal, actual, config)
+        velocity = fraction*velocity+(1.-fraction)*absolute
+    twist = jacobian @ velocity
+    ratio = max(1., np.max(abs(velocity)/joint_speed_limits(config, scale)),
+                np.linalg.norm(twist[:3])/(scale*control['linear_speed']),
+                np.linalg.norm(twist[3:])/(scale*control['angular_speed']))
+    return velocity/ratio
+
+
 def _dls_parameters(config):
     values = []
     for key, default in (('dls_damping', .02), ('dls_rotation_weight', .25)):
@@ -146,6 +215,7 @@ class RobotModel:
     """URDF FK for the configured base→TCP chain; workspace is position-only."""
     def __init__(self, urdf, base='base_link', tip='tcp_link', *, tip_offset=None):
         root = ET.fromstring(urdf)
+        self.mit_zero_start_until = np.zeros(2)  # J2 and J3, independently
         self.link_names = [link.get('name') for link in root.findall('link')]
         by_child = {j.find('child').get('link'): j for j in root.findall('joint')}
         chain, link = [], tip
@@ -213,6 +283,17 @@ class RobotModel:
         """Describe hard-bound violations without changing the measured joints."""
         return self._bound_violations(vector(q, 6), self.lower, self.upper)
 
+    def observe_mit_zero_start(self, q, state, now):
+        # Arm only from a stationary-task state near factory zero. Starting the
+        # clock once prevents later crossings of zero from renewing the window.
+        for index, angle in enumerate(q[1:3]):
+            if abs(angle) > MIT_ZERO_START_TOLERANCE or state in ('fault', 'holding', 'paused'):
+                self.mit_zero_start_until[index] = 0.
+            elif state == 'idle':
+                self.mit_zero_start_until[index] = math.inf
+            elif state == 'running' and self.mit_zero_start_until[index] == math.inf:
+                self.mit_zero_start_until[index] = now + .5
+
     def check_feedback(self, q, zero_tolerance=0.):
         """Accept only narrow J2/J3 zero-edge feedback error, preserving raw q.
 
@@ -221,13 +302,17 @@ class RobotModel:
         """
         q = vector(q, 6)
         tolerance = _zero_feedback_tolerance(zero_tolerance)
+        now = time.monotonic()
         blocked = []
         for violation in self.joint_bound_violations(q):
             lower_zero = (violation['joint'] == 'joint2' and violation['side'] == 'lower' and
                           math.isclose(violation['lower'], 0., abs_tol=1e-9))
             upper_zero = (violation['joint'] == 'joint3' and violation['side'] == 'upper' and
                           math.isclose(violation['upper'], 0., abs_tol=1e-9))
-            if not ((lower_zero or upper_zero) and violation['delta'] <= tolerance):
+            allowance = tolerance
+            if tolerance and (lower_zero or upper_zero) and now < self.mit_zero_start_until[0 if lower_zero else 1]:
+                allowance = MIT_ZERO_START_TOLERANCE
+            if not ((lower_zero or upper_zero) and violation['delta'] <= allowance):
                 blocked.append(violation)
         if blocked:
             self._raise_bounds(blocked)
@@ -397,8 +482,12 @@ class FreshJoints:
         wall = time.time() if wall is None else wall
         if self.error:
             raise ValueError(self.error)
-        if self.q is None or now-self.received > timeout or not -.1 <= wall-self.stamp <= timeout:
-            raise ValueError('关节反馈缺失或超时')
+        if self.q is None:
+            raise ValueError('关节反馈缺失或超时，尚未收到有效关节角')
+        elapsed, age = now-self.received, wall-self.stamp
+        if elapsed > timeout or not -.1 <= age <= timeout:
+            raise ValueError(f'关节反馈缺失或超时，接收间隔={elapsed*1000:.1f}ms，'
+                             f'源时间年龄={age*1000:.1f}ms，时限={timeout*1000:.1f}ms')
         return self.q.copy()
 
 
@@ -423,8 +512,14 @@ def validate_trajectory(msg, actual, model, config, now):
         t = point.time_from_start.sec + point.time_from_start.nanosec * 1e-9
         if not 0 <= t <= config['trajectory_horizon'] or t <= previous_t:
             raise ValueError('Servo 轨迹时间无效')
-        if point.velocities and np.any(np.abs(vector(point.velocities, 6)) > knot_limits):
-            raise ValueError('关节速度越限')
+        if point.velocities:
+            speed = np.abs(vector(point.velocities, 6))
+            if np.any(speed > knot_limits):
+                i = int(np.argmax(speed/knot_limits))
+                raise ValueError(f'关节速度越限 J{i+1}：{speed[i]:.4f} rad/s，上限 {knot_limits[i]:.4f}')
+        accelerations = getattr(point, 'accelerations', None)
+        if accelerations:
+            vector(accelerations, 6)
         if previous is not None:
             speeds = np.abs(q-previous)/(t-previous_t)
             if np.any(speeds > segment_limits):

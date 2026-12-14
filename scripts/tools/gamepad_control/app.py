@@ -6,6 +6,7 @@ from pathlib import Path
 from PyQt5 import QtCore, QtGui, QtWidgets
 from scripts.task.servo_tracking.jog_increment import ANGULAR_STEPS, LINEAR_STEPS
 from scripts.tools.ui.theme import StatusIndicator, action_icon, apply_theme
+from scripts.tools.ui.components import NumericReading, SelectorPicker, action_button
 from .gamepad_widget import DiagnosticTable, GamepadWidget, MappingCard, ModeButton, SessionStatus
 from .core import CARTESIAN_AXES, CONTROL_MODE_LABELS, CONTROL_MODES, REFERENCE_FRAMES, SELECTABLE_AXES, stop_confirmed_for_generation
 from .settings import load_tool_config
@@ -21,55 +22,14 @@ HOME_STATES=('HOME_ARMING','HOME_PLANNING','HOMING')
 TCP_ACTION_ROLE = QtCore.Qt.UserRole + 1
 
 
-class NumericReading(QtWidgets.QLabel):
-    """Fit signed telemetry to the tile without jumping as values change."""
-    def __init__(self, name, widest):
-        super().__init__('—', objectName='reading')
-        self.setAccessibleName(name + ' 反馈')
-        self.setAlignment(QtCore.Qt.AlignCenter)
-        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Expanding)
-        font = QtGui.QFont('DejaVu Sans Mono')
-        font.setPixelSize(42)
-        self.reference_width = QtGui.QFontMetricsF(font).horizontalAdvance(widest)
-        self.reading_size = None
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        width = self.contentsRect().width()
-        size = max(12, min(72, int(42 * width / self.reference_width), int(self.contentsRect().height() * .75)))
-        if size != self.reading_size:
-            self.reading_size = size
-            self.setStyleSheet(f'font-size: {size}px;')
-
-
-class SelectorPicker(QtWidgets.QComboBox):
-    def __init__(self, standard_text):
-        super().__init__()
-        self.standard_text = standard_text
-        self.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
-
-    def sizeHint(self):
-        option = QtWidgets.QStyleOptionComboBox()
-        self.initStyleOption(option)
-        option.rect.setWidth(512)
-        style = self.style()
-        field = style.subControlRect(style.CC_ComboBox, option, style.SC_ComboBoxEditField, self)
-        hint = super().sizeHint()
-        hint.setWidth(option.fontMetrics.horizontalAdvance(self.standard_text) + 512 - field.width() + 8)
-        return hint
-
-    def minimumSizeHint(self):
-        return self.sizeHint()
-
-    def paintEvent(self, event):
-        painter = QtWidgets.QStylePainter(self)
-        option = QtWidgets.QStyleOptionComboBox()
-        self.initStyleOption(option)
-        style = self.style()
-        label = style.subControlRect(style.CC_ComboBox, option, style.SC_ComboBoxEditField, self)
-        option.currentText = option.fontMetrics.elidedText(option.currentText, QtCore.Qt.ElideRight, label.width())
-        painter.drawComplexControl(style.CC_ComboBox, option)
-        painter.drawControl(style.CE_ComboBoxLabel, option)
+def status_ready(bridge):
+    if not bridge:
+        return True
+    now = time.monotonic()
+    stamp = getattr(bridge, 'status_received', 0.)
+    guard = getattr(bridge, 'guard_received', 0.)
+    return bool(stamp and guard and 0 <= now-stamp <= .35 and
+                0 <= now-guard <= .35 and stamp > getattr(bridge, 'selection_ack', 0.))
 
 
 class GamepadWindow(WindowScale, QtWidgets.QWidget):
@@ -206,12 +166,12 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
         self.details_panel.hide()
         body.addWidget(self.details_panel)
 
-        self.status_area = SessionStatus()
+        self.status_area = SessionStatus('手柄控制 · 状态详情')
         self.status = self.status_area.title
         self.hint = self.status_area.hint
         self.controls = self._build_session_strip()
         root.addWidget(self.controls)
-        self.stop = QtWidgets.QPushButton('停止 · B', objectName='stop')
+        self.stop = action_button('停止 · B', 'stop')
         self.stop.setMinimumHeight(60)
         self.stop.setIcon(action_icon('stop'))
         self.stop.setIconSize(QtCore.QSize(25, 25))
@@ -408,9 +368,9 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
         layout.addLayout(speed_row, 4)
         actions = QtWidgets.QHBoxLayout()
         actions.addWidget(self.status_area, 1)
-        self.start = QtWidgets.QPushButton('开始控制', objectName='primary')
+        self.start = action_button('开始控制', 'primary')
         self.end = QtWidgets.QPushButton('结束控制')
-        self.recover = QtWidgets.QPushButton('恢复控制', objectName='primary')
+        self.recover = action_button('恢复控制', 'primary')
         for button, callback in ((self.start, self._start), (self.end, self._end),
                                  (self.recover, self._recover)):
             button.setFixedWidth(124)
@@ -431,7 +391,7 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
             button.setFixedWidth(max(124, button.sizeHint().width()))
         self.mapping.key.setFixedHeight(self.mapping.key.sizeHint().height() + 4)
         self.diag.verticalHeader().setDefaultSectionSize(max(32, self.diag.fontMetrics().height() + 6))
-        self.diag.setColumnWidth(0, max(144, self.diag.fontMetrics().horizontalAdvance('TCP 预测偏差（mm）') + 12))
+        self.diag.setColumnWidth(0, max(144, max(self.diag.fontMetrics().horizontalAdvance(name) for name in self.diag.cells) + 12))
         self.pad.setFixedHeight(round(220 * max(1, self._body_size / 19)))
         self.workspace.setDirection(column if width < 900 else row)
         self.details_layout.setDirection(column if width < 760 else row)
@@ -480,6 +440,17 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
                            '输入错误': getattr(self.input_adapter, 'error', None)})
         elif self.bridge:
             status, guard = self.bridge.status, self.bridge.guard
+            if not status_ready(self.bridge):
+                status, guard = {}, {}
+            plan = status.get('jog_planner') or {}
+            if (isinstance(plan, dict) and plan.get('limiting_axis') in range(1, 7)
+                    and all(isinstance(plan.get(k), (int, float)) and isfinite(plan[k])
+                            for k in ('room_deg', 'time_to_margin_s', 'relief_rad_s'))):
+                values.update({'预测受限轴': f"J{plan['limiting_axis']} · {plan['room_deg']:.2f}°",
+                               '姿态策略':{'strict':'严格', 'tool_axis':'保持工具轴', 'position':'位置优先'}.get(plan.get('policy')),
+                               '预计剩余（mm）':plan.get('distance_to_margin_mm'),
+                               '预计到余量（秒）':round(plan['time_to_margin_s'],3),
+                               '辅助速度（rad/s）':round(plan['relief_rad_s'],5)})
             age = status.get('input_age_s')
             progress = status.get('home_hold_progress')
             joints = (status.get('feedback') or {}).get('joints_rad')
@@ -639,7 +610,7 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
         return (self.mode in ('sim', 'real') and self.close_requested_at is None and
                 self.control_mode == 'single_axis' and status.get('state') in ('WAITING', 'ARMED') and
                 bool(status.get('selection_ready')) and not self.selection_request_pending and
-                time.monotonic() - getattr(self.bridge, 'status_received', 0.) < .35 and
+                status_ready(self.bridge) and
                 self._fresh_feedback(status.get('feedback')) and self._input_released(neutral=True))
 
     def _open_points(self):
@@ -682,9 +653,10 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
     def _capture_workpoint(self):
         status = self.bridge.status if self.bridge else {}
         feedback = status.get('feedback') or {}
-        if (not status.get('selection_ready') or not self._fresh_feedback(feedback) or
+        if (self.close_requested_at is not None or status.get('state') not in ('WAITING', 'ARMED') or
+                not status.get('active_tcp') or not status.get('selection_ready') or not self._fresh_feedback(feedback) or
                 not self._input_released(neutral=True) or not self.bridge or
-                time.monotonic()-getattr(self.bridge, 'status_received', 0.) > .35 or not feedback.get('xyz_m')):
+                not status_ready(self.bridge) or self.selection_request_pending or not feedback.get('xyz_m')):
             raise ValueError('需要新鲜反馈。请先停稳、松开 LB 并回中。')
         return status['active_tcp'], feedback['xyz_m']
 
@@ -851,7 +823,8 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
         if not self.bridge: return True
         frame=self.bridge.input
         return bool(frame and frame.get('connected',True) and
-                    time.monotonic()-frame.get('received_at',0.)<=self.config['input_timeout_s'])
+                    frame.get('generation') is not None and self.bridge.status.get('generation') == frame['generation'] and
+                    0 <= time.monotonic()-frame.get('received_at',0.)<=self.config['input_timeout_s'])
 
     def _input_released(self,neutral=False):
         if not self.bridge: return True
@@ -896,18 +869,21 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
         status=self.bridge.status if self.bridge else {}
         state=status.get('state',self.state)
         return_pending = status.get('calibration_return', {}).get('state') in ('waiting', 'moving')
+        ready = (status_ready(self.bridge) and not self.selection_request_pending and
+                 (not self.bridge or self._fresh_feedback(status.get('feedback'))))
         self.start.setVisible(state=='WAITING')
         self.recover.setVisible(state in ('LOCKED','STOP_UNKNOWN'))
         self.end.setVisible(state not in ('WAITING','LOCKED','STOP_UNKNOWN'))
-        self.start.setEnabled(state=='WAITING' and not return_pending and
+        self.start.setEnabled(ready and state=='WAITING' and not return_pending and
                               (not self.bridge or (status.get('servo_switched') is True and self._input_connected())))
         self.end.setText('结束控制')
         self.end.setEnabled(state in ('ARMED','ACTIVE','PREPARING','STOPPING','STOP_UNKNOWN')+HOME_STATES)
         stopped = (self.mode == 'demo' and self.bridge is None) or bool(status.get('stop_confirmed'))
-        self.recover.setEnabled(state in ('LOCKED','STOP_UNKNOWN') and stopped and self._input_released(neutral=True))
-        self.record_point.setEnabled(bool(self.teach_ready()))
-        self.speed.setEnabled(not return_pending and state in ('WAITING','ARMED') and self._input_released())
-        choose=(state in ('WAITING','ARMED') and self._input_released(neutral=True) and
+        self.recover.setEnabled(ready and state in ('LOCKED','STOP_UNKNOWN') and stopped and self._input_released(neutral=True)
+                                and (not self.bridge or status.get('servo_switched') is True))
+        self.record_point.setEnabled(ready and bool(self.teach_ready()))
+        self.speed.setEnabled(ready and not return_pending and state in ('WAITING','ARMED') and self._input_released())
+        choose=(ready and state in ('WAITING','ARMED') and self._input_released(neutral=True) and
                 (not self.bridge or bool(status.get('selection_ready'))) and not self.selection_request_pending)
         selection_buttons = (*self.mode_buttons.values(), *self.joint_buttons, *self.cartesian_axis_buttons)
         for button in selection_buttons:
@@ -923,7 +899,7 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
         create_index = self.tcp_picker.findData('create', TCP_ACTION_ROLE)
         if create_index >= 0:
             self.tcp_picker.model().item(create_index).setEnabled(
-                state in ('WAITING', 'ARMED') and not self.selection_request_pending)
+                ready and state in ('WAITING', 'ARMED'))
         self.stop.setEnabled(state!='WAITING' or bool(self.bridge))
         if self.close_requested_at is not None:
             for widget in (self.start,self.end,self.recover,self.speed): widget.setEnabled(False)
@@ -1012,6 +988,8 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
             joint = status.get('joint_limit_direction', 0)
             title = f'J{abs(joint)} {"正向" if joint > 0 else "负向"}受限' if joint else '方向受限'
             tone, hint = 'warning', '可直接反向退回。'
+        elif state=='ACTIVE' and status.get('cartesian_constraint') == '等待已发轨迹':
+            title, hint = '等待已发轨迹', '已发位移覆盖当前请求，平移和转动将同步恢复。'
         elif state=='ACTIVE' and status.get('cartesian_direction_blocked'):
             title, tone, hint = '笛卡尔方向受限', 'warning', '可直接改推可行方向。'
             if status.get('cartesian_constraint'):
@@ -1076,7 +1054,7 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
                 self.fallback_requests.clear()
                 self.fallback_active = False
                 self.real_fallback_sent = False
-            self._render_feedback(status)
+            self._render_feedback(status if status_ready(self.bridge) else {})
             frame=self.bridge.input
             if self._input_connected():
                 diagnostic_frame = frame
@@ -1095,8 +1073,9 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
                 if not self.close_stop_requested:
                     future=self._request('shutdown')
                     self.close_stop_requested=future is not None
-                stop_confirmed=stop_confirmed_for_generation(
-                    guard, self.close_stop_generation_required)
+                stop_confirmed = (self.bridge.guard_received and
+                                  0 <= time.monotonic()-self.bridge.guard_received <= .35 and
+                                  stop_confirmed_for_generation(guard, self.close_stop_generation_required))
                 if stop_confirmed:
                     self.allow_close=True; self.close()
                 elif time.monotonic()-self.close_requested_at > 8.:
@@ -1105,6 +1084,8 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
             elif guard_lost:
                 self._set_status('控制连接中断', 'danger', '已请求停止，等待真实反馈确认停稳。'
                                  if self.real_fallback_sent else '正在请求停止，请检查机械臂状态。')
+            elif not status_ready(self.bridge):
+                self._set_status('等待状态确认', 'warning', '后台或 Guard 状态未更新，普通操作已暂停。')
             else:
                 self._render_control_status(status)
         elif self.mode=='input' and self.input_adapter:

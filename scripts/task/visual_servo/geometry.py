@@ -1,4 +1,5 @@
 """Eye-in-hand target geometry. Distances in metres, rotations in base_link."""
+from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
 import hashlib
@@ -8,11 +9,12 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 import yaml
 
+from .square_motion import SquareMotion, square_axis
 from scripts.tools.handeye_calibration.paths import result_directory
 from scripts.tools.handeye_calibration.quality import checked_transform
 
 DEFAULT = Path(__file__).with_name('config') / 'config.yaml'
-POSE_TOPIC = '/handeye/chessboard/pose'
+POSE_TOPIC = '/piper_servo/vision/depth_chessboard/pose'
 SIM_TOPIC = '/piper_servo/sim/chessboard/pose'
 SIM_FRAME = 'sim_camera_color_optical_frame'
 
@@ -31,10 +33,12 @@ def pose7(transform):
     return np.r_[transform[:3, 3], Rotation.from_matrix(transform[:3, :3]).as_quat()]
 
 
-def nearby_poses(target, actual, distance, position_tol, orientation_tol, *, boundary=None):
+def nearby_poses(target, actual, distance, position_tol, orientation_tol, *, boundary=None, fixed_rotation=False):
     """Candidate poses along the approach, shortened at a geometric boundary."""
     current_rotation = Rotation.from_quat(actual[3:])
     goal_rotation = Rotation.from_quat(target[3:])
+    if fixed_rotation:
+        current_rotation = goal_rotation
     displacement = target[:3]-actual[:3]
     correction = (goal_rotation*current_rotation.inv()).as_rotvec()
     angle = np.linalg.norm(correction)
@@ -85,9 +89,89 @@ def nearby_poses(target, actual, distance, position_tol, orientation_tol, *, bou
                 previous = shorter
 
 
+def uses_joint_qp(cfg):
+    """One control path, independent of how RGB-D observations arrive."""
+    return cfg.get('joint_solver') == 'unified' or cfg.get('sim_servo') == 'unified'
+
+
+def validate_control_mode(cfg, mode, predictive):
+    if (cfg.get('square_motion') or 'sim_replay' in cfg or 'sim_scenario' in cfg or cfg.get('depth_trend')) and mode != 'sim':
+        raise ValueError('sim_replay 仅允许纯仿真')
+    if cfg.get('joint_solver') == 'unified':
+        if mode not in ('sim', 'real') or not predictive:
+            raise ValueError('统一关节 QP 需要 sim 或 real 连续预测跟踪和 --velocity-servo --predictive')
+    elif (cfg.get('sim_servo') or cfg.get('dynamic_view')) and (mode != 'sim' or not predictive):
+        raise ValueError('实验配置只允许 --mode sim --velocity-servo --predictive')
+    if mode == 'real' and (cfg.get('sim_servo') or cfg.get('sim_local_rgbd') or
+                           cfg.get('sim_start_after_ready') or cfg.get('sim_camera_hz') or
+                           (uses_joint_qp(cfg) and cfg.get('sim_dynamic_board'))):
+        raise ValueError('实机禁止使用仿真输入配置')
+
+
 def settings(path=DEFAULT):
     path = Path(path).resolve()
     cfg = yaml.safe_load(path.read_text())
+    if cfg.pop('qp_common', False):
+        common = yaml.safe_load(Path(__file__).with_name('config').joinpath('control_common.yaml').read_text())
+        cfg = {**common, **cfg}
+    if 'sim_scenario' in cfg:
+        from .sim_trajectory import scenario_name
+        scenario_name(cfg)
+    if 'sim_replay' in cfg:
+        from .sim_replay import validate
+        validate(cfg['sim_replay'])
+        if (cfg.get('sim_servo') != 'unified' or not cfg.get('sim_local_rgbd')
+                or cfg.get('sim_camera_hz') != 30 or not cfg.get('tcp_file')):
+            raise ValueError('sim_replay 需要 30 Hz 进程内图像、统一 QP 和标定 TCP')
+    if cfg.setdefault('tracking_mode', 'normal_align') not in ('normal_align', 'center_only'):
+        raise ValueError('tracking_mode 须为 center_only 或 normal_align')
+    for flag in ('square_motion', 'depth_trend', 'sim_local_rgbd', 'sim_dynamic_board', 'sim_start_after_ready', 'dynamic_view', 'periodic_fit', 'motion_normal_fit', 'limit_pursuit', 'adaptive_timing',
+                 'roll_relief', 'workpoint_feedforward', 'aruco_refine_normal', 'center_alpha_beta'):
+        if type(cfg.get(flag, False)) is not bool:
+            raise ValueError(f'{flag} 必须为布尔值')
+    if cfg.get('square_motion') and not (cfg.get('depth_trend') and cfg.get('sim_servo') == 'unified' and cfg.get('sim_local_rgbd')):
+        raise ValueError('square_motion 仅用于带深度趋势估计的本地图像仿真')
+    if 'sim_camera_hz' in cfg and (not cfg.get('sim_local_rgbd') or type(cfg['sim_camera_hz']) is not int
+                                   or cfg['sim_camera_hz'] not in (25, 30)):
+        raise ValueError('sim_camera_hz 仅支持进程内模拟图像的 25 或 30 Hz')
+    if cfg.get('sim_local_rgbd') and cfg.get('sim_servo') != 'unified':
+        raise ValueError('进程内图像检测只支持统一关节求解的纯仿真')
+    if 'tracking_response_s' in cfg:
+        delay = cfg['tracking_response_s']
+        if ((cfg.get('joint_solver') != 'unified' and 'sim_replay' not in cfg) or isinstance(delay, bool)
+                or not isinstance(delay, (int, float)) or not 0. < delay <= .1):
+            raise ValueError('tracking_response_s 需要统一关节 QP 且范围为 (0, 0.1] 秒')
+    if 'joint_solver' in cfg:
+        if cfg['joint_solver'] != 'unified' or 'sim_servo' in cfg or 'sim_normal_gain' in cfg:
+            raise ValueError('joint_solver 仅支持 unified，不能混用仿真求解器选项')
+        if not cfg.get('roll_relief') or not cfg.get('dynamic_view'):
+            raise ValueError('统一关节 QP 配置需启用零空间避让及动态视野')
+    if uses_joint_qp(cfg):
+        key = 'normal_gain' if 'joint_solver' in cfg else 'sim_normal_gain'
+        gain = cfg.setdefault(key, 2.5)
+        if isinstance(gain, bool) or not isinstance(gain, (int, float)) or not 0. < gain <= 8.:
+            raise ValueError(f'{key} 必须大于 0 且不超过 8')
+    if cfg.get('sim_servo') not in (None, 'simplified', 'unified'):
+        raise ValueError('未知仿真控制选项')
+    if (cfg.get('sim_servo') or uses_joint_qp(cfg)) and (cfg['tracking_mode'] != 'normal_align' or
+                                not cfg.get('center_alpha_beta') or cfg.get('workpoint_feedforward')):
+        raise ValueError('实验控制需要法向跟踪和连续工作点')
+    if cfg.get('workpoint_feedforward') and cfg['tracking_mode'] != 'normal_align':
+        raise ValueError('工作点前馈要求 normal_align')
+    if cfg.get('aruco_refine_normal'):
+        raise ValueError('纯深度任务要求 aruco_refine_normal 为 false')
+    reserve = cfg.setdefault('j4_brake_reserve_deg', 2.)
+    if isinstance(reserve, bool) or not isinstance(reserve, (int, float)) or not np.isfinite(reserve) or reserve < 0.:
+        raise ValueError('j4_brake_reserve_deg 必须是非负有限数')
+    age_cap = cfg.setdefault('max_age_compensation_s', 0.)
+    if isinstance(age_cap, bool) or not isinstance(age_cap, (float,int)) or not 0 <= age_cap <= .15:
+        raise ValueError('max_age_compensation_s 必须在 0–0.15 秒范围内')
+    lead = cfg.get('motion_lead_s', 0.)
+    if isinstance(lead, bool) or not isinstance(lead, (int, float)) or not 0 <= lead <= .30:
+        raise ValueError('motion_lead_s 必须在 0–0.30 秒范围内')
+    delay = cfg.setdefault('linear_braking_delay_s', 0.)
+    if not np.isfinite(delay) or delay < 0.:
+        raise ValueError('linear_braking_delay_s 必须是非负有限数')
     cfg.setdefault('tracking_loss_timeout_s', 1.5)  # Existing task configurations.
     cfg.setdefault('brake_window_s', min(.10, cfg['tracking_loss_timeout_s']-cfg['max_age_s']))
     for key, value in dict(default_speed_scale=.5, stationary_position_m=.001, stationary_angle_deg=.35,
@@ -95,22 +179,23 @@ def settings(path=DEFAULT):
                            feedforward_gain=.85, feedforward_max_mps=.12, feedforward_deadband_mps=.006,
                            feedforward_position_band_m=.010,
                            view_margin_px=14., view_prediction_s=.20,
-                           center_filter_s=.05, linear_acceleration_mps2=.20, angular_acceleration_deg_s2=40.).items():
+                           normal_goal_rate_deg_s=18., normal_filter_s=.20, center_filter_s=.05, linear_acceleration_mps2=.20, angular_acceleration_deg_s2=40.).items():
         cfg.setdefault(key, value)
-    for key in ('distance_m', 'normal_tolerance_deg', 'linear_speed_mps', 'angular_speed_deg_s',
-                'max_age_s', 'max_feedback_gap_s', 'correction_target_deg',
-                'stationary_position_m', 'stationary_angle_deg', 'center_filter_s', 'frozen_progress_window_s',
+    for key in ('distance_m', 'linear_speed_mps', 'angular_speed_deg_s',
+                'max_age_s', 'max_feedback_gap_s',
+                'stationary_position_m', 'stationary_angle_deg', 'normal_filter_s', 'normal_goal_rate_deg_s', 'center_filter_s', 'frozen_progress_window_s',
                 'feedforward_filter_s', 'feedforward_max_mps', 'feedforward_deadband_mps', 'feedforward_position_band_m',
                 'view_margin_px', 'view_prediction_s',
                 'linear_acceleration_mps2', 'angular_acceleration_deg_s2'):
         if not np.isfinite(cfg[key]) or cfg[key] <= 0:
             raise ValueError(f'{key} 必须是正有限数')
+    mit_gain = cfg.get('mit_feedforward_gain', cfg['feedforward_gain'])
+    if isinstance(mit_gain, bool) or not isinstance(mit_gain, (int, float)) or not 0. <= mit_gain <= 1.:
+        raise ValueError('mit_feedforward_gain 必须在 0 至 1')
     if not 0. <= cfg['feedforward_gain'] <= 1. or cfg['feedforward_deadband_mps'] >= cfg['feedforward_max_mps']:
         raise ValueError('视觉前馈增益须在 0 至 1，死区须小于速度上限')
     if not 0 < cfg['brake_window_s'] <= min(.15, cfg['tracking_loss_timeout_s']-cfg['max_age_s']):
         raise ValueError('短时迟帧减速窗口应在失联超时以内且最多 0.15 秒')
-    if not cfg['correction_target_deg'] < cfg['normal_tolerance_deg'] < 90:
-        raise ValueError('纠偏目标角应小于容差且容差小于 90°')
     if not .1 <= cfg['default_speed_scale'] <= 1.:
         raise ValueError('默认速度比例须在面板范围 10% 至 100% 内')
     if not (cfg['max_feedback_gap_s'] <= cfg['max_age_s'] <= 1):
@@ -125,23 +210,58 @@ def settings(path=DEFAULT):
         raise ValueError('工作空间上下界无效')
     for key in ('board_config', 'servo_config'):
         cfg[key] = str((path.parent / cfg[key]).resolve())
+    if cfg.get('tcp_file'):
+        cfg['tcp_file'] = str((path.parent / Path(cfg['tcp_file']).expanduser()).resolve())
     board = yaml.safe_load(Path(cfg['board_config']).read_text())
     from scripts.tools.handeye_calibration.chessboard import board_settings
-    if board['target'] != 'chessboard':
-        raise ValueError('检测器须配置为棋盘格')
-    pattern, size = board_settings(board['chessboard'])
-    cfg.update(pattern=pattern, size=size, frame=board['camera_name']+'_color_optical_frame',
-               color_topic=f"/{board['camera_namespace']}/{board['camera_name']}/color",
+    if not isinstance(board, dict) or board.get('target') not in ('chessboard', 'aruco'):
+        raise ValueError('board_config.target 须为 chessboard 或 aruco')
+    # Older task files kept ArUco options inline and pointed to a hand-eye profile.
+    legacy = 'aruco' in cfg and 'aruco' not in board
+    if 'aruco' in cfg and 'aruco' in board:
+        raise ValueError('请只在 board_config 中设置 aruco')
+    cfg['target'] = 'chessboard' if legacy else board['target']
+    cfg['aruco'] = cfg.get('aruco', board.get('aruco', {}))
+    if not isinstance(cfg['aruco'], dict):
+        raise ValueError('aruco 须为配置映射')
+    if cfg['target'] == 'aruco' and not cfg['aruco'].get('dictionary'):
+        raise ValueError('请填写 board_config 中的 aruco.dictionary')
+    name = cfg.get('camera_name', board.get('camera_name', 'handeye_d405'))
+    namespace = cfg.get('camera_namespace', board.get('camera_namespace', 'handeye'))
+    pattern, size = board_settings(board.get('chessboard'))
+    cfg.update(pattern=pattern, size=size, frame=name+'_color_optical_frame',
+               color_topic='/'+'/'.join(part for part in (namespace.strip('/'), name, 'color') if part),
                board=board['chessboard'])
     return cfg
 
 
-def calibration(cfg, directory, sim=False):
-    if sim:
+def tcp_transform(offset):
+    offset = np.asarray(offset, dtype=float)
+    if offset.shape != (6,) or not np.isfinite(offset).all():
+        raise ValueError('TCP 偏移需要六个有限数值')
+    return matrix(np.r_[offset[:3], Rotation.from_euler('xyz', offset[3:]).as_quat()])
+
+
+def validate_real_predictive(cfg, effector, tcp_file):
+    """Requirements shared by the public entry and the resolved launch graph."""
+    validate_control_mode(cfg, 'real', True)
+    if effector != 'd405_connector' or not tcp_file:
+        raise ValueError('预测实机跟踪需要 --effector-type d405_connector 和连接件的 --tcp-file')
+    if (cfg['tracking_mode'] != 'normal_align' or not cfg.get('roll_relief')
+            or not cfg.get('center_alpha_beta') or cfg.get('workpoint_feedforward')):
+        raise ValueError('预测实机跟踪需要联合位置与法向配置，请使用 config/combined_follow.yaml')
+    from scripts.tools.tcp_calibration.session import profile_from_file
+    if not any(profile_from_file(tcp_file)['position_m']):
+        raise ValueError('预测实机跟踪需要标定的连接件工作 TCP，不能使用法兰原点')
+
+
+def calibration(cfg, directory, sim=False, *, work_offset=(0.,)*6):
+    work = tcp_transform(work_offset)
+    if sim and not directory:
         t = np.eye(4)
         t[:3, :3] = Rotation.from_euler('y', 18, degrees=True).as_matrix()
         t[:3, 3] = [-.06, -.02, .035]
-        return t, SIM_FRAME, {'source': 'sim fixture', 'matrix': t.tolist()}
+        return np.linalg.solve(work, t), SIM_FRAME, {'source': 'sim fixture', 'matrix': t.tolist()}
     if not directory:
         raise ValueError('请选择当前 TCP 与相机支架对应的 --handeye-dir')
     path = result_directory(directory)
@@ -151,7 +271,10 @@ def calibration(cfg, directory, sim=False):
     if any(metadata.get(k) != v for k, v in expected.items()):
         raise ValueError('手眼标定模式、坐标系或变换方向不匹配')
     raw = (path / 'T_end_camera.json').read_bytes()
-    return checked_transform(json.loads(raw)), cfg['frame'], dict(
+    calibrated_tcp = tcp_transform(metadata.get('tcp_offset', [0.]*6))
+    work_camera = np.linalg.solve(work, calibrated_tcp @ checked_transform(json.loads(raw)))
+    return work_camera, SIM_FRAME if sim else cfg['frame'], dict(work_tcp_T_camera=work_camera.tolist(),
+        calibration_tcp_offset=metadata.get('tcp_offset', [0.]*6),
         directory=str(path), sha256=hashlib.sha256(raw).hexdigest(), frame=cfg['frame'])
 
 
@@ -162,6 +285,12 @@ class CameraTarget:
     direction: np.ndarray | None = None
     two_sided: bool = False
     corners: np.ndarray | None = None
+
+    def transformed(self, transform):
+        rotation, offset = transform[:3, :3], transform[:3, 3]
+        return replace(self, center=rotation @ self.center + offset,
+                       direction=None if self.direction is None else rotation @ self.direction,
+                       corners=None if self.corners is None else self.corners @ rotation.T + offset)
 
     def __post_init__(self):
         center = np.array(self.center, dtype=float, copy=True)
@@ -200,6 +329,8 @@ class Goal:
     switched: bool
     viewing_cos: float | None
     corners: np.ndarray | None = None
+    workpoint_velocity: np.ndarray | None = None
+    angular_velocity: np.ndarray | None = None
 
 
 def smooth_center(raw, previous_center, dt, tau):
@@ -209,6 +340,92 @@ def smooth_center(raw, previous_center, dt, tau):
     pose = raw.pose.copy()
     pose[:3] += center-raw.center
     return replace(raw, center=center, pose=pose)
+
+
+def approved_step_jump(previous, target, elapsed, cfg):
+    """Compare full visual reference poses from the exposures associated with IK approvals."""
+    dt = float(np.clip(elapsed, 0., cfg['max_age_s']))
+    dp = np.linalg.norm(target[:3]-previous[:3])
+    angle = np.rad2deg((Rotation.from_quat(target[3:])*Rotation.from_quat(previous[3:]).inv()).magnitude())
+    linear_limit = cfg['stationary_position_m'] + dt*(
+        cfg['linear_speed_mps'] + cfg['distance_m']*np.deg2rad(cfg['normal_goal_rate_deg_s']))
+    angle_limit = cfg['stationary_angle_deg'] + dt*cfg['normal_goal_rate_deg_s']
+    if dp > linear_limit or angle > angle_limit:
+        return (f'完整视觉工作点变化超限，停止跟踪：位移 {dp*1000:.1f} mm'
+                f'（上限 {linear_limit*1000:.1f} mm），转角 {angle:.1f}°'
+                f'（上限 {angle_limit:.1f}°），观测间隔 {elapsed*1000:.1f} ms')
+    return ''
+
+
+class TargetContinuity:
+    """Track one target across Guard transitions using exposure time in base_link."""
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.reset()
+
+    def reset(self):
+        self.goal = self.pending = self.last_center = None
+        self.stamp = self.pending_stamp = 0.
+        self.normal_stamp = None
+
+    def update(self, candidate, stamp):
+        cfg = self.cfg
+        dt = stamp-self.stamp
+        if self.goal is not None and 0 < dt <= cfg['tracking_loss_timeout_s']:
+            # Only fresh, consistent measurements can confirm a large displacement.
+            step = min(dt, cfg['center_filter_s'])
+            allowance = 3*cfg['stationary_position_m'] + cfg['linear_speed_mps']*step
+            if np.linalg.norm(candidate.center-self.last_center) > allowance:
+                confirmed = (self.pending is not None and 0 < stamp-self.pending_stamp <= cfg['max_age_s']
+                             and np.linalg.norm(candidate.center-self.pending) <= allowance)
+                if not confirmed:
+                    self.pending, self.pending_stamp = candidate.center.copy(), stamp
+                    return None
+            if cfg.get('workpoint_feedforward') or uses_joint_qp(cfg):
+                # Rate limits use exposure time, not a fraction of a filter time
+                # constant. The jump check above still bounds a late observation.
+                step = min(dt, .12)
+            center = smooth_center(candidate, self.goal.center, step, cfg['center_filter_s']).center
+            delta = center-self.goal.center
+            center = self.goal.center + delta*min(1., cfg['linear_speed_mps']*step/max(np.linalg.norm(delta), 1e-12))
+            old = Rotation.from_quat(self.goal.pose[3:])
+            turn = (Rotation.from_quat(candidate.pose[3:])*old.inv()).as_rotvec()
+            rate = cfg['normal_goal_rate_deg_s']
+            if cfg.get('workpoint_feedforward') and candidate.angular_velocity is not None:
+                rate = min(rate, max(36., 1.4*np.rad2deg(np.linalg.norm(candidate.angular_velocity))))
+            cap = np.deg2rad(min(cfg['angular_speed_deg_s'], rate))*step
+            rotation = Rotation.from_rotvec(turn*min(1., cap/max(np.linalg.norm(turn), 1e-12)))*old
+            offset = rotation.as_matrix()[:, 2]*cfg['distance_m']
+            if cfg.get('center_alpha_beta') and cfg['tracking_mode'] == 'normal_align':
+                # Limit the standoff displacement as the trusted surface normal changes.
+                previous = self.goal.center-self.goal.pose[:3]
+                if candidate.normal is not None:
+                    offset = cfg['distance_m']*candidate.normal
+                elif self.normal_stamp is not None and 0 <= stamp-self.normal_stamp <= cfg['max_age_s']:
+                    rotation = old
+                    offset = previous
+                delta_offset = offset-previous
+                max_step = cfg['distance_m']*cap
+                offset = previous+delta_offset*min(1., max_step/max(np.linalg.norm(delta_offset), 1e-12))
+                offset *= cfg['distance_m']/max(np.linalg.norm(offset), 1e-12)
+                if uses_joint_qp(cfg) and candidate.normal is not None:
+                    # Match the orientation to the very same standoff arc.
+                    # Changes of camera roll consume none of the tilt budget.
+                    axis = old.as_matrix()[:, 2]
+                    direction = offset/cfg['distance_m']
+                    swing = np.cross(axis, direction)
+                    length = np.linalg.norm(swing)
+                    fraction = np.arctan2(length, axis @ direction)/max(length, 1e-12)
+                    rotation = Rotation.from_rotvec(fraction*swing)*old
+            pose = np.r_[center-offset, rotation.as_quat()]
+            result = replace(candidate, center=center, pose=pose)
+        else:
+            result = candidate
+        if candidate.normal is not None:
+            self.normal_stamp = stamp
+        self.last_center, self.pending = candidate.center.copy(), None
+        self.goal, self.stamp = result, stamp
+        return result
 
 
 def stabilize_goal(raw, previous, cfg):
@@ -253,13 +470,16 @@ class TargetGeometry:
             normal = sign * (bc[:3, :3] @ target.direction)
             axis = np.cross(be[:3, 2], normal)
             angle = float(np.rad2deg(np.arctan2(np.linalg.norm(axis), np.dot(be[:3, 2], normal))))
-        correcting = angle is not None and angle > self.cfg['normal_tolerance_deg'] + 1e-10
+        correcting = normal is not None
         switched = self.correcting is not None and self.correcting != correcting
         if correcting:
-            if np.linalg.norm(axis) < 1e-8:
-                raise ValueError(f'工具轴与法线夹角 {angle:.2f}°，纠偏方向不确定')
-            delta = np.deg2rad(angle-self.cfg['correction_target_deg'])
-            rotation = Rotation.from_rotvec(axis * delta / np.linalg.norm(axis)).as_matrix() @ be[:3, :3]
+            # The shortest rotation aligns tool Z without commanding board roll.
+            rotation = be[:3, :3]
+            axis_norm = np.linalg.norm(axis)
+            if axis_norm > 1e-8:
+                rotation = Rotation.from_rotvec(axis*np.deg2rad(angle)/axis_norm).as_matrix() @ rotation
+            elif angle > 90.:
+                raise ValueError('工具轴与法线反向，纠偏方向不确定')
             self.held_rotation = None
         else:
             if self.held_rotation is None:
@@ -269,6 +489,259 @@ class TargetGeometry:
         pose = np.r_[center - rotation[:, 2] * self.cfg['distance_m'], Rotation.from_matrix(rotation).as_quat()]
         corners = None if target.corners is None else target.corners @ bc[:3, :3].T + bc[:3, 3]
         return Goal(pose, center, center_c, normal, angle, correcting, switched, viewing_cos, corners)
+
+
+def forecast_vector(times, values, filtered, horizon, limit, acceleration_limit, *, current=None):
+    """Fit a short local trend. Use curvature only when resolved above observation scatter."""
+    if len(times) < 4:
+        return filtered, np.zeros(3)
+    t = np.asarray(times)-times[-1]
+    span = -t[0]
+    if span < .10 or np.max(np.diff(t)) > .15:
+        return filtered, np.zeros(3)
+    values = np.asarray(values)
+    dt = t-t.mean()
+    slope = dt @ (values-values.mean(axis=0)) / (dt @ dt)
+    intercept = values.mean(axis=0)-t.mean()*slope
+    residual = values-intercept-t[:, None]*slope
+    noise = np.median(np.linalg.norm(residual, axis=1))
+    acceleration = np.zeros(3)
+    if len(t) >= 6 and span >= .18:
+        # Remove the constant and linear components before estimating curvature.
+        square = .5*dt**2
+        square_slope = square @ dt / (dt @ dt)
+        basis = square-square.mean()-square_slope*dt
+        fitted = basis @ residual / (basis @ basis)
+        scatter = np.median(np.linalg.norm(residual-basis[:, None]*fitted, axis=1))
+        curvature = np.ptp(basis)*np.linalg.norm(fitted)
+        weight = np.clip(1.-3*scatter/(np.sqrt(len(t))*max(curvature, 1e-12)), 0., 1.)
+        acceleration = fitted*weight*min(1., acceleration_limit/max(np.linalg.norm(fitted), 1e-12))
+        intercept += (.5*t.mean()**2-square.mean()+square_slope*t.mean())*acceleration
+        slope -= (t.mean()+square_slope)*acceleration
+        noise = np.median(np.linalg.norm(residual-basis[:, None]*acceleration, axis=1))
+    travel = np.linalg.norm(slope)*span + .5*np.linalg.norm(acceleration)*span**2
+    confidence = np.clip(1.-3*noise/max(travel, 1e-12), 0., 1.)
+    # For a confirmed moving normal, bound extrapolation from its current
+    # measurement. The low-pass baseline still governs low-confidence motion.
+    origin = filtered if current is None else current
+    delta = intercept + horizon*slope + .5*horizon**2*acceleration - origin
+    projected = origin + delta*min(1., limit/max(np.linalg.norm(delta), 1e-12))
+    prediction = filtered + confidence*(projected-filtered)
+    return prediction, confidence*(slope+horizon*acceleration)
+
+
+class DepthTargetGeometry:
+    """Estimate board direction at exposure time in the stationary base frame."""
+    def __init__(self, cfg, end_camera):
+        self.raw = TargetGeometry(cfg, end_camera)
+        self.tracking = TargetGeometry(cfg, end_camera)
+        self.reset()
+
+    @property
+    def ec(self):
+        return self.raw.ec
+
+    @property
+    def sign(self):
+        return self.raw.sign
+
+    def reset(self):
+        self.raw.reset()
+        self.tracking.reset()
+        self.square = SquareMotion() if self.raw.cfg.get('square_motion') else None
+        self.square_resolved = False
+        self.trend = DepthTrend() if self.raw.cfg.get('depth_trend') else None
+        self.motion_samples = deque(maxlen=16)
+        self.normal_motion = deque(maxlen=16)
+        self.pending_normals = deque(maxlen=3)
+        self.last_motion_normal = None
+        self.samples = deque(maxlen=5)
+        self.normal = None
+        self.last_stamp = None
+
+    def accept_motion_normal(self, stamp, normal):
+        """Confirm a discontinuity on three coherent exposures before using its velocity."""
+        if not self.normal_motion or not 0 < stamp-self.normal_motion[-1][0] <= self.raw.cfg['max_age_s']:
+            self.normal_motion.clear()
+            self.pending_normals.clear()
+        if self.normal_motion:
+            previous_stamp, previous = self.normal_motion[-1]
+            # Permit continuous hand tilt well above the tool's angular speed.
+            cone = np.deg2rad(5.+120.*(stamp-previous_stamp))
+            if normal @ previous < np.cos(cone):
+                if self.pending_normals:
+                    last_stamp, last = self.pending_normals[-1]
+                    if stamp-last_stamp > .1 or normal @ last < np.cos(np.deg2rad(8.)):
+                        self.pending_normals.clear()
+                self.pending_normals.append((stamp, normal))
+                if len(self.pending_normals) < 3:
+                    return False
+                self.normal_motion.clear()
+                self.samples.clear()
+                self.normal = None
+        self.pending_normals.clear()
+        self.normal_motion.append((stamp, normal))
+        while stamp-self.normal_motion[0][0] > .48:
+            self.normal_motion.popleft()
+        return True
+
+    def moving_normal(self):
+        """Estimate direction at exposure only for consistent, resolved depth motion."""
+        fast = uses_joint_qp(self.raw.cfg)
+        if len(self.normal_motion) < (4 if fast else 6):
+            return self.normal
+        times, normals = zip(*list(self.normal_motion)[-10:])
+        t = np.asarray(times)-times[-1]
+        # One late/missing pair used to freeze the tilt for ten *subsequent*
+        # exposures. Use the actual irregular timestamps only for a coherent
+        # local arc. A long break still clears history in accept_motion_normal.
+        gap = np.max(np.diff(t)) > .10
+        if -t[0] < (.09 if fast else .15) or (gap and not fast):
+            return self.normal
+        points = np.asarray(normals)
+        design = np.column_stack((np.ones(len(t)), t, .5*t*t))
+        coefficients = np.linalg.lstsq(design, points, rcond=None)[0]
+        fitted = design @ coefficients
+        noise = np.max(np.linalg.norm(points-fitted, axis=1))
+        travel = np.linalg.norm(np.ptp(fitted, axis=0))
+        # Require movement over multiple frames, reject isolated endpoint spikes.
+        if fast:
+            # A fitted normal is useful in slow starts too. Trust only
+            # coherent movement across several exposures, not a depth spike.
+            recent = points[-4:]
+            change = np.diff(recent, axis=0)
+            coherent = np.count_nonzero(change @ (recent[-1]-recent[0]) > 0.) >= 2
+            if coherent and -t[-4] <= .32 and np.linalg.norm(recent[-1]-recent[0]) > np.deg2rad(.008):
+                local = np.linalg.lstsq(design[-4:], recent, rcond=None)[0]
+                scatter = np.max(np.linalg.norm(design[-4:] @ local-recent, axis=1))
+                if scatter < np.deg2rad(.012) and np.linalg.norm(local[1]) < np.deg2rad(35.):
+                    return local[0]/np.linalg.norm(local[0])
+        if gap and (noise > np.deg2rad(.06) or np.linalg.norm(coefficients[1]) > np.deg2rad(35.)):
+            return self.normal
+        threshold = max(np.deg2rad(.35), 5.*noise)
+        weight = np.clip(travel/threshold-1., 0., 1.)
+        estimate = self.normal+weight*(fitted[-1]-self.normal)
+        return estimate/np.linalg.norm(estimate)
+
+    def center_goal(self, be, target, rotation):
+        bc = be @ self.ec
+        center = bc[:3, :3] @ target.center + bc[:3, 3]
+        corners = None if target.corners is None else target.corners @ bc[:3, :3].T + bc[:3, 3]
+        pose = np.r_[center-self.raw.cfg['distance_m']*rotation[:, 2], Rotation.from_matrix(rotation).as_quat()]
+        return Goal(pose, center, target.center, None, None, False, False, None, corners)
+
+    def measure_pair(self, be, target, stamp):
+        raw = self.raw.measure(be, target)
+        max_age = self.raw.cfg['max_age_s']
+        if self.samples and (stamp <= self.samples[-1][0] or stamp-self.samples[-1][0] > max_age):
+            self.reset()
+            raw = self.raw.measure(be, target)
+        while self.samples and stamp-self.samples[0][0] > max_age:
+            self.samples.popleft()
+        direction = None
+        coupled = self.raw.cfg.get('workpoint_feedforward', False)
+        normal_ok = raw.normal is not None and (not (coupled or self.raw.cfg.get('center_alpha_beta')) or self.accept_motion_normal(stamp, raw.normal))
+        if normal_ok:
+            self.samples.append((stamp, raw.normal))
+            if len(self.samples) >= 3:
+                median = np.median([n for _, n in self.samples], axis=0)
+                length = np.linalg.norm(median)
+                if length > .5:
+                    estimate = median/length
+                    if self.normal is not None and stamp-self.last_stamp <= max_age:
+                        if self.raw.cfg.get('center_alpha_beta'):
+                            # A noisy depth plane can rotate the offset TCP about
+                            # an otherwise fixed centre. Compare the median to
+                            # the last trusted direction, in units of scatter.
+                            normals = np.array([n for _, n in self.samples])
+                            scatter = np.median(np.linalg.norm(normals-estimate, axis=1))
+                            band = max(np.deg2rad(self.raw.cfg['stationary_angle_deg']), 2.*scatter)
+                            if np.linalg.norm(estimate-self.normal) <= band:
+                                estimate = self.normal
+                        weight = -np.expm1(-(stamp-self.last_stamp)/self.raw.cfg['normal_filter_s'])
+                        estimate = self.normal + weight*(estimate-self.normal)
+                    length = np.linalg.norm(estimate)
+                    if length > .5:
+                        self.normal, self.last_stamp = estimate/length, stamp
+        resolved = None
+        self.square_resolved = False
+        if self.square is not None and self.trend is not None and not target.two_sided:
+            axis = square_axis(target.corners, target.direction)
+            if axis is not None:
+                normal_ok = True
+                axis = (be @ self.ec)[:3, :3] @ axis
+                estimate = self.square.update(stamp, raw.center, axis)
+                self.normal_motion.clear()
+                self.normal_motion.append((stamp, axis))
+                self.normal, self.last_stamp = axis, stamp
+                if estimate is not None:
+                    p, v, a, n, w, alpha = estimate
+                    self.square_resolved = True
+                    self.trend.rates = p, v, a, w, alpha
+                    self.trend.last = stamp, p, v, n, w
+                    self.trend.confidence = float(np.linalg.norm(v) > .008 or np.linalg.norm(w) > .045)
+                    self.normal = resolved = n
+        if self.trend is not None and resolved is None:
+            if normal_ok:
+                resolved = self.trend.update(stamp, raw)
+            elif raw.normal is None:
+                self.trend = DepthTrend()
+            else:
+                # An isolated rejected plane contributes no velocity. Keep the
+                # last valid samples until the normal gap check expires.
+                self.trend.rates = None
+        if raw.normal is not None and self.normal is not None and stamp-self.last_stamp <= max_age:
+            normal = self.normal
+            if normal_ok and self.raw.cfg.get('motion_normal_fit') and not coupled:
+                # Keep the low-pass state aligned on return to stationary
+                # tracking instead of jumping back to a delayed estimate.
+                self.normal = normal = self.moving_normal() if resolved is None else resolved
+            direction = (be @ self.ec)[:3, :3].T @ normal
+        # Keep the current centre and corners even while direction is unconfirmed.
+        center = target.center
+        lead = self.raw.cfg.get('motion_lead_s', 0.)
+        workpoint_velocity = angular_velocity = None
+        if (lead or coupled) and direction is not None:
+            if self.motion_samples and not 0 < stamp-self.motion_samples[-1][0] <= .15:
+                self.motion_samples.clear()
+            self.motion_samples.append((stamp, raw.center, raw.normal))
+            while self.motion_samples and stamp-self.motion_samples[0][0] > .48:
+                self.motion_samples.popleft()
+            times, centers, normals = zip(*self.motion_samples)
+            # Predictions are bounded corrections to this exposure. The resulting
+            # pose still needs the ordinary IK, workspace, Guard and freshness checks.
+            bc = be @ self.ec
+            predicted, center_rate = forecast_vector(times, centers, raw.center, lead, .018, .45)
+            center = bc[:3, :3].T @ (predicted-bc[:3, 3])
+            if coupled:
+                normal_times, normals = zip(*self.normal_motion)
+            else:
+                normal_times = times
+            if normal_ok:
+                origin = self.normal
+                if coupled and len(normals) >= 4:
+                    span = normal_times[-1]-normal_times[0]
+                    if span >= .15:
+                        speed = np.linalg.norm(normals[-1]-normals[0])/span
+                        blend = np.clip((speed-np.deg2rad(20.))/np.deg2rad(25.), 0., 1.)
+                        origin = self.normal + blend*(raw.normal-self.normal)
+                normal, normal_rate = forecast_vector(normal_times, normals, self.normal, lead, .16, 2.,
+                                                      current=origin)
+            else:
+                normal = self.normal.copy() if self.last_motion_normal is None else self.last_motion_normal.copy()
+                normal_rate = np.zeros(3)
+            normal /= np.linalg.norm(normal)
+            self.last_motion_normal = normal.copy()
+            direction = bc[:3, :3].T @ normal
+            if coupled:
+                angular_velocity = np.cross(normal, normal_rate)
+                tangent = np.cross(angular_velocity, normal)
+                workpoint_velocity = center_rate-self.raw.cfg['distance_m']*tangent
+        elif lead or coupled:
+            self.motion_samples.clear()
+        trusted = replace(target, center=center, direction=direction, two_sided=False)
+        goal = self.tracking.measure(be, trusted)
+        return raw, replace(goal, workpoint_velocity=workpoint_velocity, angular_velocity=angular_velocity)
 
 
 def workspace_reason(position, cfg, radius):
@@ -326,3 +799,276 @@ class WristReach:
         if length < self.inner:
             return '腕心小于几何可达半径，请向肩部外移'
         return ''
+
+
+def approach_locked_plane(previous, locked, dt, cfg):
+    """Approach the averaged lock with the same exposure-time arc as a live plane."""
+    if previous is None or not 0 < dt <= cfg['max_age_s']:
+        return locked
+    old = Rotation.from_quat(previous.pose[3:])
+    turn = (Rotation.from_quat(locked.pose[3:])*old.inv()).as_rotvec()
+    angle = np.linalg.norm(turn)
+    cap = np.deg2rad(min(cfg['normal_goal_rate_deg_s'], cfg['angular_speed_deg_s']))*dt
+    shift = locked.center-previous.center
+    distance = np.linalg.norm(shift)
+    step = cfg['linear_speed_mps']*dt
+    if angle <= cap and distance <= step:
+        return locked
+    rotation = Rotation.from_rotvec(turn*min(1., cap/max(angle, 1e-12)))*old
+    axis = rotation.as_matrix()[:, 2]
+    center = previous.center + shift*min(1., step/max(distance, 1e-12))
+    pose = np.r_[center-cfg['distance_m']*axis, rotation.as_quat()]
+    return replace(locked, pose=pose, center=center, normal=axis)
+
+
+class StillBoard:
+    """Coalesce real depth noise before differentiating the offset workpoint."""
+
+    def __init__(self, cfg):
+        self.distance = cfg['stationary_position_m']
+        self.angle = np.deg2rad(cfg['stationary_angle_deg'])
+        self.max_gap = min(.12, cfg['max_age_s'])
+        self.noisy = cfg.get('depth_trend', False)
+        self.standoff = cfg['distance_m'] if self.noisy else None
+        self.samples = deque(maxlen=13)
+        self.reset()
+
+    def reset(self):
+        self.samples.clear()
+        self.anchor = None
+        self.hold_scattered = False
+        self.axis_history = deque(maxlen=30)
+        self.lock_axes = []
+        self.tilt_votes = 0
+
+    def update(self, stamp, raw, goal):
+        if goal.switched or raw.normal is None or goal.normal is None:
+            self.reset()
+            return goal
+        if self.samples and not 0 < stamp-self.samples[-1][0] <= self.max_gap:
+            self.reset()
+        if self.noisy:
+            self.axis_history.append(raw.normal)
+        self.samples.append((stamp, raw.center, raw.normal, goal.normal))
+        if len(self.samples) < 13 or stamp-self.samples[0][0] < .30:
+            return goal
+        _, centers, normals, axes = zip(*self.samples)
+        centers, normals, axes = map(np.asarray, (centers, normals, axes))
+        norm = np.linalg.norm
+        # Filtered axes can still have a several-degree range with D405 noise.
+        # Only accept overlapping group estimates, testing raw tilt separately.
+        angle = self.angle
+        scattered = self.noisy and norm(np.std(normals, axis=0)) > 1.5*self.angle
+        if self.noisy and len(self.axis_history) >= 20:
+            # Resolve slow rotation independently of centre displacement.
+            history = np.asarray(self.axis_history)
+            changed = norm(history[-10:].mean(0)-history[:10].mean(0)) > .065
+            self.tilt_votes = min(3, self.tilt_votes+1) if changed else 0
+            if self.tilt_votes == 3:
+                self.reset()
+                return goal
+        if self.hold_scattered:
+            # A single noisy fit cannot unlock a stationary plane. Respond
+            # immediately to a large displacement, or to consistent drift
+            # against the original centre and tool axis (never a moving lock).
+            delta = centers[-2:]-self.center
+            if (norm(delta[-1]) > 2*self.distance
+                    or delta[0] @ delta[1] > self.distance**2
+                    or norm(centers[-9:].mean(0)-self.center) > .55*self.distance
+                    or norm(normals[-9:].mean(0)-self.normal) > 4*self.angle
+                    or norm(normals[-3:].mean(0)-self.normal) > 6*self.angle):
+                self.reset()
+                return goal
+            # A 13-frame lock can be stable but biased. Refine once after
+            # uninterrupted rest. Keep the original release tests above,
+            # so a slowly moving board cannot pull the lock along with it.
+            if len(self.lock_axes) < 60:
+                self.lock_axes.append(raw.normal.copy())
+                if len(self.lock_axes) == 60:
+                    axis = np.mean(self.lock_axes, axis=0)
+                    axis /= norm(axis)
+                    z = self.anchor.normal
+                    if np.cos(3*self.angle) < z @ axis and norm(z-axis)*self.standoff > .001:
+                        cross = np.cross(z, axis)
+                        delta = Rotation.from_rotvec(cross*np.arcsin(norm(cross))/norm(cross))
+                        rotation = delta*Rotation.from_quat(self.anchor.pose[3:])
+                        pose = np.r_[self.center-axis*self.standoff, rotation.as_quat()]
+                        self.anchor = replace(self.anchor, pose=pose, normal=axis)
+            return replace(goal, center=self.anchor.center, pose=self.anchor.pose, normal=self.anchor.normal)
+        if scattered:
+            angle *= 3.
+        if self.noisy:
+            # Even a quiet reversal has curvature. Reject a moving centre
+            # using disjoint means, well before it crosses the hold radius.
+            limit = .0016 if scattered else .00045
+            if norm(centers[-5:].mean(0)-centers[:5].mean(0)) > limit:
+                self.reset()
+                return goal
+        if self.anchor is None:
+            # Compare disjoint groups. A short reversal must not look like rest.
+            if (norm(np.ptp(centers, axis=0)) > 2.5*self.distance or
+                    norm(centers[-5:].mean(0)-centers[:5].mean(0)) > .6*self.distance or
+                    norm(np.ptp(axes, axis=0)) > angle or
+                    norm(normals[-5:].mean(0)-normals[:5].mean(0)) > (angle if scattered else 2*self.angle)):
+                return goal
+            self.anchor = goal
+            self.center = centers.mean(0)
+            self.normal = normals.mean(0)
+            if scattered:
+                if len(self.axis_history) >= 20:
+                    self.normal = np.mean(self.axis_history, axis=0)
+                # Use the same averaged plane for position and orientation.
+                axis = self.normal/norm(self.normal)
+                rotation = Rotation.from_quat(goal.pose[3:])
+                z = rotation.as_matrix()[:, 2]
+                cross = np.cross(z, axis)
+                if z @ axis < np.cos(angle):
+                    self.reset()
+                    return goal
+                delta = Rotation.from_rotvec(cross*np.arcsin(norm(cross))/max(norm(cross), 1e-12))
+                pose = np.r_[self.center-axis*self.standoff, (delta*rotation).as_quat()]
+                self.anchor = replace(goal, center=self.center, normal=axis, pose=pose)
+                self.hold_scattered = True
+                self.lock_axes = list(normals.copy())
+        # Reference the original lock, never a rolling mean that can follow drift.
+        delta = centers[-2:]-self.center
+        if (norm(delta[-1]) > 2*self.distance or
+                (delta[0] @ delta[1] > self.distance**2) or
+                norm(centers[-5:].mean(0)-self.center) > .65*self.distance or
+                norm(axes[-1]-self.anchor.normal) > angle or
+                norm(normals[-5:].mean(0)-self.normal) > 3*self.angle):
+            self.reset()
+            return goal
+        return replace(goal, center=self.anchor.center, pose=self.anchor.pose, normal=self.anchor.normal)
+
+
+class DepthTrend:
+    """Estimate only resolved motion in noisy depth; never extrapolate across gaps."""
+    def __init__(self):
+        self.samples = deque(maxlen=24)
+        self.rates = None
+        self.last = None
+        self.quiet_axis = None
+        self.confidence = 0.
+
+    def update(self, stamp, raw):
+        self.rates = None
+        if raw.normal is None:
+            self.samples.clear()
+            self.last = None
+            return None
+        if self.samples:
+            t, p, n = self.samples[-1]
+            if (not 0 < stamp-t <= .12 or np.linalg.norm(p-raw.center) > .025
+                    or n @ raw.normal < .94):
+                self.samples.clear()
+                self.last = None
+        if not self.samples:
+            self.quiet_axis = None
+            self.confidence = 0.
+            self.tilt_until = stamp
+            self.tilt_votes = 0
+            self.axis_count = 0
+        self.samples.append((stamp, raw.center, raw.normal))
+        while stamp-self.samples[0][0] > .66:
+            self.samples.popleft()
+        if len(self.samples) < 6 or stamp-self.samples[0][0] < .15:
+            return None
+        times, centers, normals = zip(*self.samples)
+        t = np.asarray(times)-stamp
+        n = np.asarray(normals)
+        # Second differences distinguish depth scatter from sustained tilt.
+        if np.median(np.linalg.norm(np.diff(n, n=2, axis=0), axis=1)) < np.deg2rad(1.):
+            return None
+        # Robust regularized normal fit. Speed and acceleration from a short
+        # polynomial on raw normals would amplify noise by 1/dt and 1/dt².
+        A = np.column_stack((np.ones_like(t), t))
+        coeff = np.linalg.lstsq(A, n, rcond=None)[0]
+        residual = np.linalg.norm(n-A@coeff, axis=1)
+        w = np.minimum(1., .08/np.maximum(residual, 1e-9))[:, None]
+        X = np.column_stack((A, .5*t*t))
+        normal, slope, bend = np.linalg.lstsq(np.vstack((w*X, [0., 0., .115])),
+            np.vstack((w*n, np.zeros(3))), rcond=None)[0]
+        normal /= np.linalg.norm(normal)
+        slope -= normal*(normal @ slope)
+        slope *= min(1., .45/max(1e-9, np.linalg.norm(slope)))
+        # Translation alone must not induce a tilt at the standoff. Test the
+        # direction independently of centre speed, in the fixed base frame.
+        mean = np.average(n, axis=0, weights=w[:, 0])
+        mean /= np.linalg.norm(mean)
+        # A normal difference at one frame can be far larger than a
+        # physical tilt. Confirm it using disjoint means, without ever
+        # differentiating a single noisy plane or reading trajectory data.
+        if self.quiet_axis is None:
+            self.quiet_axis = mean
+        count = min(9, len(n)//2)
+        recent = n[-count:].mean(0)
+        change = np.linalg.norm(recent-n[:count].mean(0))
+        drift = np.linalg.norm(recent-self.quiet_axis)
+        # Compare the displacement of the two centroids to the uncertainty
+        # of their difference. Keep the same position/velocity model through a turn.
+        sigma = max(.009, np.median(residual)/np.sqrt(count))
+        evidence = max(change, drift)
+        # Require persistence above the two-group noise floor. Once
+        # resolved, retain the motion model across short zero crossings.
+        significant = len(n) >= 12 and evidence > max(.037, 3.1*sigma)
+        self.tilt_votes = min(3, self.tilt_votes+1) if significant else 0
+        if self.tilt_votes >= 3:
+            self.tilt_until = stamp+.52
+        dt = t[-1]-t[-2]
+        strength = float(stamp < self.tilt_until)
+        self.confidence += (strength-self.confidence)*(-np.expm1(-dt/(.045 if strength else .14)))
+        weight = self.confidence
+        quiet = weight < .025
+        if quiet:
+            # Average only during the unresolved state. Do not drag the
+            # stationary estimate after a resolved turn.
+            if not self.axis_count:
+                self.axis_count = len(n)
+            else:
+                self.axis_count = min(60, self.axis_count+1)
+                self.quiet_axis += (n[-1]-self.quiet_axis)/self.axis_count
+        else:
+            self.axis_count = 0
+            self.quiet_axis = mean.copy()
+        self.quiet_axis /= np.linalg.norm(self.quiet_axis)
+        normal = self.quiet_axis + weight*(normal-self.quiet_axis)
+        normal /= np.linalg.norm(normal)
+        slope *= weight
+        bend *= weight
+        if quiet:
+            slope.fill(0.)
+            bend.fill(0.)
+        # Depth centre has substantially lower scatter. Penalise curvature
+        # for short baselines, while allowing a continuous reversal.
+        u = t[-16:]
+        points = np.asarray(centers)[-len(u):]
+        B = np.column_stack((np.ones_like(u), u, .5*u*u))
+        line = np.linalg.lstsq(B[:, :2], points, rcond=None)[0]
+        curve = np.linalg.lstsq(B, points, rcond=None)[0]
+        # Orthogonal curvature evidence in metres. Only spend acceleration
+        # on a change that exceeds the residual scatter of the centre fit.
+        residual = points-B@curve
+        noise = max(.0005, np.linalg.norm(residual)/np.sqrt(len(u)-3))
+        evidence = np.linalg.norm(B@curve-B[:, :2]@line)/noise
+        resolved = np.clip((evidence-1.1)/1.35, 0., 1.) if len(u) >= 9 else 0.
+        center, speed = line+resolved*(curve[:2]-line)
+        accel = resolved*curve[2]
+        if np.linalg.norm(center-raw.center) > .006:
+            return None
+        # Smooth innovations against the preceding prediction, so the trim
+        # attenuates scatter without delaying a constant velocity trajectory.
+        if self.last and 0 < stamp-self.last[0] < .12:
+            previous, p, v, direction, angular = self.last
+            dt = stamp-previous
+            def blend(prediction, value, tau):
+                return prediction+(-np.expm1(-dt/tau))*(value-prediction)
+            center = blend(p+dt*v, center, .055)
+            speed = blend(v+dt*accel, speed, .055)
+            normal = blend(direction+dt*angular, normal, .065) if not quiet else normal
+            normal /= np.linalg.norm(normal)
+            slope = blend(angular, slope, .075) if not quiet else slope
+            slope -= normal*(slope @ normal)
+        self.last = stamp, center, speed, normal, slope
+        self.rates = (center, speed, accel, slope, bend)
+        return normal

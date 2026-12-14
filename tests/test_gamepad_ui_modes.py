@@ -683,6 +683,7 @@ class GamepadUiModeTests(unittest.TestCase):
             self.bridge.input = frame
             self.bridge.status.update(state='WAITING', servo_switched=True)
             with patch('time.monotonic', return_value=10.):
+                self.bridge.status_received = self.bridge.guard_received = 10.
                 for held in (False, True, True, False):
                     frame.update(lb=held, received_at=10., connection_type='蓝牙', device_name='Xbox')
                     window.refresh()

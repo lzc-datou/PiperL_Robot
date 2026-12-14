@@ -1,6 +1,6 @@
-marker_id: 400
+marker_id: 582
 dictionary: DICT_ARUCO_ORIGINAL  # 填生成目标标记时用的 OpenCV 字典名
-marker_size_mm: 60 # 实测黑框外沿边长，不含白边 mm
+marker_size_mm: 140 # 实测黑框外沿边长，不含白边 mm
 
 camera_namespace: /handeye/handeye_d405
 robot_pose_topic: /piper_servo/feedback/tcp_pose

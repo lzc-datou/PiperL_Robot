@@ -1,5 +1,5 @@
 diff --git a/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py b/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py
-index 87900bd00b11134b8597cebafde8c9aa171da7f6..96b346a8c30e69a23336953bb2b41ca3989c7d10 100644
+index 87900bd00b11134b8597cebafde8c9aa171da7f6..6674b65318a05929dfeceb4abca93ec0acfc021d 100644
 --- a/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py
 +++ b/src/agx_arm_ctrl/agx_arm_ctrl/agx_arm_ctrl_single_node.py
 @@ -19,7 +19,7 @@ from rclpy.executors import ExternalShutdownException
@@ -56,15 +56,16 @@ index 87900bd00b11134b8597cebafde8c9aa171da7f6..96b346a8c30e69a23336953bb2b41ca3
              now = time.perf_counter()
              sleep_time = next_deadline - now
              if sleep_time > 0:
-@@ -674,6 +676,7 @@ class AgxArmRosNode(Node):
+@@ -674,6 +676,8 @@ class AgxArmRosNode(Node):
              "bus_current": "bus_current",
              "status_raw": "foc_status_code",
          }
++        motor_evidence = []
 +        ready_until = math.inf
          for joint_index, joint_name in enumerate(self.arm_joint_names, start=1):
              status = DiagnosticStatus()
              status.name = joint_name
-@@ -694,6 +697,7 @@ class AgxArmRosNode(Node):
+@@ -694,6 +698,7 @@ class AgxArmRosNode(Node):
                      and timestamp > 0.0
                      and 0.0 <= age <= self._STATUS_TIMEOUT_S
                  ):
@@ -72,14 +73,18 @@ index 87900bd00b11134b8597cebafde8c9aa171da7f6..96b346a8c30e69a23336953bb2b41ca3
                      driver_state = feedback.msg
                      enabled = driver_state.foc_status.driver_enable_status
                      values["enabled"] = str(enabled).lower()
-@@ -716,8 +720,15 @@ class AgxArmRosNode(Node):
+@@ -715,9 +720,19 @@ class AgxArmRosNode(Node):
+             status.values = [
                  KeyValue(key=key, value=value) for key, value in values.items()
              ]
++            motor_evidence.append((joint_name, timestamp if feedback is not None else None,
++                                   values["enabled"], values["status_raw"], status.message))
              msg.status.append(status)
 +        connected = self.agx_arm.is_ok()
 +        motors_ready = connected and bool(msg.status) and all(
 +            item.level == DiagnosticStatus.OK and item.message == "enabled" for item in msg.status
 +        )
++        self.last_motor_diagnostics = (connected, tuple(motor_evidence))
 +        self.motors_ready_until = ready_until if motors_ready else 0.0
 +        if not self.auto_enable:
 +            self.enable_flag = motors_ready
@@ -89,7 +94,7 @@ index 87900bd00b11134b8597cebafde8c9aa171da7f6..96b346a8c30e69a23336953bb2b41ca3
              self._publish_arm_status()
              self._publish_effector_status()
  
-@@ -1168,6 +1179,14 @@ class AgxArmRosNode(Node):
+@@ -1168,6 +1183,14 @@ class AgxArmRosNode(Node):
          return response
  
      def _control_gate_callback(self, request, response):
@@ -104,7 +109,7 @@ index 87900bd00b11134b8597cebafde8c9aa171da7f6..96b346a8c30e69a23336953bb2b41ca3
          self.control_enabled = request.data
          self._control_gate_block_logged = False
          state = "opened" if request.data else "closed"
-@@ -1177,30 +1196,34 @@ class AgxArmRosNode(Node):
+@@ -1177,30 +1200,34 @@ class AgxArmRosNode(Node):
          return response
  
      def _emergency_stop_callback(self, request, response):

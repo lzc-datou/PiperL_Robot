@@ -1,3 +1,45 @@
+diff --git a/pyAgxArm/api/constants.py b/pyAgxArm/api/constants.py
+index eaee32469f2dc5e9f65e3ddfdc56d45c35b8e7e5..01afb794d4f16cf3d789353dbb638b9c629079b2 100644
+--- a/pyAgxArm/api/constants.py
++++ b/pyAgxArm/api/constants.py
+@@ -57,12 +57,12 @@ ROBOT_JOINT_LIMIT_PRESET_RAD = {
+         "joint6": [-2.967060, 2.967060],
+     },
+     "piper_l": {
+-        "joint1": [-2.617994, 2.617994],
+-        "joint2": [0.0, 3.141593],
+-        "joint3": [-2.967060, 0.0],
+-        "joint4": [-2.216569, 2.216569],
+-        "joint5": [-1.562070, 1.562070],
+-        "joint6": [-2.967060, 2.967060],
++        "joint1": [-2.71184023187123, 2.702747066468339],
++        "joint2": [-0.05351179486614614, 3.3933214916049352],
++        "joint3": [-3.028076439040082, 0.04836307357276287],
++        "joint4": [-2.2205649540198653, 2.2457151485411035],
++        "joint5": [-1.5688066514476229, 1.567340574875948],
++        "joint6": [-3.141592653589793, 3.141592653589793],
+     },
+     "piper_x": {
+         "joint1": [-2.617994, 2.617994],
+@@ -101,12 +101,12 @@ ROBOT_JOINT_LIMIT_PRESET_DEG = {
+         "joint6": [-170.0, 170.0],
+     },
+     "piper_l": {
+-        "joint1": [-150.0, 150.0],
+-        "joint2": [0.0, 180.0],
+-        "joint3": [-170.0, 0.0],
+-        "joint4": [-127.0, 127.0],
+-        "joint5": [-89.5, 89.5],
+-        "joint6": [-170.0, 170.0],
++        "joint1": [-155.377, 154.856],
++        "joint2": [-3.066, 194.423],
++        "joint3": [-173.496, 2.771],
++        "joint4": [-127.229, 128.67],
++        "joint5": [-89.886, 89.802],
++        "joint6": [-180.0, 180.0],
+     },
+     "piper_x": {
+         "joint1": [-150.0, 150.0],
 diff --git a/pyAgxArm/protocols/can_protocol/drivers/core/table_driven.py b/pyAgxArm/protocols/can_protocol/drivers/core/table_driven.py
 index fb1fe30911a1f4357367cb6d39eeae1bc1505bcc..c5186b9a6aa3137219b727ac82314fd60e688c40 100644
 --- a/pyAgxArm/protocols/can_protocol/drivers/core/table_driven.py

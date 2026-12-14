@@ -1,108 +1,78 @@
-# PiPER-L 双相机 ArUco 多点模拟采摘
+# ArUco 多板访问
 
-## 仿真
+## 快速测试 · MIT 跟踪与位置保持
 
-初始化递归子模块，在项目的 ROS 2 Jazzy 环境构建，再启动任务。
+加上 `--velocity-servo` 后，连续跟踪和正常停止均使用 MIT。Guard 从实测关节角起步，生成连续的位置与速度参考。停止时驱动平滑减速，随后以固定位置和零目标速度持续保持。实机预设需要与当前负载配套的六轴 `mit_kp`、`mit_kd`（J1 至 J6 顺序）；缺失时启动报错。以下命令用于仿真。
+
+**交互仿真**。使用模拟板位。
 
 ```bash
-git submodule update --init --recursive
-bash scripts/piperl/build.sh
 PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/task/aruco_board_visit/run.py \
-  --mode sim --effector-type d405_connector
+  --mode sim --effector-type d405_connector --velocity-servo
 ```
 
-随附四板配置显式指定 `effector_type: d405_connector`，因此省略命令行选项时也会加载装配和碰撞体。命令行优先于任务 YAML。需要裸法兰仿真时，改用 `--effector-type none`。六轴全零时 D405 支撑杆朝上，任务实际显示的观察位由点位配置决定。[末端零位说明](../../../config/terminal_connector/README.md#相机连接杆的全零姿态)
-
-在 RViz 点击 **开始任务**。仿真使用固定的全局视点和随关节运动的腕部视点。每次观测依据相机视场、深度范围和码面朝向生成。默认摆法在观察位看到 200、400，另外两块会随腕部运动入镜。面板显示当前板、待访问顺序和任务阶段。RViz 显示 TCP +Z、已确认板中心和外法向、预接近点、轨迹及规划场景。
-
-改摆位时，可用 `--config` 加载仅包含覆盖项的 YAML。沿用默认的板号、距离和控制参数时，只写 `sim_boards` 即可。每块板的 `position_m` 为板心在 `base_link` 中的 XYZ，`rpy_deg` 依次为固定轴 Roll、Pitch、Yaw。板的局部 +Z 指向印刷面外侧。`size_m` 省略时使用 `marker_size_m`，仿真缺省 0.05 m。`sim_global_pose` 可设置全局相机在基座下的 `[x, y, z, roll, pitch, yaw]`，单位米、弧度，省略时固定在示教位腕部视点附近。可从 [默认布局](config/config.yaml) 选取两三块或改位置，`ids` 是允许入队的板号。
-
-`--preview` 开放观察和停止入口。仿真可加 `--no-rviz`，通过以下请求启动或停止。
+**自动四板回归**。以下命令自行启动仿真并检查发现顺序与最终访问结果。
 
 ```bash
-PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh ros2 service call /piper_servo/start std_srvs/srv/Trigger '{}'
-PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh ros2 service call /piper_servo/stop std_srvs/srv/Trigger '{}'
+PIPERL_ROS_DOMAIN_ID=97 bash scripts/piperl/run.sh python -m tests.aruco_board_visit_ros --velocity-servo
 ```
 
-操作员先用手柄示教全局拍摄位。任务到位停稳后，使用全局相机确认首批可见板，按实际观测安排访问。MoveIt 执行预接近，腕部 D405 持续观察，并用 RGB-D 局部伺服让工作 TCP 在板前 200 mm 对准和停稳。板号用于关联与去重。队列清空且还有未见板号时，机械臂回观察位继续等候。
 
-一块板的接近、对准与撤离提交后，动作执行到正常撤离交接点。两路相机在此期间都能确认新板。协调器以预计撤离关节姿态为起点，枚举剩余板的访问顺序，用各段预计关节运动时间排序，并异步预规划。交接优先取最新路线中已复核的首段。新规划仍在处理时，可接续仍有效的候选轨迹。实际起点偏离预计位置超过 0.005 rad 时，以实测位置重新规划。
+[移动目标跟踪 v3 执行清单](../visual_servo/TRIAL_V3.md) 包含无视觉基线、D405 闭环与静态四板回归的运行命令和判定标准。
 
-## 实机配置
+实机默认由一台腕部 D405 完成 **同曝光 D405 深度粗定位与局部精定位**，使用同一次曝光的手眼变换。也可配置独立全局相机。从任务启动起，腕部相机沿途确认目标并入队。实机配置在示教观察位交接，由 MoveIt 规划到板前 230 mm，再由视觉伺服对准到约 100 mm。确认同一块静止板的近期 RGB-D 位姿后，沿板法向直线推进至 50 mm，停稳后以当前实测关节为起点，直接规划到下一块板的预接近位。途中发现的板自动加入访问队列。
 
-1. 固定台架，确认 D405 与手眼标定时的安装一致。用手柄示教全局拍摄位，停稳后在[监控工具](../../tools/monitoring/README.md)保存关节快照。固定全局相机时，可在示教时让机械臂避开拍摄视线。将该次的 `joint.yaml` 用作观察位。
-2. 复制 [real.example.yaml](config/real.example.yaml) 为 `config/real.yaml`，按下表填实际内容。相对路径按本配置所在目录解析。启动实机相机驱动，使用与任务一致的 ROS Domain。
-3. 在 RViz 预览并核对观察位置、坐标、台架与随末端运动的碰撞体。退出示教手柄控制栈。依照[现有实机启动流程](../servo_tracking/README.md)，在控制面板完成 CAN 连接和实机使能，保留现场停止能力，再启动自动任务。
+## 可选速度控制
 
-| 字段 | 填写方式 |
+在原启动命令末尾加 `--velocity-servo`，可让局部接近使用共享 MIT 速度控制。规划段沿用原执行接口，局部接近跟踪当前通过路径校验的固定步进点，换点时目标速度取零，Guard 限制输出 jerk。局部交接要求沿法向和横向误差的合成距离小于 1 mm，并通过原有角度、停稳和观测检查。`handoff_error_mm` 为相对当前板观测的交接误差。2026-12-10 默认布局仿真完成 4/4，交接误差范围 0.123–0.735 mm。该布局使用 200 mm 可视停距，实机 100 mm 交接和 50 mm 末段的绝对精度仍待测量。[四板仿真记录](../../../outputs/tasks/aruco_board_visit/20261210_115456_sim_d97_41/summary.json)
+
+## 仿真操作
+
+- 在 RViz 点击 **开始任务** 启动（无窗口 `--no-rviz` 时用 `ros2 service call /piper_servo/start std_srvs/srv/Trigger '{}'` 与 `.../stop` 启停；加 `--preview` 仅开放观察）。
+- 自定义板位时通过 `--config` 传入覆盖 YAML（填 `sim_boards` 的 `position_m` / `rpy_deg` 与 `ids`，参考 [config/config.yaml](config/config.yaml)）。
+
+## 实机运行
+
+1. **准备配置**：核对现有 [real.yaml](config/real.yaml)。首次部署时可从 [real.example.yaml](config/real.example.yaml) 创建配置（相对路径按配置所在目录解析），按表填写：
+
+| 字段 | 说明 |
 | --- | --- |
-| `dictionary`、`ids`、`marker_size_m` | 填打印实物使用的 OpenCV 字典、一至四个唯一板号及实测黑色码边长，单位米。仿真字典缺省为 `DICT_5X5_1000`。 |
-| `global_camera.image_topic`、`info_topic`、`frame_id` | 全局相机图像、同分辨率 `CameraInfo` 和对应光学帧。图像编码支持 `rgb8`、`bgr8`、`rgba8`、`bgra8`、`mono8`。使用 ROS 时钟下的曝光时间戳。 |
-| `global_camera.reference_frame`、`extrinsic_file` | 固定安装填 `base_link`，随法兰安装填 `link6`，并指定带帧名的外参文件。 |
-| `global_camera.aligned_depth_topic` | 可选。需为与彩色图同帧名、分辨率且时间配对的对齐深度。有效深度平面与 PnP 一致时使用深度位姿，缺少可用深度时可用 PnP。 `16UC1` 按全局深度比例换算，`32FC1` 使用米。 |
-| `handeye_file` | 指向实际会话的 `T_end_camera.json`。相邻的 `session.json` 提供基座、参考末端、相机光学坐标系与矩阵方向。当前接入零偏移 `tcp_link` 参考的 eye-in-hand 标定结果。 |
-| `tcp_file` 或 `servo_config` | 使用任务所需工具的实测 TCP。可直接填写 TCP 标定导出的 `profile.yaml`。也支持六项 `tcp_offset`，单位米和弧度，或旧格式 `translation_m` 与 `orientation_xyzw`。指定 Servo 配置时读取其中的 `tcp_offset`。 |
-| `observation_file` | 监控工具保存的实测 `joint.yaml`，包含 `capture` 和一条关节点位。[观察位模板](config/observation_joint.yaml)展示文件结构。 |
-| `scene_file` | 参考 `config/scene.yaml` 填入实物尺寸与位置。`objects` 为基座系下的桌面、各板和支架。`attached` 用于补充工作 `tcp_link` 下的工具碰撞体。两类记录支持盒体、球体、圆柱体，见[项目场景格式](../multi_point/README.md)。 |
-| `camera_topic`、`camera_frame` | 腕部 D405 的话题前缀与彩色光学帧。与手眼文件、曝光元数据及相机内参保持一致。 |
+| `dictionary` / `ids` / `marker_size_m` | OpenCV 字典名（仿真默认 `DICT_5X5_1000`）、1–4 个唯一板号、实测黑框边长（m） |
+| `global_camera.image_topic` / `info_topic` / `frame_id` | 仅外接全局相机时填写。全局相机图像（支持 `rgb8`/`bgr8`/`rgba8`/`bgra8`/`mono8`）、同分辨率 `CameraInfo` 与光学帧 |
+| `global_camera.reference_frame` / `extrinsic_file` | 固定安装填 `base_link`，法兰安装填 `link6`；外参文件含 `reference_frame`、`camera_frame` 与 4×4 `transform`（m） |
+| `global_camera.aligned_depth_topic` | 使用独立 D405 时必填的对齐深度话题（与彩色同帧同分辨率；`16UC1` 按比例换算，`32FC1` 为米） |
+| `handeye_file` | 指向 `T_end_camera.json`（同目录须有 `session.json`，零偏移 `tcp_link` eye-in-hand） |
+| `tcp_file` / `servo_config` | 工作工具实测 TCP（支持 TCP 标定 `profile.yaml`、6 项 `tcp_offset` 或 `translation_m` + `orientation_xyzw`） |
+| `observation_file` | 手填时只需在 [observation_joint.yaml](config/observation_joint.yaml) 的 `points[0].joints_rad` 写一次 J1 到 J6 的角度（弧度）。也可直接使用监控工具导出的 `joint.yaml` |
+| `tabletop_z_m` / `table_clearance_m` | 水平桌面上表面在 `base_link` 下的 Z（当前 0 m）和规划净空（默认 0.020 m）。任务自动添加覆盖整个臂展的桌面碰撞体，只有固定基座允许与其接触。 |
+| `scene_file` | 可选，可省略或填 `null`。用于添加桌面以外的现场障碍物。已有场景可填写 YAML 路径（`objects` 为基座系台架/板，`attached` 为随工作 `tcp_link` 运动的附加工具几何） |
+| `camera_topic` / `camera_frame` | 腕部 D405 话题前缀与彩色光学帧 |
 
-全局相机外参为 YAML 或 JSON 映射，包含 `reference_frame`、`camera_frame` 和 `transform`。前两项须与相机配置匹配。`transform` 是将光学帧内坐标变换到参考帧的 4 × 4 刚体矩阵，平移使用米。固定相机直接使用该变换，法兰安装使用曝光时刻的关节反馈。
+配置核对后使用页首实机命令。预览场景时可给任务加 `--preview`。
 
-手眼文件的参考末端保持零偏移定义。程序将该外参换算到当前工作 TCP，再乘曝光时刻实测关节的正运动学。局部对准和碰撞模型都读取同一个工作 TCP。可在 `effective_config.yaml` 查看两份相机外参和所选标定文件的哈希。
+局部腕相机持续检测所有任务板号。运动日志的 `rgbd_pipeline` 记录时间窗、同步图像对数、待处理帧覆盖数和处理完成数。
 
-先在一个终端启动 D405。下面的[相机参数](config/camera_options.yaml)启用帧同步并保留设备硬件时间，用来校正曝光时刻。相机默认同时开启彩色与原生深度。
+## 核心参数与输出
 
-```bash
-PIPERL_ROS_DOMAIN_ID=43 bash scripts/tools/handeye_calibration/run.sh camera \
-  --camera-options scripts/task/aruco_board_visit/config/camera_options.yaml
-```
-
-在另一个终端加载手眼工作区中的 RealSense 消息定义，再启动任务。以下将 `real.yaml` 替换为上一步填好的文件。
-
-```bash
-PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh bash -c '
-  source .deps/handeye_ws/install/local_setup.bash
-  exec "$PIPER_PYTHON" scripts/task/aruco_board_visit/run.py \
-    --mode real --config "$1" --effector-type d405_connector
-' bash scripts/task/aruco_board_visit/config/real.yaml
-```
-
-实机预览可在最后的 Python 命令上加 `--preview`。结束预览后以普通实机模式重启。任务启动后，在 RViz 核对反馈和场景，再点击 **开始任务**。启动任务会申请 Guard 控制许可，操作员可在面板点击 **停止**。
-
-## 运行参数和故障处理
-
-默认从 270 mm 预接近，在 200 ± 5 mm、横向误差 ≤ 5 mm、工具轴偏差 ≤ 5° 的区间稳定约 0.3 s 后记录到位。每路相机独立要求最近 5 帧内至少 3 次位置和法向一致的观测。近处优先使用已确认的 D405 位姿。
-
-| 参数 | 含义 |
+| 参数 | 默认值 / 说明 |
 | --- | --- |
-| `observation_wait_s`、`confirm_*`、`filter_s` | 首次停稳后的观测窗口、确认帧数与一致性、基座系滤波时间常数。 |
-| `global_camera.max_reprojection_error_px`、`global_camera.depth_range_m` | 全局 PnP 重投影门限、有效深度范围，默认 2 px 和 0.07–2.0 m。 |
-| `local_position_deadband_m`、`local_angle_deadband_deg` | 已复核局部目标的位置和角度更新门限，默认 1.5 mm 和 0.7°。 |
-| `local_reference_acceleration_mps2`、`local_reference_angular_acceleration_deg_s2` | 局部参考位置和朝向的加速度限制，默认 0.12 m/s² 和 90°/s²。参考速度同时受任务速度与控制配置限制。 |
-| `vision_timeout_s`、`local_timeout_s`、`refine_position_m`、`refine_normal_deg` | 观测年龄、局部阶段时限以及粗精位姿允许修正范围。 |
+| `confirm_max_span_s` / `confirm_window_frames` / `confirm_min_frames` | 每个 ID 各自保留最近 5 个有效曝光；0.30 s 内至少 3 次中心一致。稳定法向独立确认。 |
+| `depth_range_m` / `plane_residual_m` | 腕部有效光学深度 0.07–0.50 m，拟合阈值取 3 mm 与光学深度的 1.5% 中的较大者。 |
+| `local_linear_speed_mps` | 实机配置满速上限 0.18 m/s，50% 启动时上限 0.090 m/s。实际速度还受已校验余段、关节和视野限制。 |
+| `local_linear_acceleration_mps2` / `local_angular_acceleration_deg_s2` | 局部平动、转动加速度上限 0.40 m/s²、90°/s²。 |
+| `speed_scale` / `speed_scale_limit` | 实机默认 50%，面板上限 85%；仿真默认 20%。转场由 `transfer_velocity_factor` / `transfer_acceleration_factor` 单独控制（0.90/0.55）。末段按 `stroke_scale_limit` 截断倍率后乘 `stroke_velocity_factor` / `stroke_acceleration_factor`（0.40、0.80/0.45）。 |
+| `vision_timeout_s` / `vision_hold_s` | 0.33 s 后停止继续接近，已开启的 Guard 在正常短缺帧期间接收零速。0.80 s 后请求保持。Servo 输出、关节反馈和 Guard 自身的故障检测继续生效。 |
+| `refine_position_m` / `refine_normal_deg` | 粗/精位姿允许局部修正上限（多帧确认后先尝试就地修正，视野或逆解不允许时重新预接近一次） |
 
-局部失去有效观测时，在 250 ms 窗口内减速，超过窗口由 Guard 保持。新鲜稳定观测恢复后，从当前反馈重新生成平滑参考。持续超时后撤离并记录失败。粗精位姿差超出局部修正范围时，任务先撤离，再按确认的精位姿尝试一次新的预接近。
+实机的三个距离分别由 `approach_distance_m`、`visual_handoff_m`、`target_distance_m` 设置，均指工作 TCP 沿板面法向的停距。基础仿真配置仍使用 270 mm 预接近和 200 mm 全程可视伺服。将 `visual_handoff_m` 留空可选用全程视觉模式。
 
-静态场景启动后保持固定。MoveIt 对 `d405_connector` 检查连接件与 D405 的碰撞，并计入 `attached` 中补充的工具。选用该末端且没有额外工具时，`attached` 可留空。实机用 `--effector-type none` 启动自动访问时，在 `attached` 中提供随末端运动的相机和工具几何。[末端模型说明](../../../config/terminal_connector/README.md)
+1. 局部控制器向当前已批准步进点计算速度，默认使用 DirectPBVS，页首命令使用 MIT。MoveIt 以 2 mm 步长检查下一段笛卡尔路径，完整通过后才更新余段。预取触发距离包含当前速度乘校验和执行延迟、理论制动距离及 8 mm 余量；平移前瞻限制在 40–120 mm，单段转角至多 5°。
+2. 最近可信法向短时冻结时可用有效中心修正平移，旧法向的曝光时间独立过期。近端锁定要求横向误差 ≤5 mm、轴向误差 ≤5°、近期多帧完整深度位姿一致，并停稳 0.3 s。当前板重捕、无进展和总时限分别判定。
+3. 停稳后在基座系锁定目标。末段下发前再次检查目标，MoveIt 必须返回完整的碰撞检查直线路径，最大推进量 50 mm。锁定后允许码角出画，关节反馈和 Guard 继续生效。最终到位按实测关节 FK 对锁定位姿核对，绝对停距精度需要独立测量。
+4. 板体和支架在停稳交接处写入 MoveIt，回读几何成功后才选用对应场景版本的轨迹。`board_dimensions_m` 是居中贴码板的宽、高、厚（米）。实机按 79×79 mm 板和 10 mm 厚度包络配置。`printed_table_stands: true` 使用项目中竖放在桌面上的 70×80 打印支架 CAD 包络，根据板心高度生成底座、背板和背肋的包络。其他支架可按板号在 `stand_templates` 配置 `dimensions_m` 和 `offset_m`，板系 +X 向码右、+Y 向码上、+Z 朝板外。识别前的物体没有自动碰撞模型。
+5. 预接近按 22.5° 间隔尝试绕板法向的滚转姿态。场景更新后从实测起点重新规划，可用旧逆解作初值。前往观察位、访问及板间转场中确认的新板立即入队，在下一次停稳交接时选用可执行的访问计划。观察位已有候选就开始规划；没有候选时留出一次初始采样窗。已知板处理完且仍有缺失时，返回观察位途中继续检测。无可执行路线时记录未确认或失败的 ID 并结束。
 
-Guard 在执行前检查场景、实测起点和轨迹约束。场景回读变化、无合格深度或无可用逆解时，可在面板和日志查看原因。纯视觉动态避障方案见[待开发方案](#待开发的纯视觉避障)。
+- **输出目录**：`outputs/tasks/aruco_board_visit/<会话>/`（含 `effective_config.yaml`、`observations.jsonl`、`queue_events.jsonl`、`motion.jsonl`、`feedback.csv`、`summary.json`、`stack.log`、`cleanup.json`）。
+- **验收记录**：见 [VALIDATION.md](VALIDATION.md)。
 
-## 输出文件
-
-会话记录位于 `outputs/tasks/aruco_board_visit/<会话>/`。
-
-| 文件 | 内容 |
-| --- | --- |
-| `effective_config.yaml`、`servo_config.yaml`、`control.yaml` | 实际任务配置、标定与碰撞场景，以及传给共享执行栈的硬件和笛卡尔参数。 |
-| `observations.jsonl` | 全局或局部来源、曝光时刻、帧龄、反馈跨度、原始与滤波位姿、拒绝原因、双相机分歧和定位质量。 |
-| `queue_events.jsonl` | 板号确认来源、剩余路线、候选轨迹、目标更新与交接选择。按 `handoff` 和单调时间核对规划与执行。 |
-| `motion.jsonl`、`feedback.csv` | 阶段、控制许可、关节路径起终点、局部参考、实测关节与 TCP 位姿和对准误差。 |
-| `summary.json` | 启动、等待及终止时的逐板状态。完成板包含停距、横向误差、轴向角和局部指令间隔统计。 |
-| `stack.log`、`cleanup.json` | ROS 启动、运行及进程退出报告。 |
-| `visit.rviz` | 启用 RViz 时生成的本次显示配置。 |
-
-测距、时序与台架验收见 [VALIDATION.md](VALIDATION.md)。
-
-## 待开发的纯视觉避障
-
-按曝光时间将深度图或点云变换到基座系，过滤机械臂和工具，把新的环境几何写入动态占据层。根据当前路径的前方关节采样和连杆扫掠范围检测冲突，并结合感知延迟和实测制动距离请求 Guard 减速保持。再从实测关节位置规划绕行，更新受影响的备用段。依次通过仿真插障、受控台架测试和遮挡回退验证。现场急停链独立工作。[MoveIt 3D 感知教程](https://moveit.picknik.ai/main/doc/examples/perception_pipeline/perception_pipeline_tutorial.html)
+`motion.jsonl` 的 `local_path_checked` 给出场景版本、路径点数、校验时延和预取距离；`local_command` 给出曝光到该帧首个控制包的时间。局部阶段结果的 `local_seconds` 分别累计 motion、vision、ik、guard 时间。

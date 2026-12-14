@@ -16,6 +16,7 @@ class PlanRequest:
     goal_q: np.ndarray | None = None
     board: Board | None = None
     board_revision: int = 0
+    ik_seed: np.ndarray | None = None
 
     @property
     def key(self):
@@ -45,6 +46,7 @@ class VisitOrder:
         self.request = None
         self.observations = {}
         self.sources = {}
+        self.candidates = {}
         self.goals = {}
         self.versions = {}
         self.approach_joints = {}
@@ -79,6 +81,7 @@ class VisitOrder:
             # A confirmed close-range estimate is authoritative for this fixed board.
             if source == 'global' and self.sources.get(marker_id) == 'local':
                 continue
+            previous_source = self.sources.get(marker_id)
             self.observations[marker_id] = observed
             self.sources[marker_id] = source
             self.unconfirmed.discard(marker_id)
@@ -87,7 +90,19 @@ class VisitOrder:
             goal = self.goals.get(marker_id)
             if (goal is not None and np.linalg.norm(observed.center-goal.center) <= .007
                     and angle_deg(observed.normal, goal.normal) <= 4.):
+                self.candidates.pop(marker_id, None)
                 continue
+            if goal is not None and previous_source == source:
+                samples = self.candidates.setdefault(marker_id, [])
+                if samples and (observed.stamp-samples[0].stamp > self.config['confirm_max_span_s']
+                        or np.linalg.norm(observed.center-samples[0].center) > .007
+                        or angle_deg(observed.normal, samples[0].normal) > 4.):
+                    samples.clear()
+                if not samples or observed.stamp > samples[-1].stamp:
+                    samples.append(observed)
+                if len(samples) < self.config['confirm_min_frames']:
+                    continue
+            self.candidates.pop(marker_id, None)
             self.update_goal(observed, source, 'updated' if goal is not None else 'queued')
 
     def update_goal(self, board, source, event):
@@ -138,7 +153,8 @@ class VisitOrder:
             if key in self.ready or key in self.unreachable:
                 continue
             self.request = PlanRequest(self.handoff, self.scene, key[0], self.anchor_q.copy(),
-                observation_q.copy() if board is None else None, board, self.versions.get(key[1], 0))
+                observation_q.copy() if board is None else None, board, self.versions.get(key[1], 0),
+                self.approach_joints.get(key[1]))
             self.record('planning', board_id=key[1], kind=key[0], handoff=self.handoff)
             return self.request
         return None

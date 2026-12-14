@@ -18,6 +18,7 @@ from scripts.tools.gamepad_control.settings import load_input_profile
 ROOT = Path(__file__).resolve().parents[1]
 WINDOW_PROCESS = r'''
 import sys
+import time
 from PyQt5 import QtCore, QtWidgets
 from scripts.tools.gamepad_control.app import GamepadWindow
 from scripts.tools.gamepad_control.input_adapter import EvdevInput
@@ -34,6 +35,7 @@ if mode == 'input':
 elif mode == 'sim':
     class Bridge:
         status = {'state': 'ACTIVE', 'servo_switched': True}
+        guard_received = 0.
         guard = {'state': 'running', 'stop_confirmed': False, 'stop_generation': 0}
         input = None
         last_reply = ''
@@ -44,6 +46,7 @@ elif mode == 'sim':
             print('STOP_REQUESTED', flush=True)
             self.status = {'state': 'STOPPING', 'stop_generation_required': 1}
             def confirm():
+                self.guard_received = time.monotonic()
                 self.guard = {'state': 'idle', 'stop_confirmed': True, 'stop_generation': 1}
                 print('STOP_CONFIRMED', flush=True)
             QtCore.QTimer.singleShot(250, confirm)

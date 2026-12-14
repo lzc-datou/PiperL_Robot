@@ -1,0 +1,20 @@
+# Velocity reference in rad/s, jerk in rad/s³. The task configuration supplies the acceleration bound.
+joint_command_mode: mit_tracking
+algorithm: feedforward_p
+joint_jerk_limit: 45.0
+velocity_filter_time_constant: 0.035
+# Predict translation across Guard smoothing. Angular lookahead only projects braking.
+tracking_response_s: 0.039
+relative_velocity_gain: 0.08
+velocity_lookahead_s: 0.18
+linear_braking_distance: 0.017
+angular_braking_distance: 0.04
+target_lead_s: 0.0
+position_tolerance: 0.00025
+feedforward_hold_time: 0.06
+gains:
+  feedforward_p: {position_gain: 8.0, orientation_gain: 5.0}
+# Real hardware requires six commissioned gains (J1..J6). Simulation uses the kinematic controller.
+mit_kp: null
+mit_kd: null
+mit_following_error_rad: 0.10

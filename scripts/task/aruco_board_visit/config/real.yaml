@@ -1,0 +1,21 @@
+# Copy this file and fill in the measured paths and marker size before a real run.
+# Relative paths are resolved from the directory of the copied file.
+ids: [100, 200, 300, 400]
+dictionary: DICT_ARUCO_ORIGINAL
+tabletop_z_m: 0.0  # 桌面上表面相对 base_link 的高度，米
+marker_size_m: 0.06
+speed_scale: 0.50  # 启动比例
+speed_scale_limit: 0.85  # RViz 可选上限
+approach_distance_m: 0.230
+visual_handoff_m: 0.100
+target_distance_m: 0.050  # 工作 TCP 最终法向停距
+printed_table_stands: true  # 70×80 竖直桌面打印支架
+board_dimensions_m: [0.079, 0.079, 0.010]  # 板面外包络；按实物核对厚度和码心居中
+distance_tolerance_m: 0.005 # 法向到位容差，±5 mm
+handeye_file: /home/lzc/ROS2_Workspace/PiperL_Robot/scripts/tools/handeye_calibration/results/20261206_210625_540379/T_end_camera.json
+observation_file: /home/lzc/ROS2_Workspace/PiperL_Robot/scripts/task/aruco_board_visit/config/observation_joint.yaml
+# Supply one work TCP source.
+tcp_file: /home/lzc/ROS2_Workspace/PiperL_Robot/scripts/tools/tcp_calibration/results/cam_connector_002/20261204_112604_757246_b61085/profile.yaml
+servo_config: null
+
+local_refine_normal: false  # 中心和法向均由 RGB-D 采样求得

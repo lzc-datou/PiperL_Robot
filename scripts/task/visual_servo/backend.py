@@ -1,4 +1,5 @@
 """Camera target tracking with the project's Servo, MoveIt IK and independent Guard."""
+from dataclasses import replace
 import json
 from pathlib import Path
 import time
@@ -14,27 +15,34 @@ from sensor_msgs.msg import CameraInfo, Image, JointState
 from std_msgs.msg import Float64, Header
 from visualization_msgs.msg import Marker, MarkerArray
 
-from servo_tracking.cartesian_control import CartesianController
+from servo_tracking.cartesian_control import CartesianController, DirectPBVS
 from servo_tracking.core import JOINTS, capped, damped_joint_velocity, joint_speed_limits, pose_error, vector
+from servo_tracking.task_priority import normal_error
 from servo_tracking.node import Backend, main, pose_message
+from scripts.task.common.target_observation import base_observation
 from scripts.tools.gamepad_control.motion import braking_speed, limit_joint_velocity
 from scripts.tools.handeye_calibration.chessboard import PROJECTION_QOS
 from .aruco import AUTO_ID, FRAME_TOPIC, PREVIEW_TOPIC, ArucoSelection, aruco_settings, camera_target
-from .geometry import (TargetGeometry, WristReach, calibration, joint_boundary, matrix, nearby_poses, pose7,
-                       settings, workspace_reason, smooth_center, stabilize_goal, POSE_TOPIC, SIM_TOPIC)
-from .observation import CenterVelocity, Observations, position_feedforward, stamp_seconds
+from .geometry import (approach_locked_plane, StillBoard, DepthTargetGeometry, WristReach, calibration, joint_boundary, matrix, nearby_poses, pose7,
+                       settings, uses_joint_qp, validate_control_mode, workspace_reason, approved_step_jump, TargetContinuity, stabilize_goal, POSE_TOPIC, SIM_TOPIC)
+from .observation import AlphaBetaCenter, CenterVelocity, WorkpointMotion, Observations, position_feedforward, stamp_seconds
+from .clock_health import clock_offset, exposure_monotonic
 from .progress import FrozenProgress
 from .velocity import stopping_envelope, tracking_step
-from .visibility import BoardView
+from .visibility import BoardView, CornerMotion
+from .roll_relief import RollRelief
+from .exposure_control import ExposureController
+from .constrained_control import KinematicsCache, VisualQP
 
-LABEL = ('位置跟踪', '位置跟踪 · 姿态纠偏')
+LABEL = ('位置跟踪', '位置跟踪 · 法向对准')
 DELAY_HOLD = '棋盘位姿持续迟到'
 LOST_HOLD = '棋盘暂不可见'
 ARRIVED_HOLD = '已到达最后可见目标'
 NEARBY_HOLD = '已到达丢板前已验证的接近点'
 STALLED_HOLD = '最后可见目标受限，续行无有效进展'
 IK_HOLD = '当前目标暂不可达'
-VISION_HOLDS = (DELAY_HOLD, LOST_HOLD, ARRIVED_HOLD, NEARBY_HOLD, STALLED_HOLD, IK_HOLD)
+WRIST_HOLD = '当前腕部构型对齐停滞，请移动板子或停跟踪后调整起始姿态'
+VISION_HOLDS = (WRIST_HOLD, DELAY_HOLD, LOST_HOLD, ARRIVED_HOLD, NEARBY_HOLD, STALLED_HOLD, IK_HOLD)
 NATIVE_BOUND = 'Servo 关节边界'
 GUARD_PREPARING = ('pausing', 'syncing', 'resetting', 'prepared')
 
@@ -42,20 +50,89 @@ GUARD_PREPARING = ('pausing', 'syncing', 'resetting', 'prepared')
 class VisualBackend(Backend):
     visual_mode = True
     target_type = 'chessboard'
+    j4_brake_reserve = 0.
+    live_camera = False
+    fixed_camera_pose = None
+    last_preview_received = None
+    normal_task_active = False
+    last_jog_tick = None
+    tick_started = None
+    connector_gap_mm = None
+    clearance_scale = 1.
+
+    def configure_visual_control(self):
+        predictive = self.priority is not None and self.velocity_servo
+        validate_control_mode(self.visual, 'live-sim' if self.live_camera else self.mode, predictive)
+        self.persistent_executor = uses_joint_qp(self.visual)
+        if self.persistent_executor:
+            if self.mode == 'real' and (self.sim_image_input or self.connector is None):
+                raise ValueError('实机 QP 需要真实相机和连接件间距检测')
+            self.priority = VisualQP()
+            self.priority.preview_braking = self.mode == 'sim' and bool(self.visual.get('square_motion'))
+            self.model = KinematicsCache(self.model)
+            gain = self.visual.get('normal_gain', self.visual.get('sim_normal_gain'))
+            self.config['control']['gains']['feedforward_p']['orientation_gain'] = gain
+            if 'tracking_response_s' in self.visual:
+                self.config['control']['tracking_response_s'] = self.visual['tracking_response_s']
+            self.controller = ExposureController(self.config['control'], nominal_period=1./self.config['rate'])
+        elif self.visual.get('sim_servo') == 'simplified':
+            self.controller = ExposureController(self.config['control'])
+        self.still_board = (StillBoard(self.visual) if self.persistent_executor
+                            and (self.mode == 'real' or 'sim_replay' in self.visual)
+                            and self.visual['tracking_mode'] == 'normal_align' else None)
+        self.wrist_progress = FrozenProgress(self.visual) if self.persistent_executor else None
+        self.wrist_detail = ''
+        self.clock_baseline = clock_offset() if self.mode == 'real' else None
+        self.clock_issue = ''
+        self.corner_motion = CornerMotion() if self.visual.get('dynamic_view') else None
 
     def __init__(self):
         super().__init__()
         self.visual = settings(self.declare_parameter('visual_config', '').value)
+        self.velocity_servo = self.config['control']['joint_command_mode'] == 'mit_tracking'
+        self.j4_brake_reserve = np.deg2rad(self.visual['j4_brake_reserve_deg']) if self.velocity_servo else 0.
+        if self.velocity_servo:
+            self.visual['motion_lead_s'] = 0.
+            self.visual['feedforward_gain'] = self.visual.get('mit_feedforward_gain', self.visual['feedforward_gain'])
+        else:
+            self.visual['motion_normal_fit'] = False
+            self.controller = DirectPBVS(self.config['control'], linear_braking_delay_s=self.visual['linear_braking_delay_s'])
+        self.visual['linear_acceleration_mps2'] = self.config['control']['linear_acceleration']
+        self.sim_image_input = self.declare_parameter('sim_image_input', False).value
+        self.live_camera = self.declare_parameter('live_camera', False).value
+        mock_camera = self.mode == 'sim' and not self.live_camera
+        self.configure_visual_control()
+        self.target_type = self.visual['target']
         self.scale = self.visual['default_speed_scale']
         directory = self.declare_parameter('handeye_dir', '').value
-        ec, frame, metadata = calibration(self.visual, directory, self.mode == 'sim')
+        ec, frame, metadata = calibration(self.visual, directory, mock_camera,
+                                          work_offset=self.config['tcp_offset'])
+        camera_joints = None
+        if self.live_camera:
+            camera_joints = self.declare_parameter('camera_joints_rad', [0.]*6).value
+            self.model.check_joints(camera_joints)
+            self.fixed_camera_pose = matrix(self.model.pose(camera_joints)) @ ec
         self.reach = WristReach(self.model)
-        self.geometry = TargetGeometry(self.visual, ec)
+        self.locked_rotation = None
+        self.geometry = DepthTargetGeometry(self.visual, ec)
+        self.continuity = TargetContinuity(self.visual)
         self.inputs = Observations(frame, self.visual)
-        self.center_velocity = CenterVelocity(self.visual)
+        self.center_velocity = (AlphaBetaCenter if self.visual.get('center_alpha_beta') else CenterVelocity)(self.visual)
+        self.workpoint_motion = WorkpointMotion(self.visual, adaptive=self.config['control']['adaptive_estimator'])
+        self.roll_relief = (RollRelief() if self.velocity_servo and self.visual.get('roll_relief')
+                            and self.visual['tracking_mode'] == 'normal_align' else None)
+        self.trim_samples = {}
+        self.acceleration_samples = {}
+        self.angular_feedforward_samples = {}
+        self.trend_revisions = set()
         self.feedforward_samples = {}
+        self.approval_time = self.approval_exposure = self.command_revision = None
+        self.stationary_since = None
+        self.resting = False
+        self.last_visual_reference = None
+        self.approved_sample_time = None
         self.linear_feedforward = np.zeros(3)
-        self.aruco_options = aruco_settings(self.visual, sim=self.mode == 'sim')
+        self.aruco_options = aruco_settings(self.visual, sim=mock_camera)
         self.aruco_selection = ArucoSelection(self.visual['max_age_s'])
         self.aruco_ids = []
         self.aruco_stamp = 0.
@@ -75,7 +152,6 @@ class VisualBackend(Backend):
         self.input_reason = '等候相机与关节反馈'
         self.guard_info = {}
         self.raw_goal = self.goal = None
-        self.filtered_center = None
         self.stamp = self.received = self.gap = 0.
         self.waiting_frame = False
         self.deadlines = {}
@@ -93,6 +169,7 @@ class VisualBackend(Backend):
         self.unverified_since = None
         self.ik_wait_reason = ''
         self.nearby_revision, self.nearby_motion = -1, ''
+        self.feedforward_restart_revision = -1
         self.approach_progress = FrozenProgress(self.visual)
         self.approach_goal = None
         self.motion_future = self.first_step = None
@@ -109,18 +186,55 @@ class VisualBackend(Backend):
         self.vision_gate = self.create_client(VisionMotion, 'guard/vision_motion')
         self.validity = self.create_client(GetStateValidity, 'check_state_validity')
         self.markers = self.create_publisher(MarkerArray, 'vision/markers', 1)
-        self.preview = self.create_publisher(Image, PREVIEW_TOPIC, qos_profile_sensor_data)
+        # A large preview must not queue ahead of joint feedback in the servo executor.
+        self.local_rgbd = mock_camera and self.sim_image_input and self.visual.get('sim_local_rgbd', False)
+        if self.local_rgbd:
+            # The translucent workspace encloses the entire close-up view.
+            # The panel can still show it on demand.
+            self.workspace_visible = False
+            self.publish_workspace()
+        self.preview = None if self.local_rgbd else self.create_publisher(Image, PREVIEW_TOPIC, qos_profile_sensor_data)
         self.subscribe_source()
         self.log_dir = Path(self.declare_parameter('visual_log_dir', '').value)
         self.log_dir.mkdir(parents=True, exist_ok=True)
+        record_trial = self.declare_parameter('record_control_trial', False).value
+        requested = self.declare_parameter('requested_linear_acceleration',
+                                           float(self.visual['linear_acceleration_mps2'])).value
+        self.trial_log = (self.log_dir/'control_ticks.jsonl').open('w', buffering=65536) if record_trial or self.mode == "real" else None
+        self.controller.record_linear_trial = self.trial_log is not None
+        self.trial_command = None
+        self.record_trial_observations = record_trial
+        self.trial_preview_id = None
         (self.log_dir/'configuration.json').write_text(json.dumps(dict(
-            visual=self.visual, extrinsic=metadata, frame=frame, mode=self.mode,
-            tcp_offset=self.config['tcp_offset'], topic=self.topic), ensure_ascii=False, indent=2))
+            controller=type(self.controller).__name__,
+            joint_solver='joint_qp' if isinstance(self.priority, VisualQP) else
+                         'hierarchical' if self.priority is not None else 'standard',
+            dynamic_view=self.corner_motion is not None,
+            hierarchical_ik=self.priority is not None, connector_avoidance=self.connector is not None,
+            visual=self.visual, joint_command_mode=self.config['control']['joint_command_mode'], requested_linear_acceleration_mps2=requested, extrinsic=metadata, frame=frame, mode="live-sim" if self.live_camera else self.mode, camera_joints_rad=camera_joints,
+            tcp_offset=self.config['tcp_offset'], work_tcp_file=self.declare_parameter('work_tcp_file', '').value,
+            topic=self.topic), ensure_ascii=False, indent=2))
         self.log = (self.log_dir/'tracking.jsonl').open('a', buffering=1)
+        self.recorded_guard_config = False
+        self.endpoint_log = None
+        if record_trial:
+            self.endpoint_log = (self.log_dir/'execution_endpoint.jsonl').open('w', buffering=65536)
+            self.endpoint_topic = ('control/mit_reference' if self.velocity_servo else
+                                   'control/joint_states' if self.mode == 'real' else 'commanded_joint_states')
+            self.create_subscription(JointState, self.endpoint_topic, self.record_endpoint, 100)
         self.create_service(SelectVisualTarget, 'vision/select_target', self.select_visual_target)
         self.create_subscription(JointState, 'guard/trajectory_tail', self.on_accepted_trajectory, 1)
         self.create_timer(.05, self.check_source)
         self.create_timer(.1, self.diagnostics)
+
+    def record_endpoint(self, msg):
+        if not self.active or not all(name in msg.name for name in JOINTS):
+            return
+        self.endpoint_log.write(json.dumps(dict(event='execution_endpoint', topic=self.endpoint_topic,
+            stamp=stamp_seconds(msg), received_ros=self.clock_s(),
+            positions=[msg.position[msg.name.index(name)] for name in JOINTS] if msg.position else None,
+            velocities=[msg.velocity[msg.name.index(name)] for name in JOINTS] if msg.velocity else None,
+            generation=self.generation, guard_epoch=self.guard_info.get('epoch'))) + '\n')
 
     def clock_s(self):
         return self.get_clock().now().nanoseconds * 1e-9
@@ -133,17 +247,27 @@ class VisualBackend(Backend):
             preview_topic = FRAME_TOPIC + '/preview'
             self.source_subscriptions = [self.create_subscription(ArucoFrame, self.topic, self.on_aruco_frame, 1)]
         else:
-            self.topic = SIM_TOPIC if self.mode == 'sim' else POSE_TOPIC
-            preview_topic = '/piper_servo/sim/result' if self.mode == 'sim' else '/handeye/chessboard/result'
-            self.source_subscriptions = [
-                self.create_subscription(PoseStamped, self.topic, self.on_board, 1),
-                self.create_subscription(Header, self.topic + '/not_visible', self.on_board_miss, 1)]
-        self.source_subscriptions.extend([
-            self.create_subscription(CameraInfo, self.topic + '/camera_info', self.on_camera_info, PROJECTION_QOS),
-            self.create_subscription(Image, preview_topic, self.on_preview, qos_profile_sensor_data)])
+            self.topic = SIM_TOPIC if self.mode == 'sim' and not self.live_camera else POSE_TOPIC
+            preview_topic = '/piper_servo/sim/result' if self.mode == 'sim' and not self.live_camera else '/handeye/chessboard/result'
+            if self.visual['tracking_mode'] == 'center_only' and (self.mode == 'real' or self.live_camera or self.sim_image_input):
+                self.topic += '/centers'
+                self.source_subscriptions = [self.create_subscription(ArucoFrame, self.topic, self.on_chess_centers, 1)]
+            else:
+                self.source_subscriptions = [
+                    self.create_subscription(PoseStamped, self.topic, self.on_board, 1),
+                    self.create_subscription(Header, self.topic + '/not_visible', self.on_board_miss, 1)]
+        self.source_subscriptions.append(self.create_subscription(
+            CameraInfo, self.topic.removesuffix('/centers') + '/camera_info', self.on_camera_info, PROJECTION_QOS))
+        # The QP ArUco detector publishes preview images straight to RViz.
+        # Keep the relay for the independently launched chessboard source.
+        direct = self.target_type == 'aruco' and self.visual.get('joint_solver') == 'unified'
+        if not self.local_rgbd and not direct:
+            self.source_subscriptions.append(self.create_subscription(
+                Image, preview_topic, self.on_preview, qos_profile_sensor_data))
 
     def on_preview(self, image):
         if stamp_seconds(image) > self.start_after and image.header.frame_id == self.inputs.frame:
+            self.last_preview_received = time.monotonic()
             self.preview.publish(image)
 
     def can_select_target(self):
@@ -154,7 +278,18 @@ class VisualBackend(Backend):
                 and generation >= self.selection_stop_generation
                 and (generation == 0 or guard.get('stop_confirmed')))
 
+    def reset_board_history(self):
+        if getattr(self, 'still_board', None) is not None:
+            self.still_board.reset()
+        if getattr(self, 'wrist_progress', None) is not None:
+            self.wrist_progress.reset()
+
     def clear_visual_target(self):
+        if getattr(self, 'roll_relief', None) is not None:
+            self.roll_relief.reset()
+        self.stationary_since = None
+        self.resting = False
+        self.last_visual_reference = None
         self.revoke_visual_command()
         self.inputs.pending = self.inputs.last_delayed = None
         self.inputs.last_input = 0.
@@ -162,6 +297,9 @@ class VisualBackend(Backend):
         self.miss_stamp = self.miss_received = self.stamp = self.received = self.gap = 0.
         self.target = self.goal = self.raw_goal = self.preview_q = None
         self.geometry.reset()
+        VisualBackend.reset_board_history(self)
+        self.locked_rotation = None
+        self.continuity.reset()
         self.frozen_revision = None
         self.frozen_progress.reset()
         self.aruco_selection.reset()
@@ -185,7 +323,8 @@ class VisualBackend(Backend):
                 self.board_gid, self.view = None, None
                 self.source_ok = self.view_source_ok = self.miss_source_ok = False
                 self.subscribe_source()
-                self.preview.publish(Image(height=1, width=1, encoding='bgr8', step=3, data=bytes(3)))
+                if self.preview is not None:
+                    self.preview.publish(Image(height=1, width=1, encoding='bgr8', step=3, data=bytes(3)))
             self.reachability = self.reason = '等待新目标'
             self.input_reason = ''
             response.success, response.message = True, '已切换视觉目标'
@@ -204,12 +343,12 @@ class VisualBackend(Backend):
         reason = ''
         if len(board) != 1:
             reason = f'棋盘来源异常，位姿发布者 {len(board)} 个，期望 1 个'
-        elif self.mode == 'real':
+        elif self.mode == 'real' or self.live_camera:
             joints = self.get_publishers_info_by_topic('/piper_servo/feedback/joint_states')
-            expected = 'visual_aruco' if self.target_type == 'aruco' else 'handeye_chessboard'
+            expected = 'visual_aruco' if self.target_type == 'aruco' else 'depth_chessboard'
             if board[0].node_name != expected:
                 reason = '棋盘来源异常，发布节点为 '+board[0].node_name
-            elif len(joints) != 1 or joints[0].node_name != 'agx_arm_ctrl_single_node':
+            elif not self.live_camera and (len(joints) != 1 or joints[0].node_name != 'agx_arm_ctrl_single_node'):
                 reason = '关节反馈来源异常，等待唯一的实机驱动'
         if not reason:
             gid = bytes(board[0].endpoint_gid)
@@ -220,13 +359,13 @@ class VisualBackend(Backend):
         self.miss_source_ok = False
         self.view_source_ok = False
         if self.source_ok:
-            if self.target_type == 'aruco':
+            if self.target_type == 'aruco' or self.topic.endswith('/centers'):
                 self.miss_source_ok = True  # Each processed frame carries both hits and misses.
             else:
                 missing = self.get_publishers_info_by_topic(self.topic + '/not_visible')
                 self.miss_source_ok = (len(missing) == 1 and missing[0].node_name == board[0].node_name
                                        and missing[0].node_namespace == board[0].node_namespace)
-            projection = self.get_publishers_info_by_topic(self.topic + '/camera_info')
+            projection = self.get_publishers_info_by_topic(self.topic.removesuffix('/centers') + '/camera_info')
             self.view_source_ok = (len(projection) == 1 and projection[0].node_name == board[0].node_name
                                    and projection[0].node_namespace == board[0].node_namespace)
         if not self.source_ok:
@@ -257,7 +396,7 @@ class VisualBackend(Backend):
 
     def observation_deadline(self, stamp, received):
         now = time.monotonic()
-        return min(received, now-(self.clock_s()-stamp))+self.visual['max_age_s']
+        return exposure_monotonic(stamp, received, self.clock_s(), now)+self.visual['max_age_s']
 
     def on_miss(self, header):
         stamp = header.stamp.sec + header.stamp.nanosec*1e-9
@@ -273,6 +412,7 @@ class VisualBackend(Backend):
         if self.frozen_revision is not None and not self.frozen_ready():
             self.observation_ready()
         self.miss_stamp, self.miss_received = stamp, time.monotonic()
+        VisualBackend.reset_board_history(self)
         self.retreat = 0
         self.reset_feedforward()
         if (self.frozen_revision is None and self.active and self.goal is not None and self.guard_state == 'running'
@@ -289,7 +429,6 @@ class VisualBackend(Backend):
 
     def revoke_visual_command(self):
         self.brake_sample = None
-        self.filtered_center = None
         self.approach_goal = None
         self.reset_feedforward()
         self.clear_ik_seeds(cancel_pending=True)
@@ -362,6 +501,8 @@ class VisualBackend(Backend):
         super().on_feedback(msg)
         if self.feedback.stamp > previous and not self.feedback.error:
             stamp, q = self.feedback.stamp, self.feedback.q
+            if self.mode == 'real' and getattr(self, 'velocity_servo', False):
+                self.model.observe_mit_zero_start(q, self.guard_state, time.monotonic())
             self.observe_joint_velocity(stamp, q)
             self.inputs.feedback.append((stamp, matrix(self.model.pose(q))))
             if self.inputs.pending:
@@ -378,6 +519,17 @@ class VisualBackend(Backend):
         if anchor is None or stamp-anchor[0] > self.config['command_timeout']:
             self.joint_velocity_anchor = stamp, q
             self.measured_joint_motion = None
+        elif self.mode == 'sim' and isinstance(getattr(self, 'priority', None), VisualQP):
+            # The mock JTC samples position knots asynchronously. A 5 ms
+            # difference straddling a 10 ms knot is a poor velocity sample.
+            # Reserve acceleration over the observation interval, and still
+            # budget the independent queued knot in joint_stopping_envelope.
+            dt = stamp-anchor[0]
+            if dt >= 2.5/self.config['rate']:
+                velocity = (q-anchor[1])/dt
+                velocity += np.sign(velocity)*(.5*self.config['joint_acceleration']*dt)
+                self.measured_joint_motion = velocity, stamp, self.feedback.received
+                self.joint_velocity_anchor = stamp, q
         elif stamp-anchor[0] >= .5/self.config['rate']:
             self.measured_joint_motion = (q-anchor[1])/(stamp-anchor[0]), stamp, self.feedback.received
             self.joint_velocity_anchor = stamp, q
@@ -397,6 +549,20 @@ class VisualBackend(Backend):
         except ValueError:
             return
         self.queued_joint_motion = q, velocity, stamp, time.monotonic()
+
+    def on_chess_centers(self, msg):
+        if self.target_type != 'chessboard' or not self.source_ok or not self.topic.endswith('/centers'):
+            return
+        if not msg.markers:
+            self.on_miss(msg.header)
+            return
+        self.check_previous_observation()
+        try:
+            self.inputs.receive_target(msg.header.frame_id, stamp_seconds(msg), camera_target(msg.markers[0]),
+                                       self.clock_s(), time.monotonic())
+            self.consume()
+        except ValueError as exc:
+            self.input_reason = str(exc)
 
     def on_board(self, msg):
         if self.target_type != 'chessboard' or not self.source_ok:
@@ -423,17 +589,37 @@ class VisualBackend(Backend):
             return
         self.aruco_stamp = stamp
         self.aruco_ids = sorted(set(msg.detected_ids))
+        if not self.active and not getattr(self, 'record_trial_observations', False):
+            return
+        markers = {m.id: m for m in msg.markers if msg.detected_ids.count(m.id) == 1
+                   and 0 <= m.id < self.aruco_options[1]}
         if not self.active:
+            ids = [i for i in markers if self.aruco_selection.requested in (AUTO_ID, i)]
+            if len(ids) != 1:
+                return
+            if ids[0] != self.trial_preview_id:
+                self.geometry.reset()
+                self.continuity.reset()
+            self.trial_preview_id = ids[0]
+            try:
+                self.inputs.receive_target(msg.header.frame_id, stamp, camera_target(markers[ids[0]]),
+                                           now, time.monotonic())
+                self.consume()
+            except ValueError as exc:
+                self.input_reason = str(exc)
             return
         self.check_previous_observation()
         if not self.active:
             return
-        markers = {m.id: m for m in msg.markers if msg.detected_ids.count(m.id) == 1
-                   and 0 <= m.id < self.aruco_options[1]}
         chosen = self.aruco_selection.choose(markers, stamp)
         locked = self.aruco_selection.locked
         if locked is None:
             return
+        if chosen is None and getattr(self, 'log', None) is not None:
+            cause = ('absent' if locked not in self.aruco_ids else
+                     'duplicate' if msg.detected_ids.count(locked) > 1 else 'invalid_pose')
+            self.log.write(json.dumps(dict(event='marker_rejected', cause=cause, target_id=int(locked),
+                                           source_stamp=stamp, age_s=now-stamp))+'\n')
         if chosen is None and locked not in self.aruco_ids:
             self.on_miss(msg.header)
             return
@@ -472,36 +658,177 @@ class VisualBackend(Backend):
                 return
             if self.boundary in VISION_HOLDS and stamp-self.stamp > self.visual['tracking_loss_timeout_s']:
                 self.geometry.reset()
-            raw = self.geometry.measure(be, observation)
+            if self.live_camera:
+                virtual_from_sensor = np.linalg.solve(be @ self.geometry.ec, self.fixed_camera_pose)
+                observation = observation.transformed(virtual_from_sensor)
+            if self.visual['tracking_mode'] == 'center_only':
+                rotation = self.locked_rotation if self.active and self.locked_rotation is not None else be[:3, :3]
+                raw = candidate = self.geometry.center_goal(be, observation, rotation)
+            else:
+                raw, candidate = self.geometry.measure_pair(be, observation, stamp)
         except ValueError as exc:
             self.input_reason = str(exc)
             self.retreat = 0
             if self.frozen_revision is not None:
                 self.enter_boundary(DELAY_HOLD)
             return
+        self.accept_observation(stamp, received, be, gap, raw, candidate)
+
+    def accept_observation(self, stamp, received, be, gap, raw, candidate):
+        if self.visual.get('depth_trend'):
+            previous_plane = self.continuity.goal
+            plane_dt = stamp-self.continuity.stamp
+        candidate = self.continuity.update(candidate, stamp)
+        if candidate is None:
+            self.input_reason = '等待下一曝光确认中心跳变'
+            if getattr(self, 'log', None) is not None:
+                self.log.write(json.dumps(dict(event='center_jump_pending', source_stamp=stamp,
+                                               raw_center_m=raw.center.tolist()))+'\n')
+            return
+        if self.active and self.visual['tracking_mode'] == 'center_only' and self.locked_rotation is None:
+            self.locked_rotation = be[:3, :3].copy()
+        if getattr(self, 'record_trial_observations', False):
+            identity = ((self.aruco_selection.locked if self.active else self.trial_preview_id)
+                        if self.target_type == 'aruco' else getattr(self, 'trial_identity', 'chessboard'))
+            self.log.write(json.dumps(dict(event='trial_observation', stamp=stamp, active=self.active,
+                generation=self.generation, **base_observation(identity, stamp, raw.center, raw.normal),
+                raw_center_m=raw.center.tolist(), tcp_pose=pose7(be).tolist(), bracket_s=gap,
+                raw_normal=None if raw.normal is None else raw.normal.tolist(),
+                filtered_normal=None if self.geometry.normal is None else self.geometry.normal.tolist(),
+                target_normal=None if candidate.normal is None else candidate.normal.tolist(),
+                geometry_target_m=candidate.pose[:3].tolist()))+'\n')
+            if not self.active and self.target_type == 'aruco':
+                return
         if self.boundary and not self.allows_pending_retreat_target() and self.retreat_stamp != self.stamp:
             self.retreat = 0
         gap_since_exposure = stamp-self.stamp
         previous = self.goal if (self.raw_goal is not None and
                                  0 < gap_since_exposure <= self.visual['tracking_loss_timeout_s']) else None
-        reason = self.candidate_boundary(raw.pose)
-        candidate = raw
+        still = False
+        trend_used = False
+        square_fit = self.visual.get('square_motion') and getattr(self.geometry, 'square_resolved', False)
+        gate = getattr(self, 'still_board', None)
+        if gate is not None and self.active:
+            if self.waiting_frame or self.frozen_revision is not None:
+                gate.reset()
+            trend = getattr(self.geometry, 'trend', None)
+            if trend is not None and trend.rates is not None and (
+                    trend.confidence > .72 and gate.anchor is None):
+                gate.reset()
+            if square_fit:
+                # Do not hold a noisy depth slope over a coherent RGB tilt.
+                gate.reset()
+                locked = candidate
+            else:
+                locked = gate.update(stamp, raw, candidate)
+            if gate.anchor is not None:
+                if self.visual.get('depth_trend'):
+                    locked = approach_locked_plane(previous_plane, locked, plane_dt, self.visual)
+                if (self.candidate_boundary(candidate.pose) or self.candidate_boundary(locked.pose)
+                        or (self.visual.get('depth_trend') and self.candidate_boundary(gate.anchor.pose))):
+                    gate.reset()
+                else:
+                    still = True
+                    candidate = locked
+                    # Restart the existing rate limiter at the held pose on release.
+                    self.continuity.goal = locked
+        center_ff = None
+        if (not still and self.visual.get('center_alpha_beta') and not self.visual.get('workpoint_feedforward')
+                and self.active and self.guard_state == 'running' and not self.boundary
+                and not self.start_pending and not self.waiting_frame and self.frozen_revision is None):
+            if getattr(self, 'velocity_servo', False):
+                if candidate.switched:
+                    self.reset_feedforward()
+                measured = raw.center + (candidate.pose[:3]-candidate.center)
+                # Offset follows the rate-limited normal. Use this same direction
+                # for both the translational arc and the angular reference.
+                normal = ((raw.center-measured)/self.visual['distance_m']
+                          if candidate.normal is not None else None)
+                trend = getattr(self.geometry, 'trend', None)
+                if (trend is not None and trend.rates is not None and normal is not None
+                        and self.geometry.normal_motion and self.geometry.normal_motion[-1][0] == stamp):
+                    self.workpoint_motion.reset()
+                    trend_used = True
+                    center, speed, accel, slope, bend = trend.rates
+                    gain = self.visual['feedforward_gain']
+                    center_ff = gain*capped(speed-self.visual['distance_m']*slope,
+                                            self.visual['feedforward_max_mps'])
+                    acceleration_cap = .15 if square_fit else .09
+                    self.workpoint_motion.acceleration = gain*capped(
+                        accel-self.visual['distance_m']*bend, acceleration_cap)
+                    self.workpoint_motion.rotation_motion = np.array([np.cross(normal, slope), capped(np.cross(normal, bend), .2)])
+                    position = candidate.pose[:3]+capped(center-candidate.center, self.visual['stationary_position_m'])
+                    if square_fit:
+                        still = not np.any(speed) and not np.any(slope)
+                elif trend is not None and normal is not None and trend.last is not None and 0 < stamp-trend.last[0] <= .085:
+                    # A rejected plane has no new derivative. Decay only the
+                    # previous centre rate and never differentiate its tilt.
+                    self.workpoint_motion.reset()
+                    trend_used = True
+                    position = candidate.pose[:3]
+                    center_ff = capped(trend.last[2], self.visual['feedforward_max_mps'])*np.exp(-(stamp-trend.last[0])/.07)
+                    self.workpoint_motion.acceleration = np.zeros(3)
+                    self.workpoint_motion.rotation_motion = np.zeros((2,3))
+                else:
+                    position, center_ff = self.workpoint_motion.update(
+                        stamp, measured, candidate.pose[:3], normal=normal,
+                        normal_history=(self.geometry.normal_motion if uses_joint_qp(self.visual)
+                                        and normal is not None and self.geometry.normal_motion
+                                        and self.geometry.normal_motion[-1][0] == stamp else None))
+                pose = candidate.pose.copy()
+                pose[:3] = position
+                candidate = replace(candidate, pose=pose)
+            else:
+                center_ff = self.center_velocity.update(stamp, raw.center)
+        if previous is not None and self.visual.get('center_alpha_beta'):
+            previous = getattr(self, 'measurement_goal', previous)
+        # Quantizing a confirmed moving work point into 4 mm steps makes its
+        # numerical derivative alternate between a spike and zero. Preserve the
+        # deadband at rest and pass the continuous filtered reference in motion.
+        moving_center = (getattr(self, 'velocity_servo', False) and center_ff is not None
+                         and np.any(center_ff))
+        goal = candidate if still or moving_center else stabilize_goal(candidate, previous, self.visual)
+        if getattr(self, 'velocity_servo', False):
+            unchanged = (previous is not None and np.array_equal(previous.pose, goal.pose)
+                         and not self.waiting_frame and self.frozen_revision is None and not self.boundary)
+            if not unchanged:
+                self.stationary_since = None
+            elif self.stationary_since is None:
+                self.stationary_since = stamp
+        self.measurement_goal = goal
+        if center_ff is not None and not getattr(self, 'velocity_servo', False):
+            if np.any(center_ff):
+                age = np.clip(self.clock_s()-stamp, 0., self.visual['max_age_compensation_s'])
+                offset = center_ff*age
+                pose = goal.pose.copy()
+                pose[:3] += offset
+                if not self.candidate_boundary(goal.pose) and not self.candidate_boundary(pose):
+                    goal = replace(goal, pose=pose)
+
+        if goal is not candidate and self.candidate_boundary(goal.pose) != self.candidate_boundary(candidate.pose):
+            goal = candidate
+        reason = self.candidate_boundary(goal.pose)
         following = (self.active and self.guard_state == 'running' and
                      not self.start_pending and not self.boundary and not self.waiting_frame and not reason)
-        if (following and self.frozen_revision is None and self.filtered_center is not None and
-                0 < gap_since_exposure <= self.visual['max_age_s']):
-            candidate = smooth_center(raw, self.filtered_center, gap_since_exposure, self.visual['center_filter_s'])
-        self.filtered_center = candidate.center.copy() if following else None
-        goal = raw if reason else stabilize_goal(candidate, previous, self.visual)
-        # A raw sample crossing either side of a workspace face takes priority
-        # over a latched sub-millimetre target on the other side of that face.
-        if goal.pose is not raw.pose and self.candidate_boundary(goal.pose):
-            goal = raw
-            self.filtered_center = None
+        if following and getattr(self, 'log', None) is not None:
+            self.log.write(json.dumps(dict(event='tracking_sample', stamp=stamp, generation=self.generation,
+                target_id=self.aruco_selection.locked if self.target_type == 'aruco' else getattr(self, 'trial_identity', 'chessboard'),
+                board_still=still, raw_center_m=raw.center.tolist(), center_m=goal.center.tolist(),
+                target_m=raw.pose[:3].tolist(), control_target_m=goal.pose[:3].tolist(), tcp_m=be[:3, 3].tolist()))+'\n')
+        motion = getattr(self, 'corner_motion', None)
+        if motion is not None:
+            if not following or candidate.switched or raw.normal is None or self.frozen_revision is not None:
+                motion.reset()
+            else:
+                motion.observe(stamp, raw.corners)
         self.raw_goal = raw
         self.stamp, self.received, self.gap = stamp, received, gap
         self.goal, self.measured, self.input_reason = goal, be, ''
         self.waiting_frame = False
+        if (self.active and not self.boundary and self.frozen_revision is not None
+                and gap_since_exposure > self.visual['max_age_s']):
+            # Old fixed goal and new visible goal belong to different observation intervals.
+            self.enter_boundary(LOST_HOLD)
         if self.frozen_revision is not None:
             # Bridge only the first fresh IK handover to the already verified fixed goal.
             if self.approved_revision == self.frozen_revision and self.approved_target is not None:
@@ -526,8 +853,37 @@ class VisualBackend(Backend):
         self.last_target_change = received
         self.deadlines[self.revision] = self.observation_deadline(stamp, received)
         self.exposure_stamps[self.revision] = stamp
-        if following:
-            self.feedforward_samples[self.revision] = self.center_velocity.update(stamp, raw.center)
+        if following and isinstance(getattr(self, 'priority', None), VisualQP):
+            self.refresh_verified_sample(stamp, received)
+        # A coalesced position still has a fresh measured centre. Differentiate
+        # consecutive observations before the stationary-position deadband.
+        # The work point moves on a 150 mm arc as the board tilts, even when
+        # its centre is stationary. Differentiate the continuous geometric goal;
+        # use the estimate only with the matching approved target revision.
+        workpoint = self.visual.get('workpoint_feedforward', False) and self.visual['tracking_mode'] == 'normal_align'
+        if still:
+            # Clear all old motion estimates, preserving live corner forecasts.
+            self.reset_feedforward(keep_view=True)
+        elif workpoint and following and candidate.workpoint_velocity is not None and not goal.switched:
+            gain = self.visual['feedforward_gain']
+            velocity = capped(candidate.workpoint_velocity, self.visual['feedforward_max_mps'])
+            if np.linalg.norm(velocity) < self.visual['feedforward_deadband_mps']:
+                velocity = np.zeros(3)
+            self.feedforward_samples[self.revision] = gain*velocity
+            angular = capped(candidate.angular_velocity, np.deg2rad(self.visual['normal_goal_rate_deg_s']))
+            self.angular_feedforward_samples[self.revision] = gain*angular
+        elif center_ff is not None and following:
+            self.feedforward_samples[self.revision] = center_ff
+            if getattr(self, 'velocity_servo', False):
+                self.acceleration_samples[self.revision] = self.workpoint_motion.acceleration.copy()
+                if self.workpoint_motion.rotation_motion is not None:
+                    self.angular_feedforward_samples[self.revision] = self.workpoint_motion.rotation_motion.copy()
+                    if trend_used:
+                        self.trend_revisions.add(self.revision)
+                if self.visual.get('adaptive_timing'):
+                    self.trim_samples[self.revision] = self.workpoint_motion.align(goal.pose[:3]-be[:3, 3], center_ff)
+        elif not self.visual.get('center_alpha_beta') and not workpoint and following and (self.visual['tracking_mode'] == 'center_only' or goal is candidate):
+            self.feedforward_samples[self.revision] = self.center_velocity.update(stamp, candidate.center)
         else:
             self.reset_feedforward()
         for rev in list(self.deadlines):
@@ -535,12 +891,41 @@ class VisualBackend(Backend):
                 del self.deadlines[rev]
                 self.exposure_stamps.pop(rev, None)
                 self.feedforward_samples.pop(rev, None)
+                self.angular_feedforward_samples.pop(rev, None)
+                self.trend_revisions.discard(rev)
+                self.acceleration_samples.pop(rev, None)
+                self.trim_samples.pop(rev, None)
         if self.ik_wait_reason:
             # A new exposure may have exactly the same numeric TCP target.
             self.valid_revision = -1
         if self.pending is None and self.valid_revision != self.revision:
             self.validation_tick()
         self.count_retreat_frame()
+
+    def refresh_verified_sample(self, stamp, received):
+        """Re-date evidence for exactly the same fully approved live target, never an IK step."""
+        if (not self.valid or self.approved_revision != self.revision or self.valid_revision != self.revision
+                or self.approved_target is None or self.nearby_revision == self.revision
+                or self.frozen_revision is not None or self.ik_wait_reason or self.boundary
+                or self.waiting_frame or not self.active or self.guard_state != 'running'
+                or self.approval_exposure is None or stamp <= self.approval_exposure
+                or not np.allclose(self.target, self.approved_target, rtol=0., atol=1e-9)):
+            return
+        now = time.monotonic()
+        ros_now = self.clock_s()
+        age = ros_now-stamp
+        if (not 0. <= age < self.visual['max_age_s'] or not self.fresh()
+                or not self.approval_fresh() or not self.approved_target_time <= received <= now):
+            return
+        self.approved_sample_time = exposure_monotonic(stamp, received, ros_now, now)
+        self.approved_target_time = received
+        self.approval_time = now
+        self.approval_exposure = stamp
+
+    def update_target(self, pose, *, sample_time=None):
+        if self.nearby_revision == self.revision and self.approved_target is not None:
+            self.target = None  # A new exposure cannot renew the partial target's deadline.
+        super().update_target(pose, sample_time=sample_time)
 
     def allows_pending_retreat_target(self):
         return self.boundary in VISION_HOLDS or self.boundary.startswith(('J', NATIVE_BOUND))
@@ -566,6 +951,13 @@ class VisualBackend(Backend):
                  np.linalg.norm(self.goal.center-self.hold_origin[0]) > .0005 or
                  (self.goal.normal is not None and self.hold_origin[1] is not None and
                   np.linalg.norm(self.goal.normal-self.hold_origin[1]) > .002))
+        if self.boundary == WRIST_HOLD:
+            # Never let an unapproved frame reopen a previous stalled pose.
+            moved = self.wrist_goal_changed(self.goal.pose)
+            if self.revision != self.approved_revision:
+                approved = self.last_visual_reference
+                moved = (moved and approved is not None and approved[0] == stamp
+                         and self.wrist_goal_changed(approved[1]))
         try:
             q, actual = self.actual()
             feasible = moved and (self.boundary in VISION_HOLDS or
@@ -587,8 +979,21 @@ class VisualBackend(Backend):
     def start_issue(self):
         if self.guard_info and self.guard_state == 'fault':
             return f'Guard 故障：{self.guard_reason}'
+        if getattr(self, 'mode', None) == 'real':
+            offset = clock_offset()
+            if offset is None:
+                return '等待稳定时钟采样'
+            if getattr(self, 'clock_baseline', None) is None:
+                self.clock_baseline = offset
+            shift = offset-self.clock_baseline
+            if abs(shift) >= .1:
+                self.clock_issue = f'系统时间跳变 {shift*1000:+.1f} ms，请排查校时后重启任务'
+            if getattr(self, 'clock_issue', ''):
+                return self.clock_issue
         if not self.source_ok:
             return self.input_reason or '等待视觉位姿来源'
+        if self.live_camera and (self.last_preview_received is None or time.monotonic()-self.last_preview_received > 1.):
+            return '等待真实 D405 图像'
         if not self.guard_info:
             return '等待 Guard 状态'
         if not self.vision_gate.service_is_ready():
@@ -602,19 +1007,7 @@ class VisualBackend(Backend):
             response.success, response.message = False, issue
             self.event('start_rejected', issue)
             return response
-        if self.target_type == 'aruco':
-            self.clear_visual_target()
-        if not self.fresh():
-            # An empty-screen start must never execute the preceding preview.
-            self.revoke_visual_command()
-            self.goal = self.raw_goal = self.target = self.preview_q = None
-            self.geometry.reset()
-            self.inputs.pending = None
-            self.start_after = self.clock_s()
-            self.ik_wait_reason = ''
-            self.reachability = '等待棋盘'
-        elif self.ik_wait_reason:
-            self.valid_revision = -1
+        self.clear_visual_target()
         response = super().start(request, response)
         if not response.success:
             self.event('start_rejected', response.message)
@@ -639,6 +1032,10 @@ class VisualBackend(Backend):
         self.request_motion(True)
 
     def stop_tracking(self, reason):
+        self.stationary_since = None
+        self.resting = False
+        self.last_visual_reference = None
+        self.approved_sample_time = None
         if hasattr(self, 'aruco_selection'):
             self.aruco_selection.reset()
             if self.guard_info and self.gate.service_is_ready():
@@ -649,7 +1046,6 @@ class VisualBackend(Backend):
         self.brake_sample = None
         self.queued_joint_motion = None
         self.joint_brake_reason = ''
-        self.filtered_center = None
         self.reset_feedforward()
         self.waiting_frame = False
         self.ik_wait_reason = ''
@@ -657,6 +1053,9 @@ class VisualBackend(Backend):
         self.boundary, self.preparing, self.reopening, self.retreat = '', False, False, 0
         self.first_step = self.motion_future = None
         self.geometry.reset()
+        VisualBackend.reset_board_history(self)
+        self.locked_rotation = None
+        self.continuity.reset()
         self.inputs.pending = None
         self.raw_goal = self.goal = self.target = None
         self.linear_until = 0.
@@ -686,6 +1085,7 @@ class VisualBackend(Backend):
             receive_age_s=time.monotonic()-self.received if self.received else None,
             input_detail=self.input_reason, source_ok=self.source_ok, bracket_s=self.gap,
             guard=self.guard_state, guard_generation=self.guard_info.get('stop_generation'),
+            servo_code=self.guard_info.get('servo_code'), stop_servo_code=self.guard_info.get('stop_servo_code'),
             generation=self.generation, epoch=self.joint_epoch, **step), ensure_ascii=False)+'\n')
         self.get_logger().info(reason)
 
@@ -703,6 +1103,13 @@ class VisualBackend(Backend):
         self.motion_future = self.vision_gate.call_async(request)
         self.motion_requested = time.monotonic()
         self.motion_future.add_done_callback(lambda f: self.motion_done(f, enable))
+        if getattr(self, 'record_trial_observations', False):
+            def log_permit(future):
+                error = future.exception()
+                self.log.write(json.dumps(dict(event='vision_motion', stamp=self.clock_s(),
+                    generation=generation, epoch=prepared_epoch, enable=enable,
+                    commit=request.commit, success=not error and future.result().success))+'\n')
+            self.motion_future.add_done_callback(log_permit)
 
     def motion_done(self, future, enable):
         if future is not self.motion_future:
@@ -723,10 +1130,20 @@ class VisualBackend(Backend):
     def on_guard(self, msg):
         data = json.loads(msg.data)
         self.guard_received = time.monotonic()
+        if (getattr(self, 'record_trial_observations', False) and not getattr(self, 'recorded_guard_config', False)
+                and 'visual_mode' in data):
+            path = self.log_dir/'configuration.json'
+            snapshot = json.loads(path.read_text())
+            snapshot.update(guard_visual_mode=data['visual_mode'], guard_mode=data['mode'],
+                            control=self.config['control'], speed_scale=self.scale,
+                            effector_type=self.config.get('effector_type'), endpoint_topic=self.endpoint_topic)
+            path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2))
+            self.recorded_guard_config = True
         previous = self.guard_state
         if data['state'] != previous or data.get('stop_generation') != self.guard_info.get('stop_generation'):
             self.queued_joint_motion = None
         self.guard_info = data
+        self.servo_code = data.get('servo_code')
         self.guard_state, self.guard_reason = data['state'], data['reason']
         if not self.active:
             return
@@ -787,6 +1204,8 @@ class VisualBackend(Backend):
     def enter_boundary(self, reason, already_closed=False, joint_step=None):
         self.frozen_revision = None
         self.frozen_progress.reset()
+        if getattr(self, 'wrist_progress', None) is not None:
+            self.wrist_progress.reset()
         self.approach_goal = None
         self.brake_sample = None
         self.reset_feedforward()
@@ -799,11 +1218,14 @@ class VisualBackend(Backend):
         if holding and not upgrading:
             return
         first = not self.boundary
+        self.last_visual_reference = None
         changed = reason != self.boundary
         self.boundary, self.preparing, self.reopening = reason, False, False
         self.retreat_stamp = self.stamp
         self.linear_until = 0.
         self.hold_origin = (self.goal.center.copy(), self.goal.normal)
+        if reason == WRIST_HOLD:
+            self.wrist_hold_pose = self.goal.pose.copy()
         self.retreat_axes = []
         if already_closed or reason.startswith(('J', 'Servo 关节边界')):
             for i in range(len(JOINTS)):
@@ -825,7 +1247,7 @@ class VisualBackend(Backend):
             event = {DELAY_HOLD: 'delayed_input_hold', LOST_HOLD: 'target_lost',
                      ARRIVED_HOLD: 'frozen_target_reached',
                      NEARBY_HOLD: 'frozen_nearby_reached', STALLED_HOLD: 'frozen_target_stalled',
-                     IK_HOLD: 'target_ik_hold'}.get(reason, 'boundary_entered')
+                     IK_HOLD: 'target_ik_hold', WRIST_HOLD: 'wrist_alignment_stalled'}.get(reason, 'boundary_entered')
             self.event(event, reason, joint_step)
         if not already_closed and not upgrading:
             self.request_motion(False)
@@ -839,6 +1261,9 @@ class VisualBackend(Backend):
                 retry_reason = f'逆解未找到可用解（MoveIt {code}）'
                 waiting_to_start = (code == MoveItErrorCodes.NO_IK_SOLUTION and self.active
                                     and self.start_pending and self.guard_state == 'idle')
+        elif reason.startswith('分段逆解需要切换关节分支') and self.active:
+            self.enter_boundary(IK_HOLD)
+            return
         elif reason == '逆解检查超时':
             retry_reason = reason
         elif reason.startswith('目标处于关节限位保护区'):
@@ -922,12 +1347,15 @@ class VisualBackend(Backend):
             cfg = self.config['control']
             candidates = nearby_poses(
                 context['target'], actual, self.visual['distance_m'], cfg['position_tolerance'],
-                cfg['orientation_tolerance'], boundary=self.candidate_boundary)
+                cfg['orientation_tolerance'], boundary=self.candidate_boundary,
+                fixed_rotation=self.visual['tracking_mode'] == 'center_only')
         alternative = next(candidates, None)
         if alternative is None:
             return False
         motion, target = alternative
         context['nearby_poses'] = candidates
+        # All retries for this exposure share the same camera-derived reference.
+        context.setdefault('visual_reference', context['target'])
         context.setdefault('full_failure', reason)
         context.update(target=target, nearby_motion=motion, max_joint_step=np.deg2rad(25.))
         self.ik_context = context
@@ -953,7 +1381,7 @@ class VisualBackend(Backend):
                 self.reachability = '开启跟踪后检查可行接近点'
             elif self.valid_revision != self.revision and self.ik.service_is_ready() and self.can_approach():
                 context = dict(target=self.target.copy(), target_time=self.last_target_change,
-                               revision=self.revision, epoch=self.joint_epoch,
+                               revision=self.revision, epoch=self.joint_epoch, source_stamp=self.stamp,
                                vision_deadline=self.deadlines.get(self.revision, 0.))
                 if not self.try_nearby_pose(context, reason):
                     self.wait_for_ik('等待可行接近点',
@@ -961,6 +1389,7 @@ class VisualBackend(Backend):
             return
         super().validation_tick()
         if self.ik_context is not None:
+            self.ik_context.setdefault('source_stamp', self.exposure_stamps.get(self.ik_context['revision']))
             self.ik_context.setdefault('vision_deadline', self.deadlines.get(self.ik_context['revision'], 0.))
 
     def ik_done(self, future, revision):
@@ -987,15 +1416,49 @@ class VisualBackend(Backend):
         previous_approval = self.approved_target
         super().ik_done(future, revision)
         if self.approved_target is not previous_approval and self.approval_fresh():
+            stamp = checked.get('source_stamp')
+            if self.active and stamp is not None:
+                reference = checked.get('visual_reference', self.approved_target)
+                prior = getattr(self, 'last_visual_reference', None)
+                if prior is not None and stamp > prior[0]:
+                    reason = approved_step_jump(prior[1], reference, stamp-prior[0], self.visual)
+                    if reason and self.boundary in VISION_HOLDS:
+                        self.retreat = 0
+                        if self.preparing or self.reopening:
+                            self.enter_boundary(self.boundary)
+                            return
+                    elif reason and self.guard_state == 'running' and not self.boundary:
+                        jump = dict(event='workpoint_jump', revision=revision, source_stamp=stamp,
+                                    previous_source_stamp=prior[0], previous_visual_pose=prior[1].tolist(),
+                                    visual_pose=reference.tolist(), approved_pose=self.approved_target.tolist(),
+                                    previous_approach=self.nearby_motion, approach=checked.get('nearby_motion', ''),
+                                    full_failure=checked.get('full_failure', ''), reason=reason)
+                        self.stop_tracking(reason)
+                        self.log.write(json.dumps(jump, ensure_ascii=False)+'\n')
+                        return
+                if prior is None or stamp > prior[0]:
+                    self.last_visual_reference = stamp, reference.copy()
+            if getattr(self, 'record_trial_observations', False):
+                self.log.write(json.dumps(dict(event='target_approved', stamp=self.clock_s(), revision=revision,
+                    source_stamp=checked.get('source_stamp'), generation=self.generation))+'\n')
+            self.approval_time = time.monotonic()
+            self.approval_exposure = checked.get('source_stamp', self.exposure_stamps.get(revision))
+            if getattr(self, 'velocity_servo', False) and self.approval_exposure is not None:
+                # Keep receipt time for IK latency diagnostics. Convert exposure
+                # age into the controller clock only once for this approved pose.
+                self.approved_sample_time = exposure_monotonic(
+                    self.approval_exposure, self.approved_target_time, self.clock_s(), self.approval_time,
+                    self.deadlines[revision]-self.visual['max_age_s'])
             motion = checked.get('nearby_motion', '')
+            # The first complete target after a local step seeds the velocity estimator.
+            # The displacement from a local step to that target is not board motion.
+            if self.nearby_motion and not motion:
+                self.feedforward_restart_revision = revision
             self.nearby_revision, self.nearby_motion = (revision if motion else -1), motion
             if motion:
                 self.reachability = '接近点已验证'
             else:
                 self.approach_goal = None
-            if motion and revision == self.revision:
-                # A repeated full goal must not renew approval of this shorter pose.
-                self.target = self.approved_target.copy()
             self.ik_wait_reason = ''
             self.unverified_since = None
             if not self.active and self.approved_revision == self.revision:
@@ -1016,32 +1479,120 @@ class VisualBackend(Backend):
     def start_step(self, q, actual, target=None):
         # Guard resets the live controller on entering running. Preview precisely
         # its first output without advancing its integral, timing or observer.
-        controller = CartesianController(self.config['control'])
+        controller = (CartesianController if getattr(self, 'velocity_servo', False) else DirectPBVS)(self.config['control'])
         twist = controller.update(self.approved_target if target is None else target, actual, time.monotonic(),
                                   self.approved_target_time, self.scale, feedforward_active=False)
         return self.joint_velocity(q, self.shape_view(actual, twist))
 
-    def reset_feedforward(self):
+    def reset_feedforward(self, *, keep_view=False):
+        if not keep_view and getattr(self, 'corner_motion', None) is not None:
+            self.corner_motion.reset()
         self.center_velocity.reset()
+        if hasattr(self, 'workpoint_motion'):
+            self.workpoint_motion.reset()
+            self.acceleration_samples.clear()
+            self.trim_samples.clear()
+        if hasattr(self, 'angular_feedforward_samples'):
+            self.angular_feedforward_samples.clear()
+        if hasattr(self, 'trend_revisions'):
+            self.trend_revisions.clear()
         self.feedforward_samples.clear()
         self.linear_feedforward[:] = 0.
 
     def control_twist(self, actual):
+        angular = None
         self.linear_feedforward[:] = 0.
-        if (not self.boundary and self.frozen_revision is None and self.fresh() and
-                self.approved_revision != self.nearby_revision):
+        if (not getattr(self, 'velocity_servo', False) and not getattr(self, 'trial_zero_feedforward', False) and not self.boundary
+                and self.frozen_revision is None and self.fresh() and self.approved_revision != self.nearby_revision):
             estimate = self.feedforward_samples.get(self.approved_revision)
             stamp = self.exposure_stamps.get(self.approved_revision, 0.)
             if estimate is not None and 0. <= self.clock_s()-stamp <= self.visual['max_age_s']:
                 error = self.approved_target[:3]-actual[:3]
                 self.linear_feedforward[:] = position_feedforward(
                     estimate, error, self.visual['feedforward_position_band_m'])
-        twist = super().control_twist(actual, linear_feedforward=self.linear_feedforward)
+                if self.visual.get('workpoint_feedforward'):
+                    angular = self.angular_feedforward_samples.get(self.approved_revision)
+                    if angular is not None:
+                        self.linear_feedforward[:] = estimate
+        if getattr(self, 'velocity_servo', False):
+            live = (not self.boundary and self.frozen_revision is None
+                      and self.fresh() and self.approval_fresh() and self.approved_revision != self.nearby_revision)
+            sample = self.approved_sample_time if self.approved_sample_time is not None else self.approved_target_time
+            moving = (live and self.approved_revision != self.feedforward_restart_revision
+                      and not getattr(self, 'trial_zero_feedforward', False))
+            self.feedforward_state = ('boundary' if self.boundary else 'frozen' if self.frozen_revision is not None
+                                      else 'nearby' if self.approved_revision == self.nearby_revision
+                                      else 'stale' if not live else 'restart' if not moving else 'tracking')
+            stable = (live and self.stationary_since is not None and self.approved_revision == self.revision
+                      and self.stamp-self.stationary_since >= self.config['hold_settle_time'])
+            if stable:
+                dp, dr = pose_error(self.approved_target, actual)
+                if isinstance(getattr(self, 'priority', None), VisualQP) and self.goal.normal is not None:
+                    dr = normal_error(self.approved_target, actual)
+                # Enter at the normal hold tolerance; leave promptly on new
+                # target evidence or measured travel outside the noise band.
+                distance = self.config['hold_position_tolerance']
+                if self.resting:
+                    distance = max(distance, self.visual['stationary_position_m'])
+                if np.linalg.norm(dp) <= distance and np.linalg.norm(dr) <= self.config['hold_orientation_tolerance']:
+                    if not self.resting:
+                        self.controller.reset()
+                    self.resting = True
+                    if isinstance(getattr(self, 'priority', None), VisualQP) and self.guard_state == 'running':
+                        # Count fresh, verified stationary ticks in the same
+                        # recovery ramp. Otherwise a long valid hold followed by
+                        # a new motion multiplies the QP startup slew twice.
+                        self.advance_recovery()
+                    self.feedforward_state = 'stationary_hold'
+                    return np.zeros(6)
+            self.resting = False
+            velocity = acceleration = None
+            if moving and self.visual.get('center_alpha_beta') and not self.visual.get('workpoint_feedforward'):
+                velocity = self.feedforward_samples.get(self.approved_revision)
+                acceleration = self.acceleration_samples.get(self.approved_revision)
+                if self.config.get('control', {}).get('adaptive_estimator') and self.goal.normal is not None:
+                    angular = self.angular_feedforward_samples.get(self.approved_revision)
+            feedback_age = 0.
+            if self.config.get('control', {}).get('tracking_response_s'):
+                feedback_age = max(0., self.clock_s()-self.feedback.stamp)
+            options = {}
+            if isinstance(self.controller, ExposureController) and isinstance(getattr(self, 'priority', None), VisualQP):
+                if self.visual.get('depth_trend'):
+                    self.controller.depth_trend = self.approved_revision in self.trend_revisions
+                    self.controller.square_motion = self.visual.get('square_motion', False)
+                # Static evidence is valid only for this revision and its original visual deadline.
+                if stable and moving and self.approval_exposure == self.stamp:
+                    options['static_valid_until'] = self.deadlines[self.approved_revision]
+            twist = self.controller.update(self.approved_target, actual, time.monotonic(), sample,
+                                           self.scale, feedforward_active=moving, actual_time=self.feedback.stamp,
+                                           received_time=self.approved_target_time, feedback_age_s=feedback_age,
+                                           measured_target_velocity=velocity, measured_target_acceleration=acceleration,
+                                           measured_rotation_motion=angular,
+                                           measured_target_speed_limit=self.visual['feedforward_max_mps'],
+                                           prediction_trim_s=self.trim_samples.get(self.approved_revision, 0.),
+                                           limit_pursuit=self.visual.get('limit_pursuit', False), **options)
+            self.linear_feedforward[:] = self.controller.tracking_feedforward[:3]
+            if moving:
+                if np.any(self.linear_feedforward):
+                    self.feedforward_state = 'active'
+                elif velocity is None:
+                    self.feedforward_state = 'no_estimate'
+                elif not np.any(velocity):
+                    self.feedforward_state = 'motion_gate'
+                elif self.controller.prediction_expired:
+                    self.feedforward_state = 'expired'
+                else:
+                    self.feedforward_state = 'zero_prediction'
+        else:
+            twist = super().control_twist(actual, linear_feedforward=self.linear_feedforward, angular_feedforward=angular)
+        if getattr(self, 'trial_log', None) is not None:
+            self.trial_command = (self.controller.desired_twist.tolist(), twist.tolist(), actual.tolist())
         return self.shape_view(actual, twist)
 
     def current_view(self):
         if (self.view_source_ok and self.view is not None and self.raw_goal is not None
-                and self.raw_goal.correcting and self.raw_goal.corners is not None and self.fresh()):
+                and (self.visual['tracking_mode'] == 'center_only' or self.raw_goal.correcting)
+                and self.raw_goal.corners is not None and self.fresh()):
             return self.view
         return None
 
@@ -1049,6 +1600,14 @@ class VisualBackend(Backend):
         view = self.current_view()
         self.view_margin, self.view_limited = None, False
         if view is not None:
+            if getattr(self, 'corner_motion', None) is not None:
+                view.forecast = self.corner_motion.forecast(self.clock_s(), view.horizon)
+            if (isinstance(getattr(self, 'priority', None), VisualQP) and not self.start_pending
+                    and not self.boundary and self.guard_state == 'running' and self.frozen_revision is None
+                    and self.goal.normal is not None):
+                margin = view.margin(view.project(self.raw_goal.corners, matrix(actual) @ view.ec)[0])
+                self.view_margin = margin if np.isfinite(margin) else None
+                return twist
             shaped, margin, self.view_limited = view.shape(
                 self.raw_goal.corners, actual, twist, self.config['control']['linear_speed']*self.scale)
             self.view_margin = margin if np.isfinite(margin) else None
@@ -1060,18 +1619,72 @@ class VisualBackend(Backend):
             return shaped
         return twist
 
-    def joint_velocity(self, q, twist):
+    def connector_clearance(self, q):
+        probe = getattr(self, 'connector', None)
+        return probe.sample(q) if probe is not None else None
+
+    def connector_scale(self, clearance, velocity):
+        if clearance is None:
+            return 1.
+        self.connector_gap_mm = float(1000.*clearance.distance)
+        self.clearance_scale = float(clearance.approach_scale(velocity, self.priority.previous, self.config))
+        return self.clearance_scale
+
+    def joint_velocity(self, q, twist, *, moving_reference=False):
         view = self.current_view()
         reference = self.braking_reference()
+        normal_axis = None
+        align_normal = (self.visual.get('workpoint_feedforward') or
+                        (getattr(self, 'velocity_servo', False) and self.visual['tracking_mode'] == 'normal_align'))
+        if align_normal and self.frozen_revision is None and self.fresh() and self.goal.normal is not None:
+            normal_axis = matrix(self.model.pose(q))[:3, 2]
+        self.normal_task_active = moving_reference and normal_axis is not None
+        relief = getattr(self, 'roll_relief', None)
+        if relief is not None and not (
+                moving_reference and normal_axis is not None and view is not None and self.active
+                and not self.start_pending and not self.boundary and not self.view_limited
+                and self.guard_state == 'running' and self.approved_revision != self.nearby_revision
+                and self.approval_fresh() and self.goal.correcting):
+            relief.idle('ineligible')
+            relief = None
+        clearance = self.connector_clearance(q)
+        period = None if self.last_jog_tick is None else self.tick_started-self.last_jog_tick
+        unified = moving_reference and normal_axis is not None and isinstance(getattr(self, 'priority', None), VisualQP)
+        workspace = None
+        if unified:
+            queued = self.model.pose(q if reference is None else reference)[:3]
+            workspace = (np.asarray(self.visual['workspace_min_m']), np.asarray(self.visual['workspace_max_m']), queued)
         velocity, self.joint_constraint_scale = tracking_step(
             q, twist, self.model, self.config, self.scale,
             self.preview_q if self.approved_target is not None else None,
             reference=reference, position_first=view is not None and bool(np.any(twist[3:])),
-            envelope=self.joint_stopping_envelope(q))
-        if view is not None and np.any(velocity):
+            envelope=self.joint_stopping_envelope(q), normal_axis=normal_axis, relief=relief, clearance=clearance, period=period,
+            priority=getattr(self, 'priority', None) if moving_reference else None,
+            view_distance=self.visual.get('distance_m') if view is not None else None,
+            view_constraint=(view, self.raw_goal.corners) if unified and view is not None else None,
+            workspace=workspace,
+            moving_goal=(self.approved_target, self.controller.tracking_goal, self.controller.tracking_feedforward)
+                if moving_reference and getattr(self, 'velocity_servo', False) else None)
+        if unified:
+            self.view_limited = self.view_limited or self.priority.metrics.get('view_limited', False)
+        elif view is not None and np.any(velocity):
             scale = view.joint_scale(self.raw_goal.corners, self.model.pose(q), self.model.jacobian(q) @ velocity)
+            if scale < 1. and relief is not None and relief.reason in ('active', 'avoiding'):
+                # Do not sacrifice camera visibility for extra joint clearance.
+                relief.idle('view')
+                velocity, self.joint_constraint_scale = tracking_step(
+                    q, twist, self.model, self.config, self.scale,
+                    self.preview_q if self.approved_target is not None else None,
+                    reference=reference, position_first=bool(np.any(twist[3:])),
+                    envelope=self.joint_stopping_envelope(q), normal_axis=normal_axis,
+                    priority=getattr(self, 'priority', None), period=period,
+                    view_distance=self.visual.get('distance_m'),
+                    moving_goal=(self.approved_target, self.controller.tracking_goal,
+                                 self.controller.tracking_feedforward))
+                scale = view.joint_scale(self.raw_goal.corners, self.model.pose(q), self.model.jacobian(q) @ velocity)
             self.view_limited = self.view_limited or scale < 1.
             velocity *= scale
+        velocity *= self.connector_scale(clearance, velocity)
         self.workspace_constraint_scale = self.workspace_speed_scale(q, velocity)
         return velocity*self.workspace_constraint_scale
 
@@ -1099,7 +1712,9 @@ class VisualBackend(Backend):
         velocity = velocity*self.bound_speed_scale(q, velocity)
         req = GetStateValidity.Request(group_name='arm')
         req.robot_state.joint_state.name = JOINTS
-        req.robot_state.joint_state.position = (q+velocity/self.config['rate']).tolist()
+        reference = (self.model.planning_joints(q, self.config.get('zero_feedback_tolerance', 0.))
+                     if self.mode == 'real' else q)
+        req.robot_state.joint_state.position = (reference+velocity/self.config['rate']).tolist()
         self.first_step = self.validity.call_async(req)
         self.step_requested = time.monotonic()
         rev, generation, epoch = self.approved_revision, self.generation, self.guard_info['epoch']
@@ -1143,6 +1758,11 @@ class VisualBackend(Backend):
             self.request_motion(True, prepared_epoch=epoch, valid_until=deadline, checked_joints=checked_joints)
 
     def retreat_step_ok(self, q, actual, velocity):
+        for axis, inward in self.retreat_axes:
+            if axis == 3 and self.j4_brake_reserve:
+                clearance = q[3]-self.model.lower[3] if inward > 0 else self.model.upper[3]-q[3]
+                if clearance <= self.j4_brake_reserve:
+                    return False
         if not self.inward(q, velocity):
             return False
         if (self.boundary in VISION_HOLDS and self.approved_revision == self.nearby_revision
@@ -1242,7 +1862,8 @@ class VisualBackend(Backend):
             # Servo can have one unpublished knot ahead of Guard's last
             # accepted one. Reserve it and the next command tick.
             motion.append((position, velocity, 2./self.config['rate']+time.monotonic()-received))
-        return stopping_envelope(q, self.model, self.config, reference=self.braking_reference(), motion=motion)
+        return stopping_envelope(q, self.model, self.config, reference=self.braking_reference(),
+                                 motion=motion, j4_reserve=self.j4_brake_reserve)
 
     def brake_near_joint_limit(self, q):
         envelope = self.joint_stopping_envelope(q)
@@ -1302,6 +1923,49 @@ class VisualBackend(Backend):
         faces = joint_boundary(q, self.model.lower, self.model.upper, self.config['joint_margin']*2., direction)
         return faces or IK_HOLD
 
+    def wrist_goal_changed(self, target):
+        return (np.linalg.norm(target[:3]-self.wrist_hold_pose[:3]) > self.visual['stationary_position_m']
+                or np.linalg.norm(normal_error(target, self.wrist_hold_pose)) >
+                np.deg2rad(self.visual['stationary_angle_deg']))
+
+    def wrist_stalled(self, q, actual):
+        # Compare the full visual goal across partial IK retries. An occasional
+        # full IK approval does not imply the measured tool has made progress.
+        progress = getattr(self, 'wrist_progress', None)
+        if progress is None:
+            return False
+        if (self.goal.normal is None or self.frozen_revision is not None or
+                not self.fresh() or not self.approval_fresh()):
+            progress.reset()
+            return False
+        close = []
+        for i in (3, 4, 5):
+            if q[i]-self.model.lower[i] < np.deg2rad(12.):
+                close.append(f'J{i+1} 近下限')
+            elif self.model.upper[i]-q[i] < np.deg2rad(12.):
+                close.append(f'J{i+1} 近上限')
+        if not close:
+            progress.reset()
+            return False
+        target = self.goal.pose
+        errors = (np.linalg.norm(target[:3]-actual[:3]), np.linalg.norm(normal_error(target, actual)))
+        stamp = self.feedback.stamp
+        if progress.samples and stamp-progress.samples[-1][0] > self.visual['max_age_s']:
+            progress.reset()
+        if progress.samples and (
+                np.linalg.norm(target[:3]-self.wrist_reference[:3]) > 2*self.visual['stationary_position_m'] or
+                np.linalg.norm(normal_error(target, self.wrist_reference)) > 2*np.deg2rad(self.visual['stationary_angle_deg'])):
+            progress.reset()
+        if not progress.samples:
+            self.wrist_reference = target.copy()
+        limited = errors[0] <= .008 and errors[1] > np.deg2rad(5.)
+        if not progress.update(stamp, errors, (self.config['hold_position_tolerance'],
+                                              self.config['hold_orientation_tolerance']),
+                               limited=limited, position_first=True):
+            return False
+        self.wrist_detail = '、'.join(close) + f'，法向偏差 {np.rad2deg(errors[1]):.1f}°'
+        return True
+
     def approach_stalled(self, actual):
         goal = self.goal.pose
         tolerances = (self.config['hold_position_tolerance'], self.config['hold_orientation_tolerance'])
@@ -1334,18 +1998,77 @@ class VisualBackend(Backend):
         return max(0., 1.-overdue/self.visual['brake_window_s'])
 
     def publish_twist(self, values, *, joint_step=None):
-        super().publish_twist(values, joint_step=joint_step)
-        self.last_joint_speed = joint_step[1].copy() if joint_step is not None else np.zeros(6)
+        jog = super().publish_twist(values, joint_step=joint_step)
+        self.last_jog_tick = self.tick_started if jog is not None and np.any(values) else None
+        self.last_joint_speed = np.asarray(jog.velocities) if jog is not None else np.zeros(6)
+        if (isinstance(getattr(self, 'priority', None), VisualQP) and joint_step is not None
+                and self.priority.metrics.get('solver') == 'joint_qp'):
+            achieved = self.model.jacobian(joint_step[0]) @ self.last_joint_speed
+            self.controller.accept_velocity(achieved)
+            self.priority.metrics['achieved'] = achieved.tolist()
+        if getattr(self, 'trial_log', None) is not None and jog is not None:
+            desired, limited, tcp = self.trial_command or (None, None, None)
+            self.trial_command = None
+            if tcp is None and self.active:
+                sample = getattr(self, 'tick_feedback_pose', None)
+                if sample is not None and sample[0] == self.feedback.stamp:
+                    tcp = sample[1]
+            if tcp is None and self.active and self.record_trial_observations and self.feedback.q is not None:
+                tcp = self.model.pose(self.feedback.q).tolist()
+            self.trial_log.write(json.dumps(dict(
+                command_stamp=stamp_seconds(jog), feedback_stamp=self.feedback.stamp,
+                tick_monotonic_s=self.tick_started, feedback_received_monotonic_s=getattr(self.feedback, 'received', None),
+                feedback_tcp_pose=tcp, approved_target=None if self.approved_target is None else self.approved_target.tolist(),
+                joints_rad=None if self.feedback.q is None else self.feedback.q.tolist(),
+                jog_rad_s=self.last_joint_speed.tolist(), speed_scale=self.scale, guard=self.guard_state,
+                active=self.active, generation=self.generation, approved_revision=self.approved_revision,
+                nearby_approach=getattr(self, 'nearby_motion', ''),
+                approved_exposure_s=self.approval_exposure,
+                guard_visual_mode=self.guard_info.get('visual_mode'), guard_epoch=self.guard_info.get('epoch'),
+                waiting=self.waiting_frame, boundary=self.boundary, joint_brake_reason=self.joint_brake_reason,
+                joint_bound_scale=self.bound_scale, joint_constraint_scale=self.joint_constraint_scale,
+                workspace_scale=self.workspace_constraint_scale, view_limited=self.view_limited,
+                target_id=self.aruco_selection.locked if self.target_type == 'aruco' else getattr(self, 'trial_identity', 'chessboard'),
+                position_normal=self.normal_task_active, servo_code=getattr(self, 'servo_code', None),
+                stop_servo_code=self.guard_info.get('stop_servo_code'),
+                connector_gap_mm=self.connector_gap_mm,
+                clearance_scale=self.clearance_scale,
+                task_priority=self.priority.metrics if getattr(self, 'priority', None) is not None and desired is not None else None,
+                motion_diagnostics=getattr(self.controller, 'motion_diagnostics', None) if desired is not None else None,
+                prediction_trim_s=self.trim_samples.get(self.approved_revision),
+                estimated_oscillation_hz=getattr(getattr(self, 'workpoint_motion', None), 'oscillation_hz', None),
+                feedforward_state=getattr(self, 'feedforward_state', None),
+                roll_relief_state=getattr(getattr(self, 'roll_relief', None), 'reason', None),
+                estimated_velocity_mps=(self.feedforward_samples[self.approved_revision].tolist()
+                    if self.approved_revision in self.feedforward_samples else None),
+                estimated_acceleration_mps2=(self.acceleration_samples[self.approved_revision].tolist()
+                    if self.approved_revision in self.acceleration_samples else None),
+                linear_feedforward_mps=self.linear_feedforward.tolist(),
+                pbvs=getattr(self.controller, 'linear_trial', None) if desired is not None else None,
+                frozen=self.frozen_revision is not None, desired_twist=desired, limited_twist=limited))+'\n')
+
+    def advance_recovery(self):
+        self.recovery_weight = min(1., self.recovery_weight +
+                                   1./(self.config['rate']*self.visual['brake_window_s']))
 
     def send_tracking_step(self, q, velocity, command, deadline):
         # Smooth the return from a camera gap at the existing servo tick rate.
-        self.recovery_weight = min(1., self.recovery_weight +
-                                   1./(self.config['rate']*self.visual['brake_window_s']))
+        VisualBackend.advance_recovery(self)
         self.bound_scale = self.bound_speed_scale(q, velocity*self.recovery_weight)
         weight = self.recovery_weight*self.bound_scale
         velocity = velocity*weight
         self.last_command = command*(weight*self.workspace_constraint_scale)
         self.publish_twist(self.last_command, joint_step=(q, velocity))
+        stamp = getattr(self, 'approval_exposure', None)
+        if (stamp is not None and self.frozen_revision is None and np.any(velocity)
+                and self.approved_revision != getattr(self, 'command_revision', None)
+                and getattr(self, 'approval_time', None) is not None):
+            self.command_revision = self.approved_revision
+            now = time.monotonic()
+            self.log.write(json.dumps(dict(event='tracked_command', source_stamp=stamp, revision=self.approved_revision,
+                exposure_to_command_s=self.clock_s()-stamp,
+                receive_to_approval_s=self.approval_time-self.approved_target_time,
+                approval_to_command_s=now-self.approval_time))+'\n')
         if self.frozen_revision is not None:
             deadline = self.observation_deadline(self.miss_stamp, self.miss_received)
         else:
@@ -1380,6 +2103,8 @@ class VisualBackend(Backend):
             weight = 0.
         self.recovery_weight = max(0., weight)
         velocity = velocity*self.recovery_weight
+        weight = self.connector_scale(self.connector_clearance(q), velocity)
+        velocity *= weight
         workspace_scale = self.workspace_speed_scale(q, velocity)
         velocity *= workspace_scale
         reason = self.blocked(q, velocity)
@@ -1389,7 +2114,7 @@ class VisualBackend(Backend):
             return
         scale = self.bound_speed_scale(q, velocity)
         velocity = velocity*scale
-        self.last_command = twist*(self.recovery_weight*scale*workspace_scale)
+        self.last_command = twist*(self.recovery_weight*weight*scale*workspace_scale)
         if np.any(velocity):
             self.publish_twist(self.last_command, joint_step=(q, velocity))
         elif self.fresh() or self.frozen_revision is not None:
@@ -1401,6 +2126,14 @@ class VisualBackend(Backend):
             self.revoke_visual_command()
 
     def tick(self):
+        self.tick_started = time.monotonic()
+        self.normal_task_active = False
+        self.connector_gap_mm, self.clearance_scale = None, 1.
+        self.feedforward_state = 'no_tracking_command'
+        if getattr(self, 'roll_relief', None) is not None:
+            self.roll_relief.reason = 'idle'
+        self.tick_feedback_pose = None
+        self.trial_command = None
         self.joint_brake_reason = ''
         self.heartbeat.publish(Float64(data=time.time()))
         if not self.ensure_switched():
@@ -1415,6 +2148,8 @@ class VisualBackend(Backend):
                 if self.first_step and time.monotonic()-self.step_requested > 1.:
                     raise ValueError('视觉首段碰撞检查超时')
                 q, actual = self.actual()
+                if getattr(self, 'trial_log', None) is not None:
+                    self.tick_feedback_pose = self.feedback.stamp, actual.tolist()
                 ready = self.observation_ready()
                 if (self.guard_state == 'running' and not self.boundary and self.goal is not None and
                         self.brake_near_joint_limit(q)):
@@ -1445,7 +2180,7 @@ class VisualBackend(Backend):
                             self.approval_fresh() and (self.allows_pending_retreat_target() or
                                                        self.approved_revision == self.revision)):
                         candidate = self.control_twist(actual)
-                        velocity = self.joint_velocity(q, candidate)
+                        velocity = self.joint_velocity(q, candidate, moving_reference=True)
                         if self.retreat_step_ok(q, actual, velocity):
                             if self.boundary in (LOST_HOLD, ARRIVED_HOLD, NEARBY_HOLD, STALLED_HOLD):
                                 self.event('target_reacquired', '棋盘重新可见，新目标已验证，恢复跟踪')
@@ -1488,13 +2223,16 @@ class VisualBackend(Backend):
                     else:
                         limit = self.config['linear_speed']*self.scale
                         command[:3] = self.previous_linear*min(1., limit/max(np.linalg.norm(self.previous_linear), 1e-12))
-                    velocity = self.joint_velocity(q, command)
+                    velocity = self.joint_velocity(q, command, moving_reference=self.approval_fresh())
                     reason = self.blocked(q, velocity)
                     if reason:
                         self.enter_boundary(reason, joint_step=(q, velocity))
                         command[:] = 0.
                     elif self.frozen_revision is not None and self.frozen_stalled(q, actual, velocity):
                         self.enter_boundary(STALLED_HOLD, joint_step=(q, velocity))
+                        return
+                    elif self.wrist_stalled(q, actual):
+                        self.enter_boundary(WRIST_HOLD, joint_step=(q, velocity))
                         return
                     elif self.fresh() and self.approval_fresh() and self.nearby_motion and (
                             self.approved_revision == self.nearby_revision) and self.approach_stalled(actual):
@@ -1542,6 +2280,7 @@ class VisualBackend(Backend):
 
     def visual_status(self):
         g = self.goal
+        branch = '中心跟踪 · 锁定工具姿态' if self.visual['tracking_mode'] == 'center_only' else LABEL[bool(g and g.correcting)]
         visible = g is not None and self.frozen_revision is None and self.fresh()
         detail = self.reason
         input_detail = self.input_reason
@@ -1561,6 +2300,8 @@ class VisualBackend(Backend):
                 limit = self.candidate_boundary(g.pose) if self.raw_goal is not None else ''
                 target = f' · 完整目标触及{limit}，验证接近点' if limit else ''
                 detail = f'棋盘可见{target} · {phase}'
+                if self.boundary == WRIST_HOLD:
+                    detail = f'{self.wrist_detail} · {WRIST_HOLD} · {phase}'
             else:
                 detail = f'{self.boundary} · {phase}'
         elif self.boundary:
@@ -1582,7 +2323,14 @@ class VisualBackend(Backend):
             detail = '正在验证可行接近点' + (' · 沿已验证目标接近' if self.approval_fresh() else ' · 原位等待')
         elif self.active and self.guard_state == 'running' and g is not None:
             detail = ('接近关节边界，跟踪减速 · ' if min(self.bound_scale, self.joint_constraint_scale) < .999
-                      else '') + LABEL[g.correcting]
+                      else '') + branch
+            relief = getattr(getattr(self, 'roll_relief', None), 'reason', None)
+            if relief == 'active':
+                detail += ' · 零空间避限中'
+            elif relief == 'avoiding':
+                detail += ' · 零空间避让连接件'
+            if self.clearance_scale < .999:
+                detail += ' · 连接件接近前臂，减速'
             if self.view_limited and self.fresh():
                 detail += ' · 视野约束'
             if self.workspace_constraint_scale < .999:
@@ -1597,17 +2345,18 @@ class VisualBackend(Backend):
                 input_detail = '上次停止：'+self.reason
             else:
                 prefix = '' if self.reason == '等待反馈' else self.reason+' · '
-                detail = prefix+'预览 · '+LABEL[g.correcting]
+                detail = prefix+'预览 · '+branch
         tcp_center = (self.geometry.ec[:3, :3] @ g.camera_center + self.geometry.ec[:3, 3]
                       if visible else None)
         if visible:
-            tolerance = self.visual['normal_tolerance_deg']
             if g.alpha is not None:
-                detail += f' | 垂直偏差 {g.alpha:.1f}°（容差 {tolerance:g}°）'
+                detail += f' | 垂直偏差 {g.alpha:.1f}°（目标 0°）'
             detail += f' | TCP 距离 {np.linalg.norm(tcp_center)*100:.1f} cm，横偏 {np.linalg.norm(tcp_center[:2])*1000:.1f} mm'
+        if self.live_camera:
+            detail = '实景预演（模拟机械臂） · ' + detail
         status = dict(state=self.target_text(detail),
             servo_ready=self.switched and self.ik.service_is_ready() and self.gate.service_is_ready(),
-            visual_branch=LABEL[g.correcting] if g is not None else None,
+            visual_branch=branch if g is not None else None, tracking_mode=self.visual['tracking_mode'],
             angle_deg=g.alpha if visible else None,
             boundary='' if self.boundary in VISION_HOLDS else self.boundary,
             waiting_for_target=self.active and (g is None or self.boundary in (LOST_HOLD, ARRIVED_HOLD,
@@ -1627,8 +2376,15 @@ class VisualBackend(Backend):
             view_limited=self.view_limited and visible,
             tcp_center_m=tcp_center.tolist() if tcp_center is not None else None, source_ok=self.source_ok,
             camera_center_m=g.camera_center.tolist() if g else None, input_detail=self.target_text(input_detail))
+        if getattr(self, 'local_rgbd', False):
+            status['sim_tracking_display'] = True
+        if getattr(self, 'priority', None) is not None:
+            status.update(position_normal=self.normal_task_active,
+                          roll_error_deg=self.priority.metrics.get('roll_deg') if self.normal_task_active else None,
+                          servo_code=self.servo_code, connector_gap_mm=self.connector_gap_mm,
+                          clearance_scale=self.clearance_scale, roll_relief_state=getattr(self.roll_relief, 'reason', None))
         if hasattr(self, 'aruco_selection'):
-            name, count, _, _, _ = self.aruco_options
+            name, count = self.aruco_options[:2]
             status.update(visual_target_type=self.target_type, visual_target_selectable=bool(self.can_select_target()),
                           visual_aruco_dictionary=name, visual_aruco_count=count,
                           visual_requested_id=self.aruco_selection.requested,
@@ -1639,17 +2395,21 @@ class VisualBackend(Backend):
 
     def diagnostics(self):
         status = self.visual_status()
-        status.update(active=self.active, guard=self.guard_state, generation=self.generation,
+        status.update(controller='mit_tracking' if getattr(self, 'velocity_servo', False) else 'direct_pbvs', active=self.active, guard=self.guard_state, generation=self.generation,
                       joint_bound_speed_scale=self.bound_scale,
                       joint_constraint_scale=self.joint_constraint_scale,
                       joint_brake_reason=self.joint_brake_reason,
-                      linear_feedforward_mps=self.linear_feedforward.tolist(),
+                      estimated_acceleration_mps2=(self.acceleration_samples[self.approved_revision].tolist()
+                    if self.approved_revision in self.acceleration_samples else None),
+                linear_feedforward_mps=self.linear_feedforward.tolist(),
                       approved=self.approved_target.tolist() if self.approved_target is not None else None,
                       guard_stop={k: self.guard_info.get(k) for k in (
                           'stop_generation', 'gate_closed', 'stop_settled', 'stop_confirmed')},
+                      approved_exposure_s=self.exposure_stamps.get(self.approved_revision),
+                      diagnostic_time_s=self.clock_s(), feedback_stamp_s=self.feedback.stamp,
                       received=self.received, bracket_s=self.gap, command=self.last_command.tolist())
         if self.feedback.q is not None:
-            status.update(measured_joints_rad=self.feedback.q.tolist(),
+            status.update(feedback_tcp_m=self.model.pose(self.feedback.q)[:3].tolist(), measured_joints_rad=self.feedback.q.tolist(),
                           requested_joint_speed_rad_s=self.last_joint_speed.tolist())
         if (measured := self.fresh_measured_motion()) is not None:
             status['measured_joint_speed_rad_s'] = measured[0].tolist()
@@ -1684,6 +2444,10 @@ class VisualBackend(Backend):
         self.log.write(json.dumps(status, ensure_ascii=False)+'\n')
 
     def destroy_node(self):
+        if self.endpoint_log is not None:
+            self.endpoint_log.close()
+        if self.trial_log is not None:
+            self.trial_log.close()
         self.log.close()
         super().destroy_node()
 

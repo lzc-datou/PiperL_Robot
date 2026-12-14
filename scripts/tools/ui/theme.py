@@ -4,20 +4,30 @@ from pathlib import Path
 from PyQt5 import QtCore, QtGui, QtSvg, QtWidgets
 
 
+BODY_PX = 19
+COMPACT_PX = 16
+SPACING = (4, 8, 12, 16, 24)
+COLORS = dict(surface='#f5f5f2', base='#ffffff', text='#222b2a', secondary='#4e5956',
+              accent='#5152cc', alternate='#eeefed', muted='#abb3b0',
+              danger='#bd2a3c', online='#258566', offline='#858b88')
+
+
 def stylesheet(compact=False):
     source = (Path(__file__).parent / 'theme.qss').read_text(encoding='utf-8')
-    return source.replace('@BODY@', '16' if compact else '19').replace(
+    for name, color in COLORS.items():
+        source = source.replace('@'+name.upper()+'@', color)
+    return source.replace('@BODY@', str(COMPACT_PX if compact else BODY_PX)).replace(
         '@ASSET@', Path(__file__).parent.as_posix())
 
 
 def apply_theme(widget, compact=False):
     palette = widget.palette()
     for role, color in (
-        (QtGui.QPalette.Window, '#f5f5f2'), (QtGui.QPalette.Base, '#ffffff'),
-        (QtGui.QPalette.WindowText, '#222b2a'), (QtGui.QPalette.Text, '#222b2a'),
-        (QtGui.QPalette.AlternateBase, '#eeefed'), (QtGui.QPalette.Highlight, '#5152cc'),
-        (QtGui.QPalette.Link, '#5152cc'), (QtGui.QPalette.HighlightedText, '#ffffff'),
-        (QtGui.QPalette.Mid, '#abb3b0'), (QtGui.QPalette.BrightText, '#bd2a3c'),
+        (QtGui.QPalette.Window, COLORS['surface']), (QtGui.QPalette.Base, COLORS['base']),
+        (QtGui.QPalette.WindowText, COLORS['text']), (QtGui.QPalette.Text, COLORS['text']),
+        (QtGui.QPalette.AlternateBase, COLORS['alternate']), (QtGui.QPalette.Highlight, COLORS['accent']),
+        (QtGui.QPalette.Link, COLORS['accent']), (QtGui.QPalette.HighlightedText, COLORS['base']),
+        (QtGui.QPalette.Mid, COLORS['muted']), (QtGui.QPalette.BrightText, COLORS['danger']),
     ):
         palette.setColor(role, QtGui.QColor(color))
     widget.setPalette(palette)
@@ -73,7 +83,7 @@ class StatusIndicator(QtWidgets.QLabel):
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
         painter.setPen(QtCore.Qt.NoPen)
-        painter.setBrush(QtGui.QColor('#258566' if self.online else '#858b88'))
+        painter.setBrush(QtGui.QColor(COLORS['online'] if self.online else COLORS['offline']))
         painter.drawEllipse(QtCore.QPointF(6, self.height() / 2), 4.5, 4.5)
 
 

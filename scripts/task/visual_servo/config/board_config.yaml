@@ -1,0 +1,10 @@
+# 默认跟踪对象。可选 aruco 或 chessboard，修改后重启任务。
+target: aruco
+aruco:
+  dictionary: DICT_ARUCO_ORIGINAL
+  marker_size_m: 0.060  # 黑框外边长，米
+  marker_sizes_m: {}    # 不同尺寸按 ID 覆盖，例如 {582: 0.140}
+chessboard:
+  columns: 8            # 每行内角点数
+  rows: 11              # 每列内角点数
+  square_size_mm: 15.0  # 单格边长，毫米

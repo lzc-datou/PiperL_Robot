@@ -1,18 +1,17 @@
 # 实用工具目录
 
-从下表选择要执行的操作。配合实机手柄采样或监控时，命令开头的 `PIPERL_ROS_DOMAIN_ID=64` 应与手柄一致。直接读取 CAN、设备检查和离线计算均可省略域号。
+与实机手柄配合采样或监控时，保持 `PIPERL_ROS_DOMAIN_ID` 一致（手柄示例为 `64`）；纯 CAN 读取与离线工具无需指定域号。
 
-工具按用途放在独立子目录，每类 README 提供运行条件、入口、参数与输出。环境与构建入口保留在 `scripts/piperl/`。
-
-| 工具 | 用途 |
+| 工具 | 作用 |
 | --- | --- |
-| [gamepad_control](gamepad_control/README.md) | 单关节点动、基座轴、工具轴或工件轴笛卡尔点动、单轴步进和所选 TCP 姿态调整，支持仿真与实机 |
-| [control_panel](control_panel/README.md) | 硬件准备：CAN 连接、使能、重置、回零与阻尼急停 |
-| [monitoring](monitoring/README.md) | CAN 关节和 TCP 位姿监控、范围记录、点位保存及只读手柄链路采样 |
-| [tcp_calibration](tcp_calibration/README.md) | 标定点采样、工具坐标系定义、TCP 参数保存及 MoveIt 导出 |
-| [handeye_calibration](handeye_calibration/README.md) | `preview` 一条命令启动 D405、棋盘格或 ArUco 检测及结果窗口；眼在手上标定采样 |
-| [d405_depth_accuracy](d405_depth_accuracy/README.md) | 用测针坐标对比 D405 深度和 RGB PnP 对 ArUco 四角的估计 |
-| [maintenance](maintenance/README.md) | 第一方文档链接、生成物与过期操作入口的只读审计 |
-| [ui](ui/README.md) | 独立 Python Qt 窗口共用的字体、色彩与控件样式 |
+| [gamepad_control](gamepad_control/README.md) | 手柄控制（单轴 / 笛卡尔 / 笛卡尔单轴、自定义 TCP、仿真与实机） |
+| [control_panel](control_panel/README.md) | 硬件准备：CAN 连接、使能、重置、回零、阻尼急停 |
+| [payload_identification](payload_identification/README.md) | 只读采集与回放，按 MIT 或 MoveJ 静态辨识末端质量与法兰系质心，可配对空载记录 |
+| [monitoring](monitoring/README.md) | 关节与 TCP 实时监控、关节范围记录、点位保存、手柄链路采样 |
+| [tcp_calibration](tcp_calibration/README.md) | 工具点与工具轴标定、独立复核、MoveIt / 手柄导出 |
+| [handeye_calibration](handeye_calibration/README.md) | D405 三合一预览与眼在手上标定 |
+| [d405_depth_accuracy](d405_depth_accuracy/README.md) | D405 深度、RGB PnP 与测针参考四角精度对比 |
+| [maintenance](maintenance/README.md) | 项目 Markdown 链接与规范只读审计 |
+| [ui](ui/README.md) | 独立 PyQt5 工具共用的样式与图标资源 |
 
-日常硬件操作统一使用控制面板，先连接并确认使能，再启动实机运动栈。手柄仿真不需要 CAN 或使能。完整入口见 [项目文档索引](../../docs/README.md)。
+日常硬件准备统一走 [控制面板](control_panel/README.md)，完整入口见 [文档目录](../../docs/README.md)。

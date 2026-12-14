@@ -4,6 +4,7 @@ import time
 import signal
 from copy import deepcopy
 import numpy as np
+from scipy.spatial.transform import Rotation
 import rclpy
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
@@ -18,9 +19,14 @@ from moveit_msgs.srv import GetPositionIK, ServoCommandType
 from moveit_msgs.msg import DisplayRobotState, ObjectColor
 from control_msgs.msg import JointJog, JointTrajectoryControllerState
 from trajectory_msgs.msg import JointTrajectory
+from piper_servo_tracking.msg import SimTrackingFrame
 from piper_servo_tracking.srv import PlanJointTarget, JointPlanCommand
-from .core import JOINTS, FreshJoints, RobotModel, normalized_pose, pose_error, load_config, surface_vertex_colors, joint_speed_limits, damped_joint_velocity
+from .core import JOINTS, FreshJoints, RobotModel, normalized_pose, pose_error, load_config, surface_vertex_colors, joint_speed_limits, moving_reference_velocity, damped_joint_velocity
 from .cartesian_control import CartesianController
+from .joint_velocity import coordinated_bounds
+from .task_priority import TaskPriority, brake_drag, stop_at_marker, normal_error, swing_target, tool_roll, limit_marker_roll, ROLL_LIMIT
+from .roll_relief import RollRelief
+from .clearance import connector_probe
 from .execution_feedback import ExecutionObserver
 from .ik_selection import make_ik_seeds, select_ik_candidate
 
@@ -46,8 +52,9 @@ class Backend(Node):
         self.declare_parameter('mode', 'sim')
         self.config = load_config(self.get_parameter('config_file').value,
                                   self.get_parameter('control_config_file').value or None)
-        self.controller = CartesianController(self.config['control'])
         control = self.config['control']
+        self.priority = TaskPriority() if control['hierarchical_ik'] else None
+        self.roll_relief = RollRelief() if control['nullspace'] else None
         self.execution_observer = ExecutionObserver(freshness=control['execution_feedback_timeout'],
             stable_window=control['observer_stable_window'], saturation_window=control['observer_saturation_window'],
             linear_noise=control['observer_linear_noise'], angular_noise=control['observer_angular_noise'],
@@ -55,6 +62,10 @@ class Backend(Node):
         self.execution_source_stamps = {}
         self.mode = self.get_parameter('mode').value
         self.model = RobotModel(self.get_parameter('robot_description').value)
+        vision = getattr(self, 'visual_mode', False)
+        self.connector = connector_probe(self, prefetch=True, vision=vision)
+        self.controller = CartesianController(control, smooth_marker=self.connector is not None and not vision)
+        self.servo_code = None
         self.feedback = FreshJoints()
         self.target = None
         self.approved_target = None
@@ -101,7 +112,10 @@ class Backend(Node):
         self.scale = self.config['default_speed_scale']
         self.guard_state, self.guard_reason = 'idle', '等待反馈'
         self.reason, self.reachability = '等待反馈', '未检查'
-        self.workspace_visible = True
+        paired = (self.mode == 'sim' and not vision and control['position_normal']
+                  and self.declare_parameter('sim_marker_display', False).value)
+        self.marker_display = self.create_publisher(SimTrackingFrame, 'sim/tracking_reference', 1) if paired else None
+        self.workspace_visible = not paired
         self.ik = self.create_client(GetPositionIK, 'compute_ik')
         self.switch = self.create_client(ServoCommandType, 'servo_node/switch_command_type')
         self.gate = self.create_client(SetBool, 'guard/enable')
@@ -115,9 +129,17 @@ class Backend(Node):
         self.status = self.create_publisher(String, 'status', qos)
         self.workspace_pub = self.create_publisher(MarkerArray, 'workspace', qos)
         self.ghost_pub = self.create_publisher(DisplayRobotState, 'target_robot_state', qos)
-        self.create_subscription(JointState, 'feedback/joint_states' if self.mode == 'real' else 'commanded_joint_states', self.on_feedback, 1)
+        # An exposure may precede image processing by several joint samples.
+        # Keep a short history only for an opt-in mock camera. Hardware and
+        # other tasks always take the most recent sample.
+        history = self.mode == 'sim' and vision and self.declare_parameter('sim_image_history', False).value
+        self.create_subscription(JointState, 'feedback/joint_states' if self.mode == 'real' else 'commanded_joint_states',
+                                 self.on_feedback, 4 if history else 1)
         self.create_subscription(String, 'guard/status', self.on_guard, 1)
-        self.create_subscription(JointTrajectory, 'servo/trajectory', self.on_servo_trajectory, 1)
+        if self.config['control']['joint_command_mode'] == 'mit_tracking':
+            self.create_subscription(JointState, 'control/mit_reference', self.on_mit_reference, 1)
+        else:
+            self.create_subscription(JointTrajectory, 'servo/trajectory', self.on_servo_trajectory, 1)
         self.create_subscription(JointTrajectoryControllerState, 'arm_controller/controller_state', self.on_controller_state, 1)
         self.create_subscription(Float64, 'panel/heartbeat', self.on_panel, 1)
         self.create_subscription(Float64, 'speed_scale', self.on_speed, 1)
@@ -129,7 +151,11 @@ class Backend(Node):
         self.create_service(SetBool, 'control_mode', self.mode_service)
         self.create_service(Trigger, 'plan', self.plan_service)
         self.create_service(Trigger, 'execute', self.execute_service)
-        self.server = InteractiveMarkerServer(self, 'target')
+        # Preserve press/pose/release edges sent together in one RViz update.
+        # Stale stamped poses still expire in on_marker.
+        marker_options = ({'feedback_sub_qos': QoSProfile(depth=8)}
+                          if self.mode == 'sim' and control['position_normal'] and not vision else {})
+        self.server = InteractiveMarkerServer(self, 'target', **marker_options)
         started = time.monotonic()
         self.workspace_triangles, resolution = self.model.workspace_surface(
             int(self.config['workspace_samples']), self.config['workspace_resolution'])
@@ -139,7 +165,8 @@ class Backend(Node):
                                f'{resolution:.3f} m, {time.monotonic()-started:.2f} s')
         self.publish_workspace()
         self.create_timer(1./self.config['rate'], self.tick)
-        self.create_timer(.05, self.validation_tick)
+        validation_period = min(.05, 1./self.config['rate']) if control['joint_command_mode'] == 'mit_tracking' else .05
+        self.create_timer(validation_period, self.validation_tick)
         self.create_timer(.1, self.publish_status)
         # The official RobotState display subscribes with volatile QoS. Replay the
         # cached visual state so a late/re-enabled RViz also receives the target.
@@ -162,8 +189,12 @@ class Backend(Node):
     def on_feedback(self, msg):
         previous_stamp = self.feedback.stamp
         self.feedback.update(msg.name, msg.position, msg.header.stamp.sec + msg.header.stamp.nanosec*1e-9)
+        if self.feedback.stamp <= previous_stamp or self.feedback.error:
+            return
+        if getattr(self, 'marker_display', None) is not None:
+            self.publish_marker_frame(msg.header.stamp, self.feedback.q)
         observer = getattr(self, 'execution_observer', None)
-        if observer is not None and self.feedback.stamp > previous_stamp and not self.feedback.error:
+        if observer is not None:
             try:
                 q = [msg.position[msg.name.index(name)] for name in JOINTS]
                 # Raw joint positions cover real firmware as well as sim;
@@ -171,6 +202,30 @@ class Backend(Node):
                 observer.observe_joints('measured', time.monotonic(), q, self.model)
             except (ValueError, IndexError):
                 pass  # An incomplete source never refreshes execution authority.
+
+    def publish_marker_frame(self, stamp, q):
+        """Pair the latest mouse sample with this feedback for display only."""
+        frame = SimTrackingFrame()
+        frame.header.stamp = stamp
+        frame.header.frame_id = 'base_link'
+        frame.feedback = q.tolist()
+        if self.control_mode == 'point':
+            frame.reference = SimTrackingFrame.POINT
+            if self.valid and self.ghost_revision == self.revision and self.preview_q is not None:
+                frame.preview = self.preview_q.tolist()
+                frame.has_target = True
+        else:
+            frame.reference = SimTrackingFrame.MARKER
+            # Pending approval is a preview. An explicitly rejected revision
+            # hides the ghost, never falling back to an earlier visible goal.
+            if self.target is not None and (self.valid or self.valid_revision != self.revision):
+                frame.marker = pose_message(self.target)
+                frame.has_target = True
+        self.marker_display.publish(frame)
+
+    def on_mit_reference(self, msg):
+        if list(msg.name) == JOINTS and self.fresh_execution_source('servo', msg.header.stamp):
+            self.execution_observer.observe_joints('servo', time.monotonic(), msg.position, self.model, msg.velocity)
 
     def on_servo_trajectory(self, msg):
         if not msg.points or len(msg.points[0].velocities) != len(msg.joint_names):
@@ -224,7 +279,9 @@ class Backend(Node):
     def on_guard(self, msg):
         data = json.loads(msg.data)
         previous = self.guard_state
+        self.velocity_settled = data.get('velocity_settled', True)
         self.guard_state, self.guard_reason = data['state'], data['reason']
+        self.servo_code = data.get('servo_code')
         self.guard_can_plan = data.get('can_plan', False)
         if self.guard_state == 'running' and previous != 'running':
             Backend.reset_controller(self)
@@ -325,7 +382,9 @@ class Backend(Node):
         sphere = Marker()
         sphere.type = Marker.SPHERE
         sphere.pose.orientation.w = 1.
-        sphere.scale.x = sphere.scale.y = sphere.scale.z = .06
+        # A 60 mm handle obscures the entire front tube in the D405 demo.
+        handle = .014 if getattr(self, 'config', {}).get('simulation_joint_coordinates') == 'driver' else .06
+        sphere.scale.x = sphere.scale.y = sphere.scale.z = handle
         sphere.color.r, sphere.color.g, sphere.color.b, sphere.color.a = 1., .75, .1, .8
         visual.markers.append(sphere)
         marker.controls.append(visual)
@@ -405,23 +464,51 @@ class Backend(Node):
             Backend.reset_controller(self)
             self.drag_client = msg.client_id
             self.drag_seen = time.monotonic()
+            # A press on the approved marker is a fresh sample of the same
+            # position. Never seed prediction from an unchecked drag pose.
+            if (self.config.get('control', {}).get('tracking_response_s') and
+                    self.approved_revision == self.revision and self.approved_target is not None):
+                try:
+                    pressed = pose_values(msg.pose)
+                except ValueError:
+                    return
+                if np.allclose(pressed, self.approved_target, rtol=0., atol=1e-9):
+                    self.approved_target_time = self.drag_seen
+                    self.controller.pressed_at = self.drag_seen
         elif msg.client_id == self.drag_client and msg.event_type == InteractiveMarkerFeedback.KEEP_ALIVE:
             self.drag_seen = time.monotonic()
         elif msg.event_type == InteractiveMarkerFeedback.POSE_UPDATE:
             if self.dragging and msg.client_id != self.drag_client:
                 self.stop_tracking('检测到其他拖动客户端')
                 return
-            self.update_target(msg.pose)
+            stamp = msg.header.stamp
+            if ((stamp.sec or stamp.nanosec) and
+                    getattr(self, 'config', {}).get('control', {}).get('joint_command_mode') == 'mit_tracking'):
+                # Preserve sample intervals across variable DDS queue and IK delays.
+                age = (self.get_clock().now().nanoseconds - (stamp.sec*10**9+stamp.nanosec))*1e-9
+                if -.01 <= age <= self.config['command_timeout']:
+                    self.update_target(msg.pose, sample_time=time.monotonic()-max(0., age))
+            else:
+                self.update_target(msg.pose)
         elif msg.event_type == InteractiveMarkerFeedback.MOUSE_UP and msg.client_id == self.drag_client:
             # Release ends mouse capture, not the tracking session. Validate the final pose too.
             self.update_target(msg.pose)
             self.dragging = False
 
-    def update_target(self, pose):
+    def update_target(self, pose, *, sample_time=None):
         try:
             target = pose_values(pose)
+            if (self.target is not None and getattr(self, 'config', {}).get('control', {}).get('position_normal')
+                    and self.control_mode == 'servo'):
+                target = swing_target(target, self.target)
             self.drag_seen = time.monotonic()
+            when = self.drag_seen if sample_time is None else sample_time
+            if sample_time is not None and when <= max(self.last_target_change, self.approved_target_time):
+                return
             if self.target is not None and np.allclose(target, self.target, rtol=0, atol=1e-9):
+                if (getattr(self, 'dragging', False) and self.approved_revision == self.revision and
+                        self.config.get('control', {}).get('joint_command_mode') == 'mit_tracking'):
+                    self.approved_target_time = when
                 return
             if getattr(self, 'joint_busy', False) or getattr(self, 'plan_ready', False):
                 retarget_recovery = (self.active and self.control_mode == 'servo' and
@@ -439,7 +526,7 @@ class Backend(Node):
                 self.verification_gap_since = time.monotonic()
             self.target = target
             self.revision += 1
-            self.last_target_change = time.monotonic()
+            self.last_target_change = when
             Backend.clear_stall_window(self)
             # Keep the in-flight snapshot: a valid result may be a useful
             # streaming checkpoint even when the mouse has advanced again.
@@ -450,6 +537,11 @@ class Backend(Node):
             self.reachability = '检查中'
             if getattr(self, 'visual_mode', False) is not True and np.linalg.norm(target[:3]) > self.model.radius:
                 self.reject('目标超出可达范围')
+            elif (self.config.get('control', {}).get('position_normal') and self.mode == 'sim'
+                  and self.pending is None and self.dragging and self.active and not getattr(self, 'visual_mode', False)):
+                # Dispatch the same collision-aware check without waiting for
+                # the polling timer. Never cancel a pending verified checkpoint.
+                self.validation_tick()
         except ValueError as exc:
             self.stop_tracking(str(exc))
 
@@ -670,6 +762,12 @@ class Backend(Node):
                 not getattr(self, 'valid', False) or self.valid_revision != self.revision or
                 self.approved_target is None or
                 now-getattr(self, 'last_target_change', 0.) < .15):
+            Backend.clear_stall_window(self)
+            return
+        # A blocked marker must not start an automatic joint replan through
+        # the proximity zone. Wait for the operator to change direction.
+        if (getattr(self, 'connector', None) is not None and
+                (self.servo_code == 4 or self.priority.metrics.get('clearance_scale', 1.) < 1.)):
             Backend.clear_stall_window(self)
             return
         dp, dr = pose_error(self.approved_target, actual)
@@ -987,6 +1085,71 @@ class Backend(Node):
             except (ValueError, RuntimeError) as exc:
                 self.stop_tracking('目标保持失败：' + str(exc))
 
+    def priority_velocity(self, q, actual, values):
+        config = self.config
+        model = self.model
+        jac = model.jacobian(q)
+        rotation = model.transforms(q)[0][:3, :3]
+        low = q-model.lower-config['joint_margin']
+        high = model.upper-q-config['joint_margin']
+        acceleration = config['joint_acceleration']
+        delay = config['command_timeout']*acceleration
+        caps = joint_speed_limits(config, self.scale)
+
+        def bound(room):
+            return np.minimum(caps, np.sqrt(delay**2+2*acceleration*np.maximum(room, 0.))-delay)
+
+        goal = (self.approved_target, self.controller.tracking_goal, self.controller.tracking_feedforward)
+        normal = config['control']['position_normal']
+        if normal and self.controller.tracking_goal is not None:
+            # Following a hold, the board may already be moving before Guard
+            # resumes. Do not turn that gap into speed that cannot be shed.
+            reference = self.controller.tracking_feedforward[:3]
+            correction = values[:3]-reference
+            speed = np.linalg.norm(correction)
+            if speed > 1e-9:
+                direction = correction/speed
+                distance = max(0., direction @ (self.controller.tracking_goal[:3]-actual[:3]))
+                per_meter = np.linalg.lstsq(jac, np.r_[direction, np.zeros(3)], rcond=1e-5)[0]
+                available = min(.55, acceleration/max(1e-6, np.max(abs(per_meter))))
+                reaction = available*(2./config['rate']+acceleration/config['control']['joint_jerk_limit'])
+                budget = np.sqrt(reaction**2+2.*available*distance)-reaction
+                if np.any(reference) and correction @ reference > 0.:
+                    budget = min(budget, available*config['control']['tracking_response_s'])
+                values = values.copy()
+                values[:3] = reference+direction*min(speed, budget)
+        if self.mode == 'sim' and config['control']['joint_command_mode'] == 'mit_tracking':
+            lower, upper = coordinated_bounds(low, high, self.priority.previous, caps, acceleration,
+                                               config['control']['joint_jerk_limit'], 1./config['rate'])
+            if normal and self.dragging and config['control']['acceleration_feedforward']:
+                values = brake_drag(jac, values, actual, *goal, config)
+            elif self.controller.tracking_goal is not None:
+                values = stop_at_marker(jac, values, self.approved_target, actual, normal, config,
+                                        self.controller.tracking_feedforward)
+        else:
+            lower, upper = -bound(low), bound(high)
+        velocity, lower, upper = self.priority.solve(jac, values, rotation, lower, upper,
+                                                     config, self.scale, normal, goal, actual)
+        clearance = self.connector.sample(q) if self.connector is not None else None
+        if self.roll_relief is not None and self.priority.metrics['state'] == 'solved' and self.dragging:
+            velocity = self.roll_relief.solve(velocity, jac, rotation, lower, upper, low, high, config, self.scale, clearance)
+        if normal:
+            velocity = limit_marker_roll(velocity, jac, self.approved_target, actual,
+                                         max(config['command_timeout'], config['trajectory_horizon']))
+        if clearance is not None:
+            fraction = clearance.approach_scale(velocity, self.priority.previous, config)
+            velocity *= fraction
+            self.priority.metrics.update(connector_gap_mm=1000.*clearance.distance,
+                                         clearance_scale=float(fraction))
+        achieved = jac @ velocity
+        if normal:
+            self.priority.metrics['reference'] = self.controller.tracking_feedforward.tolist()
+            self.priority.metrics['desired'] = self.controller.desired_twist.tolist()
+        factor = max(1., np.linalg.norm(achieved[:3])/(self.scale*config['control']['linear_speed']),
+                     np.linalg.norm(achieved[3:])/(self.scale*config['control']['angular_speed']))
+        self.priority.metrics['achieved'] = (achieved/factor).tolist()
+        return velocity/factor
+
     def publish_twist(self, values, *, joint_step=None):
         values = np.asarray(values, dtype=float)
         jog = getattr(self, 'jog', None)
@@ -995,8 +1158,19 @@ class Backend(Node):
         if jog is not None and (joint_step is not None or np.any(values)):
             try:
                 if joint_step is None:
-                    q, _ = self.actual()
-                    velocity = damped_joint_velocity(q, values, self.model, self.config, self.scale)
+                    q, actual = self.actual()
+                    if getattr(self, 'priority', None) is not None:
+                        velocity = self.priority_velocity(q, actual, values)
+                    else:
+                        velocity = damped_joint_velocity(q, values, self.model, self.config, self.scale)
+                    if (getattr(self, 'priority', None) is None and
+                            self.config.get('control', {}).get('joint_command_mode') == 'mit_tracking'):
+                        jacobian = self.model.jacobian(q)
+                        reference = damped_joint_velocity(q, self.controller.tracking_feedforward,
+                                                          self.model, self.config, self.scale)
+                        velocity = moving_reference_velocity(velocity, reference, jacobian,
+                                                             self.approved_target, actual, self.config,
+                                                             self.scale, predicted_goal=self.controller.tracking_goal)
                 else:
                     # The visual task already validated this exact step against
                     # the limits using feedback from the current control tick.
@@ -1018,14 +1192,26 @@ class Backend(Node):
             command.header = msg.header
             command.joint_names, command.velocities = JOINTS, velocity.tolist()
             jog.publish(command)
+            if getattr(self, 'priority', None) is not None:
+                self.priority.previous = velocity.copy()
+                if not np.any(velocity):
+                    if not np.any(values):
+                        self.priority.metrics = {}
+                    if getattr(self, 'roll_relief', None) is not None:
+                        self.roll_relief.idle('stationary')
             observer = getattr(self, 'execution_observer', None)
             if observer is not None and self.active and self.guard_state == 'running':
                 when = self.controller.last_command_time
                 previous = self.controller.last_command_twist
                 if when is not None and np.allclose(previous, values, rtol=0., atol=1e-12):
                     observer.record_request(when, values, effective)
+            return command
 
     def reset_controller(self):
+        if getattr(self, 'priority', None) is not None:
+            self.priority.reset()
+        if getattr(self, 'roll_relief', None) is not None:
+            self.roll_relief.reset()
         controller = getattr(self, 'controller', None)
         if controller is not None:
             controller.reset()
@@ -1033,7 +1219,7 @@ class Backend(Node):
         if observer is not None:
             observer.reset()
 
-    def control_twist(self, actual, *, linear_feedforward=None):
+    def control_twist(self, actual, *, linear_feedforward=None, angular_feedforward=None):
         # The algorithm sees only an IK-approved target and measured FK.
         # It never receives unchecked GUI poses or outputs joint commands.
         now = time.monotonic()
@@ -1041,6 +1227,8 @@ class Backend(Node):
                       speed_scale=self.scale, feedforward_active=self.dragging)
         if linear_feedforward is not None:
             kwargs['linear_feedforward'] = linear_feedforward
+        if angular_feedforward is not None:
+            kwargs['angular_feedforward'] = angular_feedforward
         observer = getattr(self, 'execution_observer', None)
         if observer is not None:
             kwargs['execution_feedback'] = observer.feedback(now)
@@ -1048,14 +1236,28 @@ class Backend(Node):
         source_time = getattr(feedback, 'stamp', None)
         if isinstance(source_time, (float, int)) and np.isfinite(source_time) and source_time > 0.:
             kwargs['actual_time'] = float(source_time)
-        return self.controller.update(self.approved_target, actual, **kwargs)
+            if self.dragging and self.config.get('control', {}).get('tracking_response_s', 0.) > 0.:
+                kwargs['feedback_age_s'] = max(0., self.get_clock().now().nanoseconds*1e-9-source_time)
+        command = self.controller.update(self.approved_target, actual, **kwargs)
+        if (getattr(self, 'config', {}).get('control', {}).get('position_normal') and not self.dragging
+                and not np.any(command)):
+            roll = tool_roll(self.approved_target, actual)
+            if abs(roll) > np.deg2rad(.5):
+                command[3:] = -np.clip(3.*roll, -.45, .45)*Rotation.from_quat(actual[3:]).as_matrix()[:, 2]
+        return command
 
     def maybe_hold(self, q, actual):
-        if (self.dragging or not self.valid or self.valid_revision != self.revision or
+        if (not getattr(self, 'velocity_settled', True) or
+                self.dragging or not self.valid or self.valid_revision != self.revision or
                 self.approved_target is None or self.hold_future is not None):
             self.settle_since, self.settle_q = 0., None
             return
         dp, dr = pose_error(self.approved_target, actual)
+        if self.config.get('control', {}).get('position_normal'):
+            dr = normal_error(self.approved_target, actual)
+            if abs(tool_roll(self.approved_target, actual)) > np.deg2rad(.5):
+                self.settle_since, self.settle_q = 0., None
+                return
         now = time.monotonic()
         motion_settled = getattr(getattr(self, 'controller', None), 'motion_settled', True)
         if isinstance(motion_settled, (bool, np.bool_)) and not motion_settled:
@@ -1141,6 +1343,7 @@ class Backend(Node):
                         if self.hold_future is None:
                             command = Backend.control_twist(self, actual)
         except ValueError as exc:
+            command = np.zeros(6)
             if self.active or getattr(self, 'joint_busy', False) or getattr(self, 'plan_ready', False):
                 self.stop_tracking(str(exc))
             elif self.target is None:
@@ -1164,7 +1367,9 @@ class Backend(Node):
         self.workspace_pub.publish(MarkerArray(markers=[marker]))
 
     def publish_status(self):
-        error_mm = error_deg = condition = None
+        error_mm = error_deg = condition = roll_deg = None
+        normal_mode = bool(getattr(self, 'config', {}).get('control', {}).get('position_normal')
+                           and getattr(self, 'control_mode', 'servo') == 'servo')
         singularity_level = 'unknown'
         feedback_bounds, feedback_error = [], ''
         feedback_accepted = False
@@ -1179,6 +1384,9 @@ class Backend(Node):
             singularity_level = 'disabled'
             if self.target is not None:
                 dp, dr = pose_error(self.target, actual)
+                if normal_mode:
+                    dr = normal_error(self.target, actual)
+                    roll_deg = float(np.rad2deg(tool_roll(self.target, actual)))
                 error_mm, error_deg = float(np.linalg.norm(dp)*1000), float(np.rad2deg(np.linalg.norm(dr)))
         except ValueError as exc:
             feedback_error = str(exc)
@@ -1201,6 +1409,29 @@ class Backend(Node):
         braking = getattr(self.controller, 'settling_braking', False)
         extra = self.visual_status() if getattr(self, 'visual_mode', False) is True else {}
         state = extra.pop('state', state)
+        if getattr(self, 'priority', None) is not None:
+            if not getattr(self, 'visual_mode', False):
+                extra.update(position_normal=normal_mode, roll_error_deg=roll_deg, marker_dragging=self.dragging,
+                             sim_tracking_display=normal_mode and getattr(self, 'marker_display', None) is not None)
+            if normal_mode and roll_deg is not None and abs(roll_deg) > np.rad2deg(ROLL_LIMIT):
+                state = '滚转超出 ±15° · 请检查目标'
+            extra['task_priority'] = self.priority.metrics
+            extra['motion_diagnostics'] = self.controller.motion_diagnostics
+            if not getattr(self, 'visual_mode', False) and self.roll_relief is not None:
+                extra['roll_relief_state'] = self.roll_relief.reason
+                if self.roll_relief.reason == 'active':
+                    state += ' · 零空间避限中'
+                elif self.roll_relief.reason == 'avoiding':
+                    state += ' · 零空间避碰中'
+            if (not getattr(self, 'visual_mode', False) and getattr(self, 'connector', None) is not None
+                    and self.guard_state == 'running'):
+                gap = self.priority.metrics.get('connector_gap_mm')
+                factor = self.priority.metrics.get('clearance_scale', 1.)
+                if self.servo_code == 4:
+                    state = 'Servo 4 接近碰撞 · 请向增大间隙方向拖动'
+                elif gap is not None and factor < 1.:
+                    label = '请反向拖动' if factor < .01 else '预减速'
+                    state = f'前臂与连接件 {gap:.2f} mm · {label}'
         self.status.publish(String(data=json.dumps(dict(mode=self.mode, active=self.active, state=state,
             control_mode=self.control_mode, busy=self.joint_busy, plan_ready=self.plan_ready, plan_id=self.joint_id,
             reachability=self.reachability, position_error_mm=error_mm, orientation_error_deg=error_deg,
@@ -1215,6 +1446,10 @@ class Backend(Node):
             feedback_bounds=feedback_bounds,
             target_revision=self.revision, ghost_revision=self.ghost_revision,
             control_algorithm=self.config.get('control', {}).get('algorithm', 'p'),
+            approved_revision=getattr(self, 'approved_revision', -1),
+            approved_tcp_m=(self.approved_target[:3].tolist()
+                            if isinstance(self.approved_target, np.ndarray) else None),
+            attitude_backstepping=self.config.get('control', {}).get('attitude_backstepping', False),
             antiwindup_state=self.controller.antiwindup_state,
             settling_braking=bool(braking) if isinstance(braking, (bool, np.bool_)) else False,
             measured_tcp_linear_speed_mps=float(np.linalg.norm(measured_velocity[:3])) if motion_known else None,
@@ -1240,6 +1475,14 @@ class Backend(Node):
 def main(backend_class=Backend):
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = backend_class()
+    # These backends have a periodic control timer. Keep the executor
+    # registered across events instead of rebuilding a timeout timer and
+    # reattaching the node on every joint sample or delayed IK reply.
+    executor = None
+    if (getattr(node, 'persistent_executor', False) or
+            (backend_class is Backend and node.mode == 'sim' and node.config['control']['position_normal'])):
+        executor = rclpy.get_global_executor()
+        executor.add_node(node)
     exiting = False
     def request_exit(signum, frame):
         nonlocal exiting
@@ -1248,7 +1491,10 @@ def main(backend_class=Backend):
     signal.signal(signal.SIGTERM, request_exit)
     try:
         while rclpy.ok() and not exiting:
-            rclpy.spin_once(node, timeout_sec=.05)
+            if executor is None:
+                rclpy.spin_once(node, timeout_sec=.05)
+            else:
+                executor.spin_once()
     except KeyboardInterrupt:
         pass
     finally:
@@ -1256,7 +1502,14 @@ def main(backend_class=Backend):
             node.stop_tracking('任务退出')
             until = time.monotonic()+.3
             while rclpy.ok() and time.monotonic() < until:
-                rclpy.spin_once(node, timeout_sec=.02)
+                if executor is None:
+                    rclpy.spin_once(node, timeout_sec=.02)
+                else:
+                    executor.spin_once(timeout_sec=.02)
+        if executor is not None:
+            executor.remove_node(node)
+        if getattr(node, 'connector', None) is not None:
+            node.connector.close()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

@@ -107,7 +107,11 @@ class ServoCoreTests(unittest.TestCase):
             self.model.condition_number([float('nan')] * 6)
 
     def test_teach_modes_rejected_even_when_diagnostic_is_ok(self):
-        validate_arm_mode({'arm_status':'0','ctrl_mode':'1','teach_status':'0'})
+        for teach in ('0', '2', '6'):
+            validate_arm_mode({'arm_status':'0','ctrl_mode':'1','teach_status':teach})
+        for teach in ('1', '3', '4', '5', '7'):
+            with self.assertRaises(ValueError):
+                validate_arm_mode({'arm_status':'0','ctrl_mode':'1','teach_status':teach})
         for mode in ('2','3','6','7'):
             with self.assertRaises(ValueError):
                 validate_arm_mode({'arm_status':'0','ctrl_mode':mode,'teach_status':'0'})

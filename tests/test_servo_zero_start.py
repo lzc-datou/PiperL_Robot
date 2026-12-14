@@ -51,6 +51,8 @@ class ServoZeroStartTests(unittest.TestCase):
         self.addCleanup(patch.stopall)
         self.g = recovery.ServoGuardRecoveryTests.guard(self)
         self.g.model = RobotModel(URDF.read_text(), tip='link6')
+        # Replay the zero-edge model used by these historical sessions.
+        self.g.model.lower[1] = self.g.model.upper[2] = 0.
         self.g.feedback, self.g.commanded = FreshJoints(), FreshJoints()
         self.g.health = MethodType(Guard.health, self.g)
         self.g.config.update(zero_feedback_tolerance=MAX_ZERO_FEEDBACK_TOLERANCE,
@@ -145,7 +147,7 @@ class ServoZeroStartTests(unittest.TestCase):
         g = self.g
         g.visual_mode = True
         g.servo_joint_states = Mock()
-        for j2, j4 in ((-.101, 0.), (0., 127.001)):
+        for j2, j4 in ((-.101, 0.), (0., np.rad2deg(g.model.upper[3]) + .001)):
             self.wall.return_value += .01
             raw = np.deg2rad([0., j2, 0., j4, 0., 0.])
             self.measured(raw)

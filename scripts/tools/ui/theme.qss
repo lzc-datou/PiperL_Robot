@@ -1,17 +1,17 @@
 /* Only the two standalone PiPER-L windows load this sheet. */
 QWidget {
     font-family: "Noto Sans CJK SC", "DejaVu Sans", sans-serif;
-    font-size: @BODY@px; color: #222b2a;
-    selection-background-color: #5152cc; selection-color: white;
+    font-size: @BODY@px; color: @TEXT@;
+    selection-background-color: @ACCENT@; selection-color: white;
 }
 QLabel { background: transparent; }
 QLabel#title { font-size: 28px; font-weight: 700; }
-QLabel#mode, QLabel#indicator, QLabel#caption { font-size: 16px; color: #4e5956; }
+QLabel#mode, QLabel#indicator, QLabel#caption { font-size: 16px; color: @SECONDARY@; }
 QLabel#mode[real="true"] { color: #934e17; font-weight: 700; }
 QLabel#sectionTitle { font-size: 24px; font-weight: 600; }
 QFrame#rule { border: 0; background: #d1d6d2; max-height: 1px; }
 QFrame#surface, QFrame#strip { background: #fdfdfb; border: 1px solid #cdd3cf; border-radius: 8px; }
-QFrame#instrument { background: #232c2b; border: 1px solid #222b2a; border-radius: 8px; }
+QFrame#instrument { background: #232c2b; border: 1px solid @TEXT@; border-radius: 8px; }
 QLabel#onDark { color: #f0f4ef; font-size: 16px; }
 QLabel#inputKey { color: #ecf3ee; font-size: 18px; }
 QFrame#mapRule { background: #48544e; border: 0; max-height: 1px; }
@@ -69,8 +69,8 @@ QPushButton#jointTile:checked:disabled { background: #52578c; border-color: #525
 QPushButton#jointTile:focus { border: 2px solid #7979e9; }
 QLabel#axisName { font-weight: 600; font-size: 20px; }
 QLabel#reading, QLabel#speedValue { font-family: "DejaVu Sans Mono", monospace; font-size: 34px; }
-QLabel#reading[selected="true"] { color: #ffffff; }
-QLabel#caption[selected="true"] { color: #ffffff; }
+QLabel#reading[selected="true"] { color: @BASE@; }
+QLabel#caption[selected="true"] { color: @BASE@; }
 QLabel#tileMark { font-size: 18px; font-weight: 700; }
 QLabel[selected="true"] { color: white; }
 QLabel#speedValue { font-size: 27px; }

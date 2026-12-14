@@ -3,7 +3,8 @@ from collections import Counter
 
 import numpy as np
 
-from scripts.task.common.aruco import aruco_dictionary, corner_detector, pnp_candidates
+from scripts.task.common.aruco import Board, aruco_dictionary, corner_detector, refine_square_normal, square_corners
+from scripts.task.common.board_depth import fit_native
 from .geometry import CameraTarget
 
 FRAME_TOPIC = '/piper_servo/vision/aruco_frame'
@@ -24,16 +25,18 @@ def aruco_settings(config, sim=False):
     count = len(aruco_dictionary(name).bytesList) if name is not None else 0
     size = options.get('marker_size_m', .060)
     sizes = options.get('marker_sizes_m', {})
-    error = options.get('max_reprojection_px', 2.)
     if (not isinstance(sizes, dict) or any(type(i) is not int or i < 0 or (count and i >= count) for i in sizes)
             or any(type(x) not in (int, float) or not np.isfinite(x) or x <= 0.
-                   for x in [error, *sizes.values(), *([] if size is None else [size])])):
-        raise ValueError('ArUco 边长、板号或重投影阈值无效')
-    return name, count, size, sizes, error
+                   for x in [*sizes.values(), *([] if size is None else [size])])):
+        raise ValueError('ArUco 边长或板号无效')
+    return name, count, size, sizes
 
 
 def camera_target(marker):
     center = np.asarray(marker.center)
+    if np.all(np.asarray(marker.normal) == 0.):
+        corners = np.asarray(marker.corners).reshape(4, 3)
+        return CameraTarget(center, corners=corners if np.all(corners[:, 2] > 0.) else None)
     direction = -np.asarray(marker.normal)  # Outward print normal points toward the camera.
     corners = np.asarray(marker.corners).reshape(4, 3)
     if (center[2] <= 0. or np.any(corners[:, 2] <= 0.) or center @ direction <= 0.):
@@ -41,39 +44,72 @@ def camera_target(marker):
     return CameraTarget(center, direction, corners=corners)
 
 
-class SquareDetector:
-    def __init__(self, options):
-        name, _, self.size, self.sizes, self.max_error = options
-        self.read = corner_detector(aruco_dictionary(name))
-        self.previous = {}
+def refine_border(gray, pixels):
+    """Fit the four outer black edges independently, without a size or pose prior."""
+    import cv2
 
-    def detect(self, image, camera, stamp):
+    orig = np.asarray(pixels, dtype=float).reshape(4, 2)
+    edges = np.roll(orig, -1, axis=0)-orig
+    lengths = np.linalg.norm(edges, axis=1)
+    if (lengths.min() < 60. or gray.ndim != 2 or np.min(orig) < 4. or
+            np.min(np.array(gray.shape[::-1])-orig) < 5.):
+        return pixels
+    # ArUco returns clockwise corners in image coordinates. Sample contrast
+    # from the white background into the printed border, excluding corners.
+    inward = np.column_stack((-edges[:, 1], edges[:, 0]))/lengths[:, None]
+    along = np.linspace(.06, .94, 96)
+    offsets = np.arange(-3., 3.1, .5)
+    strips = (orig[:, None, None, :]+edges[:, None, None, :]*along[None, :, None, None]+
+              inward[:, None, None, :]*offsets[None, None, :, None])
+    samples = cv2.remap(gray, strips.reshape(-1, len(offsets), 2).astype(np.float32),
+                        None, cv2.INTER_LINEAR).reshape(4, -1, len(offsets)).astype(float)
+    contrast = samples[:, :, 0]-samples[:, :, -1]
+    weight = np.maximum(0., -np.diff(samples, axis=2))
+    shift = (weight @ (.5*(offsets[1:]+offsets[:-1])))/np.maximum(1., weight.sum(axis=2))
+    good = (contrast > 60.) & (abs(shift-np.median(shift, axis=1)[:, None]) < .95)
+    if good.sum(axis=1).min() < .80*len(along):
+        return pixels
+    w = good/good.sum(axis=1)[:, None]
+    center = w @ along
+    dx = along-center[:, None]
+    slope = (w*dx*shift).sum(axis=1)/(w*dx**2).sum(axis=1)
+    start = orig+inward*((w*shift).sum(axis=1)-slope*center)[:, None]
+    line = edges+inward*slope[:, None]
+    normals = np.column_stack((-line[:, 1], line[:, 0]))/lengths[:, None]
+    rhs = (normals*start).sum(axis=1)
+    system = np.stack((normals, np.roll(normals, 1, axis=0)), axis=1)
+    if np.min(abs(np.linalg.det(system))) < .25:
+        return pixels
+    fitted = np.linalg.solve(system, np.stack((rhs, np.roll(rhs, 1)), axis=1)[:, :, None])[:, :, 0]
+    return fitted if np.max(np.linalg.norm(fitted-orig, axis=1)) < 2. else pixels
+
+
+class SquareDetector:
+    def __init__(self, options, *, refine_normal=False, fit_edges=False):
+        self.fit_edges = fit_edges
+        if refine_normal:
+            raise ValueError("纯深度任务要求 aruco_refine_normal 为 false")
+        name, _, self.size, self.sizes = options
+        self.read = corner_detector(aruco_dictionary(name))
+
+    def detect(self, image, camera, stamp, depth, depth_camera, extrinsic):
         import cv2
 
         quads = self.read(image)
+        if self.fit_edges:
+            quads = [(key, refine_border(image, corners)) for key, corners in quads]
         counts = Counter(i for i, _ in quads)
-        self.previous = {i: sample for i, sample in self.previous.items() if 0 < stamp-sample.stamp <= .25}
         accepted = {}
         for marker_id, pixels in quads:
-            size = self.sizes.get(marker_id, self.size)
             area = abs(cv2.contourArea(pixels.astype('float32')))
-            # Require a complete square with usable edge sampling before PnP.
-            if counts[marker_id] != 1 or size is None or not np.isfinite(pixels).all() or area < 64.:
+            if counts[marker_id] != 1 or area < 64.:
                 continue
             try:
-                poses = pnp_candidates(marker_id, stamp, pixels, camera, size, self.max_error)
+                board = fit_native(marker_id, stamp, pixels, camera, depth, depth_camera, extrinsic)
             except (ValueError, cv2.error):
                 continue
-            best = min(poses, key=lambda pose: pose.reprojection_px)
-            prior = self.previous.get(marker_id)
-            if prior is not None:
-                comparable = [pose for pose in poses if pose.reprojection_px <= best.reprojection_px + .25]
-                best = max(comparable, key=lambda pose: float(pose.normal @ prior.normal))
-                if best.normal @ prior.normal < .5:
-                    continue
-            self.previous[marker_id] = best
             distance = np.linalg.norm(pixels.mean(axis=0)-[camera.width/2, camera.height/2])
-            accepted[marker_id] = (best, area, float(distance))
+            accepted[marker_id] = (board, area, float(distance))
         return quads, accepted
 
 

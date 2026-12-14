@@ -7,6 +7,8 @@ find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_python REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
 find_package(trajectory_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/VisionMotion.srv" "srv/PlanJointTarget.srv" "srv/JointPlanCommand.srv"
@@ -14,7 +16,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/GamepadTeachReturn.srv" "srv/SetGamepadStep.srv" "srv/SelectGamepadFrame.srv"
   "srv/ExecutePreparedPlan.srv"
   "srv/SelectVisualTarget.srv" "msg/ArucoMarker.msg" "msg/ArucoFrame.msg"
-  DEPENDENCIES std_msgs trajectory_msgs)
+  "msg/SimTrackingFrame.msg" "msg/SimTrackingResult.msg"
+  DEPENDENCIES std_msgs trajectory_msgs geometry_msgs)
 find_package(rclcpp REQUIRED)
 find_package(rviz_common REQUIRED)
 find_package(rviz_default_plugins REQUIRED)
@@ -23,10 +26,16 @@ find_package(pluginlib REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(Qt5 REQUIRED COMPONENTS Widgets)
 ament_python_install_package(servo_tracking PACKAGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+find_package(moveit_core REQUIRED)
+find_package(pybind11 REQUIRED)
+pybind11_add_module(_piper_clearance NO_EXTRAS connector_distance.cpp)
+target_link_libraries(_piper_clearance PRIVATE moveit_core::moveit_collision_detection_fcl)
+target_compile_options(_piper_clearance PRIVATE -O2)
+install(TARGETS _piper_clearance LIBRARY DESTINATION ${PYTHON_INSTALL_DIR})
 add_library(piper_servo_panel SHARED rviz_panel/panel.cpp rviz_panel/panel.hpp
-  rviz_panel/workspace_display.cpp rviz_panel/target_ghost_display.cpp
+  rviz_panel/workspace_display.cpp rviz_panel/target_ghost_display.cpp rviz_panel/sim_tracking_display.cpp
   "${CMAKE_CURRENT_SOURCE_DIR}/../common/rviz_theme.qrc")
-ament_target_dependencies(piper_servo_panel rclcpp rviz_common rviz_default_plugins pluginlib std_msgs std_srvs)
+ament_target_dependencies(piper_servo_panel rclcpp rviz_common rviz_default_plugins pluginlib std_msgs std_srvs geometry_msgs visualization_msgs)
 target_link_libraries(piper_servo_panel Qt5::Widgets
   moveit_ros_visualization::moveit_robot_state_rviz_plugin_core)
 rosidl_get_typesupport_target(servo_panel_typesupport ${PROJECT_NAME} rosidl_typesupport_cpp)

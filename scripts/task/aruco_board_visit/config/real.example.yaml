@@ -2,17 +2,20 @@
 # Relative paths are resolved from the directory of the copied file.
 ids: [100, 200, 300, 400]
 dictionary: null
+tabletop_z_m: 0.0  # 桌面上表面相对 base_link 的高度，米
 marker_size_m: null
-global_camera:
-  image_topic: /wide/color/image_raw
-  info_topic: /wide/color/camera_info
-  frame_id: wide_color_optical_frame
-  reference_frame: base_link
-  extrinsic_file: null
-  aligned_depth_topic: null
+speed_scale: 0.50  # 启动比例
+speed_scale_limit: 0.85  # RViz 可选上限
+approach_distance_m: 0.230
+visual_handoff_m: 0.100
+target_distance_m: 0.050  # 工作 TCP 最终法向停距
+printed_table_stands: true  # 70×80 竖直桌面打印支架
+board_dimensions_m: [0.070, 0.080, 0.010]  # 板面外包络；按实物核对厚度和码心居中
+distance_tolerance_m: 0.005 # 法向到位容差，±5 mm
 handeye_file: null
 observation_file: null
-scene_file: scene.yaml
 # Supply one work TCP source.
 tcp_file: null
 servo_config: null
+
+local_refine_normal: false  # 中心和法向均由 RGB-D 采样求得

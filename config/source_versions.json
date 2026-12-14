@@ -13,7 +13,8 @@
       "name": "agx_arm_urdf",
       "path": "piperl_ws/src/agx_arm_ros/src/agx_arm_description/agx_arm_urdf",
       "url": "https://github.com/agilexrobotics/agx_arm_urdf.git",
-      "commit": "680fa925cd00db7e2628563d2edc5540963045de"
+      "commit": "680fa925cd00db7e2628563d2edc5540963045de",
+      "patch": "config/agx_arm_urdf_limits.patch"
     },
     {
       "name": "pyAgxArm",

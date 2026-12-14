@@ -164,6 +164,18 @@ class ServoLiveDragTests(unittest.TestCase):
         self.assertTrue(state.dragging, 'Assertion must run before MOUSE_UP')
         return state
 
+    def test_prediction_press_only_refreshes_the_approved_pose(self):
+        state = self.state()
+        state.config['control']['tracking_response_s'] = .039
+        state.approved_revision = state.revision
+        changed = self.actual_pose.copy()
+        changed[1] += .001
+        self.event(Feedback.MOUSE_DOWN, changed)
+        self.assertEqual(state.approved_target_time, 99.9)
+        self.event(Feedback.MOUSE_DOWN, self.actual_pose)
+        self.assertEqual(state.approved_target_time, 100.)
+        np.testing.assert_array_equal(state.approved_target, self.actual_pose)
+
     def test_continuous_updates_publish_verified_motion_before_mouse_release(self):
         state = self.continuous_drag()
         moving = [(stamp, command) for stamp, command in self.outputs if np.linalg.norm(command) > 1e-6]

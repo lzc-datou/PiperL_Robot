@@ -1,35 +1,43 @@
 # metres, seconds, degrees; workspace is expressed in base_link.
-distance_m: 0.5
-normal_tolerance_deg: 5.0
-correction_target_deg: 4.0
+tracking_mode: normal_align  # center_only 或 normal_align
+distance_m: 0.25
 linear_speed_mps: 0.30
 angular_speed_deg_s: 86.0
-default_speed_scale: 0.30
-linear_acceleration_mps2: 0.20
-angular_acceleration_deg_s2: 40.0
+default_speed_scale: 0.50
+j4_brake_reserve_deg: 2.0  # MIT J4 两侧制动和自动恢复的额外余量
+linear_braking_delay_s: 0.16  # 实测 TCP 接近速度的平动制动前瞻，0 关闭
+linear_acceleration_mps2: 0.55
+angular_acceleration_deg_s2: 65.0
+normal_goal_rate_deg_s: 28.0  # 法向更新引起的目标朝向变化上限
+normal_filter_s: 0.25
 center_filter_s: 0.05
-feedforward_filter_s: 0.06
+feedforward_filter_s: 0.12
 feedforward_gain: 0.85
+mit_feedforward_gain: 1.0
 feedforward_max_mps: 0.12
-feedforward_deadband_mps: 0.006
+feedforward_deadband_mps: 0.025
 feedforward_position_band_m: 0.010
-max_age_s: 0.15
+max_age_s: 0.22
 brake_window_s: 0.10
-tracking_loss_timeout_s: 1.5
+tracking_loss_timeout_s: 0.80
 max_feedback_gap_s: 0.05
 retreat_frames: 3
-stationary_position_m: 0.001
-stationary_angle_deg: 0.35
+stationary_position_m: 0.004
+stationary_angle_deg: 1.2
 frozen_progress_window_s: 1.5
 view_margin_px: 14.0
 view_prediction_s: 0.20
-aruco:
-  # 实机填写打印码使用的 OpenCV 字典，例如 DICT_5X5_1000。
-  dictionary: null
-  marker_size_m: 0.060
-  marker_sizes_m: {}
-  max_reprojection_px: 2.0
 workspace_min_m: [-0.7, -0.7, -0.2]
 workspace_max_m: [0.7, 0.7, 0.85]
-board_config: ../../../tools/handeye_calibration/config/config.yaml
+tcp_file: null  # 标定 profile.yaml；相对路径以本配置所在目录为基准
+board_config: board_config.yaml
+camera_name: handeye_d405
+camera_namespace: handeye
 servo_config: ../../servo_tracking/config/config.yaml
+
+roll_relief: false  # 仅 MIT 法向模式，要求有效板角和相机视野
+center_alpha_beta: true
+max_age_compensation_s: 0.10
+workpoint_feedforward: false
+motion_lead_s: 0.0
+aruco_refine_normal: false

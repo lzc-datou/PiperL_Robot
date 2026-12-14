@@ -16,18 +16,65 @@ from scripts.task.servo_tracking.core import load_config
 from scripts.task.common.process_cleanup import stop_process_group
 
 
+def configure_tracking(parser, args, config, visual=None, visit=None):
+    """Resolve tracking flags before opening any ROS or hardware resources."""
+    normal = getattr(args, 'task_space', '') == 'position-normal'
+    relief = getattr(args, 'nullspace', False)
+    if args.mode == 'real' and (args.predictive or normal or config['control'].get('hierarchical_ik')):
+        if not (args.predictive and visual and not visit and not args.no_rviz
+                and args.effector_type == 'd405_connector' and visual.get('visual_tcp_file')
+                and visual.get('handeye_dir') and not visual.get('trial_trajectory')):
+            parser.error('实机预测仅开放 visual_servo 的 D405 联合跟踪，独立五维任务请使用 --mode sim')
+    if relief and not normal:
+        parser.error('--nullspace 需要 --task-space position-normal')
+    if normal or args.predictive:
+        control = config['control']
+        if visit or control['joint_command_mode'] != 'mit_tracking' or control['algorithm'] != 'feedforward_p':
+            parser.error('预测跟踪和五维任务需使用 --velocity-servo')
+        control.update(hierarchical_ik=True, independent_braking=True,
+                       position_normal=normal, nullspace=relief)
+        if args.predictive:
+            control.update(acceleration_feedforward=True, adaptive_estimator=True)
+    return normal
+
+
 def main(argv=None, *, visual=None, visit=None):
     parser = argparse.ArgumentParser(description='RViz 六轴伺服；默认纯仿真，不自动使能实机')
     parser.add_argument('--mode', choices=['sim', 'real'], default='sim')
     parser.add_argument('--config', type=Path, default=Path(__file__).parent/'config/config.yaml')
     parser.add_argument('--effector-type', choices=PASSIVE_EFFECTORS, help='覆盖任务配置中的末端类型')
     parser.add_argument('--control-config', type=Path, help='独立笛卡尔控制参数文件')
+    if visual is None and visit is None:
+        parser.add_argument('--velocity-servo', action='store_true', help='目标速度前馈、位姿反馈和关节 jerk 限制，实机通过 MIT 发速度')
+        parser.add_argument('--task-space', choices=['pose', 'position-normal'], default='pose')
+        parser.add_argument('--nullspace', action='store_true', help='五维任务下主动增加关节余量，D405 分层 MIT 仿真同时避让前臂')
+        parser.add_argument('--tcp-file', type=Path, help='工作 TCP 的标定 profile.yaml')
+    parser.add_argument('--predictive', action='store_true', help='启用预测前馈、独立制动和分层逆解')
     parser.add_argument('--no-rviz', action='store_true', help='自动化仿真验证使用；实机仍要求面板心跳')
     args = parser.parse_args(argv)
     args.config = args.config.resolve()
+    velocity_mode = getattr(args, 'velocity_servo', False)
+    if velocity_mode:
+        if args.control_config is not None:
+            parser.error('控制预设与 --control-config 只能选择一项')
+        args.control_config = Path(__file__).parent/'config/control_velocity.yaml'
     if args.control_config is not None:
         args.control_config = args.control_config.expanduser().resolve()
     config = visit[1] if visit else load_config(args.config, args.control_config)
+    normal = configure_tracking(parser, args, config, visual, visit)
+    tcp_path = getattr(args, 'tcp_file', None)
+    effector = args.effector_type or config.get('effector_type', 'none')
+    if isinstance(effector, dict):
+        effector = effector.get(args.mode, 'none')
+    d405_sim = (visual is None and visit is None and args.mode == 'sim'
+                and effector == 'd405_connector' and config.get('simulation_joint_coordinates') != 'calibrated')
+    if d405_sim and not tcp_path and not any(config['tcp_offset']):
+        from scripts.piperl.robot_model import d405_front_tcp
+        config['tcp_offset'] = d405_front_tcp()
+    if tcp_path:
+        from scripts.tools.tcp_calibration.session import profile_from_file
+        from scripts.tools.tcp_calibration.solver import moveit_offset
+        config['tcp_offset'] = moveit_offset(profile_from_file(tcp_path.resolve()))
     import rclpy
     from ament_index_python.packages import get_package_share_directory
     from std_srvs.srv import Trigger, SetBool, Empty
@@ -70,10 +117,17 @@ def main(argv=None, *, visual=None, visit=None):
     driver_hold = node.create_client(Empty, '/piper_servo/emergency_stop') if args.mode == 'real' else None
     seen = {}
     guard_active = False
+    guard_fault = None
+
     def guard_status(msg):
-        nonlocal guard_active
+        nonlocal guard_active, guard_fault
         seen['guard'] = time.monotonic()
-        state = json.loads(msg.data)['state']
+        status = json.loads(msg.data)
+        state = status['state']
+        if visual and args.predictive and args.mode == 'real' and state == 'fault' and guard_fault is None:
+            # A clean launch exit does not imply the physical driver completed its hold.
+            guard_fault = status.get('reason') or 'Guard fault'
+            print(f'实机保护锁定：{guard_fault}', file=sys.stderr, flush=True)
         guard_active = state.startswith('joint_') or state in ('pausing', 'syncing', 'resetting', 'opening', 'running', 'paused', 'holding')
     node.create_subscription(String, '/piper_servo/guard/status', guard_status, 1)
     node.create_subscription(String, '/piper_servo/status', lambda msg: seen.update(backend=time.monotonic()), 1)
@@ -85,10 +139,25 @@ def main(argv=None, *, visual=None, visit=None):
     signal.signal(signal.SIGINT, request_exit)
     signal.signal(signal.SIGTERM, request_exit)
     # Multiple isolated simulations may start within the same second.
-    run_name = f'{time.strftime("%Y%m%d_%H%M%S")}_{args.mode}_d{os.environ.get("ROS_DOMAIN_ID", "0")}_{os.getpid()}'
+    session_mode = 'live-sim' if visual and visual.get('live_camera_joints') else args.mode
+    run_name = f'{time.strftime("%Y%m%d_%H%M%S")}_{session_mode}_d{os.environ.get("ROS_DOMAIN_ID", "0")}_{os.getpid()}'
     task_output = ('tasks/aruco_board_visit' if visit else 'tasks/visual_servo' if visual else 'servo_tracking')
     logs = ROOT/'outputs'/task_output/run_name
     logs.mkdir(parents=True, exist_ok=True)
+    if velocity_mode or normal or args.predictive:
+        import yaml
+        args.control_config = logs/'control.yaml'
+        args.control_config.write_text(yaml.safe_dump(config['control']))
+    if tcp_path or d405_sim:
+        import yaml
+        raw = yaml.safe_load(args.config.read_text())
+        if d405_sim:
+            raw['simulation_joint_coordinates'] = 'driver'
+            print('D405 仿真使用驱动零位，TCP 偏移 (m, rad)', config['tcp_offset'], flush=True)
+        raw['tcp_offset'] = [float(x) for x in config['tcp_offset']]
+        raw['control_config'] = config['control_config']
+        args.config = logs/'servo_config.yaml'
+        args.config.write_text(yaml.safe_dump(raw))
     if visit:
         import yaml
         settings, servo, control = visit
@@ -98,15 +167,19 @@ def main(argv=None, *, visual=None, visit=None):
         effective = dict(settings, effector_type=args.effector_type or servo.get('effector_type', 'none'),
                          servo_config_file=str(args.config), control_config_file=str(args.control_config))
         (logs/'effective_config.yaml').write_text(yaml.safe_dump(effective, allow_unicode=True), encoding='utf-8')
-    print(f'模式：{args.mode}；日志：{logs}/stack.log', flush=True)
+    print(f'模式：{session_mode}；日志：{logs}/stack.log', flush=True)
     command = [sys.executable, '/opt/ros/jazzy/bin/ros2', 'launch', 'piper_servo_tracking', 'task.launch.py',
                f'mode:={args.mode}', f'config:={args.config}',
                f'rviz:={str(not args.no_rviz).lower()}']
+    if normal and not (visual or visit):
+        command.append(f'servo_log_dir:={logs}')
     if args.effector_type is not None:
         command.append(f'effector_type:={args.effector_type}')
     if visual:
         command.extend([f'{key}:={value}' for key, value in visual.items()])
         command.append(f'visual_log_dir:={logs}')
+        if args.predictive:
+            command.append('visual_predictive:=true')
     if visit:
         command.extend([f'visit_config:={logs/"effective_config.yaml"}', f'visit_log_dir:={logs}'])
     if args.control_config is not None:
@@ -135,7 +208,20 @@ def main(argv=None, *, visual=None, visit=None):
                 until = time.monotonic()+.8
                 while time.monotonic() < until:
                     rclpy.spin_once(node, timeout_sec=.05)
+            if ((normal and args.mode == 'sim' and not args.no_rviz or visual and args.predictive)
+                    and process.poll() is None):
+                # Let launch notify RViz once. A simultaneous process-group
+                # interrupt can otherwise race plugin teardown. Always check
+                # for leftovers with the existing process-group cleanup.
+                process.send_signal(signal.SIGINT)
+                try:
+                    process.wait(timeout=3.)
+                except subprocess.TimeoutExpired:
+                    pass
             report = stop_process_group(process)
+            if guard_fault is not None:
+                report['guard_fault'] = guard_fault
+                fault_exit = True
             (logs/'cleanup.json').write_text(__import__('json').dumps(report, indent=2))
     node.destroy_node()
     if rclpy.ok():

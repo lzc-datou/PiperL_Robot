@@ -236,7 +236,13 @@ def validate_tool_config(data):
     """Validate independent gamepad limits before any ROS node is launched."""
     data = dict(data)
     data.pop('dpad_scale', None)  # Legacy profiles applied an implicit fraction to digital turns.
+    if data.setdefault('cartesian_policy', 'strict') not in ('strict', 'tool_axis', 'position'):
+        raise ValueError('未知笛卡尔姿态策略')
+    data.setdefault('roll_budget_deg', 10.)
+    data.setdefault('tilt_budget_deg', 3.)
+    data.setdefault('joint_jerk', 75.)
     ranges = {
+        'roll_budget_deg': (1., 15.), 'tilt_budget_deg': (.5, 5.), 'joint_jerk': (10., 300.),
         'control_rate_hz': (20., 200.), 'deadzone': (0., .4),
         'neutral_dwell_s': (.05, 1.), 'response_exponent': (.5, 3.),
         'linear_speed_max': (.001, .30), 'angular_speed_max': (.001, 1.50),

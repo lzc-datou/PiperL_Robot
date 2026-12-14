@@ -20,14 +20,17 @@ def wait_for(predicate, seconds=2):
 class HealthyFeedback:
     def __init__(self, channel):
         self.channel = channel
+        self.mode = 6
         self.index = 0
         self.closed = False
 
     def receive(self):
         time.sleep(0.001)
-        self.index = (self.index + 1) % 7
+        self.index = (self.index + 1) % 10
+        if self.index >= 7:
+            return 0x2A5 + self.index - 7, bytes(8)
         if self.index == 0:
-            return 0x2A1, bytes([1, 0, 1, 0, 0, 0, 0, 0])
+            return 0x2A1, bytes([1, 0, self.mode, 0, 0, 0, 0, 0])
         return 0x260+self.index, bytes([0, 0, 0, 0, 0, 0x40, 0, 0])
 
     def close(self):
@@ -129,6 +132,9 @@ class DiscoveryAndMotionTests(unittest.TestCase):
     healthy = (True, 1000000, 'ERROR-ACTIVE')
 
     def setUp(self):
+        reports = patch('scripts.tools.control_panel.backend.save_report')
+        self.report = reports.start()
+        self.addCleanup(reports.stop)
         from unittest.mock import Mock
         self.socket_guard = patch('socket.socket', side_effect=AssertionError('real socket forbidden'))
         self.socket_guard.start()
@@ -143,8 +149,8 @@ class DiscoveryAndMotionTests(unittest.TestCase):
         self.activation.start()
         self.addCleanup(self.activation.stop)
 
-    def backend(self, channel=None):
-        backend = Backend(channel, discover=False)
+    def backend(self, channel=None, **kwargs):
+        backend = Backend(channel, discover=False, **kwargs)
         self.addCleanup(backend.close)
         return backend
 
@@ -182,25 +188,67 @@ class DiscoveryAndMotionTests(unittest.TestCase):
         self.transport_factory.assert_not_called()
 
     def test_home_sends_exact_order_and_no_enable_or_calibration(self):
-        backend = self.backend('can0')
+        backend = self.backend('can0', home_mode='mit')
         backend.refresh_interfaces({'can0': self.healthy})
         backend.submit('home')
         wait_for(lambda: not backend.busy)
         actual = [(call.args[0], call.args[1].hex()) for call in backend.transport.send_frame.call_args_list]
-        self.assertEqual(actual, [(0x151, '01010a0000000000'),
-                                  (0x155, '0000000000000000'),
-                                  (0x156, '0000000000000000'),
-                                  (0x157, '0000000000000000')])
-        self.assertIn('回零指令已发送', list(backend.events.queue))
+        self.assertGreater(len(actual), 6)
+        mode = (0x151, '010632ad00000000')
+        self.assertEqual(actual[0], mode)
+        self.assertEqual(len(actual), 7)
+        actual = [frame for frame in actual if frame != mode]
+        self.assertEqual(len(actual) % 6, 0)
+        group = [(i, '7fff7ff01883c7ff') for i in range(0x15A, 0x160)]
+        self.assertEqual(actual, group * (len(actual) // 6))
+        self.assertTrue(any('确认到位' in message for message in backend.events.queue))
+
+    def test_mit_home_from_measured_angles_and_feedback_loss(self):
+        for lose_feedback in (False, True):
+            with self.subTest(lose_feedback=lose_feedback):
+                backend = self.backend('can0', home_mode='mit')
+                backend.refresh_interfaces({'can0': self.healthy})
+                angles = [1000, 1500, -1500, 0, -500, 0]
+                reader = HealthyFeedback('can0')
+                receive = reader.receive
+                frames = []
+                def feedback():
+                    identifier, data = receive()
+                    if 0x2A5 <= identifier <= 0x2A7:
+                        if lose_feedback and frames:
+                            return None
+                        index = 2 * (identifier - 0x2A5)
+                        data = struct.pack('>ii', *angles[index:index+2])
+                    return identifier, data
+                def follow(identifier, data):
+                    frames.append((identifier, data))
+                    if 0x15A <= identifier <= 0x15F:
+                        raw = int.from_bytes(data[:2], 'big')
+                        angles[identifier - 0x15A] = round((raw * 25 / 65535 - 12.5) * 180000 / 3.14159265)
+                reader.receive = feedback
+                backend.transport.send_frame.side_effect = follow
+                with patch('scripts.tools.control_panel.backend.CanFeedback', return_value=reader):
+                    backend.submit('home')
+                    wait_for(lambda: not backend.busy)
+                self.assertEqual(frames[0], (0x151, bytes.fromhex('010632AD00000000')))
+                self.assertEqual(frames[1][0], 0x15A)
+                self.assertAlmostEqual(int.from_bytes(frames[1][1][:2], 'big') * 25 / 65535 - 12.5,
+                                       0., delta=.0004)
+                if lose_feedback:
+                    self.assertEqual(frames[-1], (0x150, bytes.fromhex('0100000000000000')))
+                    self.assertTrue(any('反馈超时' in msg for msg in backend.events.queue))
+                else:
+                    self.assertTrue(any('确认到位' in msg for msg in backend.events.queue))
+                    self.assertLess(max(map(abs, angles)), 25)
 
     def test_stop_cancels_remaining_home_frames(self):
-        backend = self.backend('can0')
+        backend = self.backend('can0', home_mode='mit')
         backend.refresh_interfaces({'can0': self.healthy})
         entered, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
         original = backend.send_frame
         def blocked(identifier, payload, epoch):
-            if identifier == 0x155:
+            if identifier == 0x15B:
                 entered.set()
                 release.wait(2)
             return original(identifier, payload, epoch)
@@ -211,7 +259,7 @@ class DiscoveryAndMotionTests(unittest.TestCase):
         wait_for(lambda: any('150#01' in m for m in list(backend.events.queue)))
         release.set()
         wait_for(lambda: not backend.busy)
-        self.assertEqual([c.args[0] for c in backend.transport.send_frame.call_args_list], [0x151, 0x150])
+        self.assertEqual([c.args[0] for c in backend.transport.send_frame.call_args_list], [0x151, 0x15A, 0x150])
         self.assertNotIn('回零指令已发送', list(backend.events.queue))
 
     def test_switch_cancels_pending_home_and_stop_without_sending_on_new_port(self):
@@ -228,8 +276,11 @@ class DiscoveryAndMotionTests(unittest.TestCase):
         backend._stop(old_epoch)
         old.send_frame.assert_not_called()
         backend.transport.send_frame.assert_not_called()
-        backend.submit('enable')
-        wait_for(lambda: not backend.busy)
+        feedback = HealthyFeedback('can1')
+        feedback.mode = 6
+        with patch('scripts.tools.control_panel.backend.CanFeedback', return_value=feedback):
+            backend.submit('enable')
+            wait_for(lambda: not backend.busy)
         self.assertEqual(backend.transport.send_frame.call_args.args[0], 0x471)
 
     def test_unplug_discards_queued_operation_and_does_not_replay_on_reconnect(self):

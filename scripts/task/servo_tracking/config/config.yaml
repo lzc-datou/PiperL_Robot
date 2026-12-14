@@ -44,5 +44,5 @@ planning_time: 5.0
 plan_max_duration: 120.0
 plan_settle_timeout: 5.0
 can_port: can0
-# 与多点任务一致，使用官方普通关节接口；保留 Servo/JTC 的限速与平滑。
+# 启用底层低延迟 move_js 接口；由上位机 DirectPBVS 与 MoveIt Servo/JTC 负责限速与加速度平滑。
 fast_mode: false

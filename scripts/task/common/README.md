@@ -1,55 +1,42 @@
 # 任务共用模块
 
-运行多点任务请进入[多点操作入口](../multi_point/README.md#启动)；填写新点位请参阅[点位配置](../multi_point/README.md#点位配置)。
+供 `multi_point`、`obstacle_avoidance` 等任务导入，不单独运行（多点操作见 [多点任务](../multi_point/README.md#启动)）。
 
-由具体任务导入，不需要单独运行。
+## 模块清单
 
-实机准备统一使用 [CAN 控制面板](../../tools/control_panel/README.md)：先完成 CAN 连接和六轴使能确认，再启动任务驱动。任务自身的“恢复控制”只恢复本会话控制门，不代替机械臂使能。阻尼急停后结束旧任务，按面板说明重置、使能并重新启动任务。
-
-| 文件 | 功能 |
+| 文件 | 职责 |
 | --- | --- |
-| schema.py | 校验任务和监控快照，将米制位置和 RPY 或四元数归一为 MoveIt 目标 |
-| pose.py | 固定轴 RPY 与四元数互转、笛卡尔位置和姿态误差 |
-| aruco.py | ArUco 字典解码、角点细化、相机投影及方形码的 PnP 位姿候选 |
-| joint_bounds.py | 从当前 URDF 读取六轴位置限位并验证关节值 |
-| ros_context.py | ROS 生命周期、服务请求和正运动学；无 SDK/CAN 初始化 |
-| robot_feedback.py | 真实反馈新鲜度、ROS 诊断等级/使能和位置稳定性判断 |
-| moveit_client.py | 运行中模型、规划、官方执行 Action、取消、轨迹和目标显示 |
-| planning_scene.py | 虚拟障碍物提交、坐标变换、回读与场景变化检测 |
-| runtime.py | 官方链路复用/补启动、完整规划器参数复制、独立 RViz 预览与初始窗口布局、自有进程清理 |
-| process_cleanup.py | Linux 自有进程组退出检查与逐级终止；启动器退出后继续处理残留子进程 |
-| run_logger.py | 每次运行的配置、分段、场景和结果记录 |
-| ui_theme.hpp、rviz_theme.qss、rviz_theme.qrc | 自有 RViz 面板的局部字号与控件尺寸、两行状态及全文详情，使用宿主原生 Qt 背景和控件 |
-| rviz_window.hpp | RViz 首次窗口适配、主屏/当前屏窗口菜单及必要的官方侧栏外层滚动 |
+| `piper_l.py` | 按固件档位创建 PiPER-L 官方驱动，提供原生运动、CPV、MIT、反馈、参数和末端接口。 |
+| `schema.py` | 校验任务配置与监控快照，统一米制位置与四元数/RPY |
+| `pose.py` | 固定轴 RPY ↔ 四元数换算、笛卡尔位置/姿态误差 |
+| `board_depth.py` | D405 原生深度反投影、ROI 筛选、板面与中心估计 |
+| `aruco.py` | ArUco 解码、亚像素角点细化与板观测坐标变换 |
+| `joint_bounds.py` | 从当前 URDF 读取六轴位置限位并校验关节值 |
+| `ros_context.py` | ROS 生命周期、服务请求与 FK（不初始化 SDK/CAN） |
+| `robot_feedback.py` | 真实反馈新鲜度、使能诊断与停稳窗口判断 |
+| `moveit_client.py` | MoveIt 规划、官方执行 Action、取消与到位复核 |
+| `planning_scene.py` | 按前缀（默认 `multi_point/`）管理虚拟障碍物与场景指纹 |
+| `runtime.py` | 官方链路复用/拉起、独立 `task.rviz` 生成与自有进程清理 |
+| `process_cleanup.py` | 按进程组逐级终止（SIGINT → SIGTERM → SIGKILL） |
+| `run_logger.py` | 每次运行的配置快照、分段与结果日志 |
+| `ui_theme.hpp`、`rviz_theme.qss`、`rviz_window.hpp` | RViz 面板局部自适应字号、两行状态详情与首次窗口适配 |
 
-新增任务复用这些接口，不复制驱动、SDK、限位或轨迹执行器。`joint1..joint6` 顺序固定；版本 1 使用官方六轴有界转动关节，其他模型须先扩展并验证。
+## 关键约定
 
-RViz 面板调用 `piper_ui::apply(widget)`，共享 QRC 编入插件。`AdaptivePanelTheme` 随面板可用逻辑像素宽高选择字号与最小控件高度，不跟随屏幕物理分辨率猜测缩放：
+- **到位与停留复核**：笛卡尔规划默认按到位容差的一半留余量；执行结束后用新鲜实测关节 FK 在停稳窗口内复核关节与 TCP 误差，停留期间持续核验，超限直接报错不盲目补发。
+- **控制门恢复**：显式 `recover` 检查旧动作终止、反馈健康且停稳后，在闭门状态下同步保持目标再开门（不自动使能，不续跑旧轨迹）。
+- **默认缩放**：`schema.DEFAULTS` 速度/加速度缺省 `0.10`；随附多点配置显式设为 `0.30`，避障配置设为 `0.15`。
+- **RViz 主题与窗口**：修改 `ui_theme.hpp` / `rviz_theme.qss` 后须运行 `bash scripts/piperl/build.sh` 重编插件；样式仅作用于自有面板，不覆盖官方 MotionPlanning。
 
-| 侧栏可用尺寸 | 正文 / 按钮及状态 / 标题 | 按钮 / 停止最小高度 |
-| --- | --- | --- |
-| 紧凑，未达到下面条件 | 22 / 24 / 28 px | 52 / 60 px |
-| 宽 ≥460 且高 ≥850 | 26 / 28 / 34 px | 64 / 72 px |
-| 宽 ≥560 且高 ≥1200 | 28 / 30 / 36 px | 72 / 80 px |
+## PiPER-L 官方 SDK 入口
 
-状态与停止固定在顶部；正文从配置顺序排到任务操作，不把空余高度分散到组框或按钮之间。`StatusLabel` 按字体度量保留两行高度，长诊断第二行可省略；全文仍保留在控件和悬停提示中，点击或聚焦后按 Enter/空格打开非模态详情。详情不关闭控制门，也不阻止点击停止。原生背景、按钮、标签页和输入箭头由宿主 Qt 提供；样式只作用于传入面板，不覆盖官方 MotionPlanning 或 RViz 主窗口。修改共享头文件或 QSS 后需重新编译两个面板插件。
+通过 `from scripts.task.common import create_piper_l` 获取该固件对应的官方驱动实例。默认 CAN 口来自项目 `config/baseline.json`，也可显式指定。固件档位按机械臂实际版本选择，见[官方固件对照表](../../../external/pyAgxArm/docs/piper/firmware_reference.md)。方法名、参数、返回值以及分版本新增的方法全部沿用[官方 API 手册](../../../external/pyAgxArm/docs/piper/piper_api.md)。
 
-`Runtime.start_rviz` 只为本任务新建的窗口生成 `task.rviz`。生成时将上游 `Window Geometry` 整段替换为 1100 × 680 初始尺寸，不继承保存的位置、主窗口状态或停靠序列。兼容显示分组的 `Fit Window On Startup: true` 请求首次加载时按主屏可用区域适配；保存布局时该开关变为 false，尊重操作者另存的位置。上游模型、视角和规划参数不因这项布局处理改变。已有外部 RViz 仍直接复用，不修改其配置或位置。
+| 需求 | 返回实例上的方法 | 语义 |
+|---|---|---|
+| 关节目标速度 | `move_cpv_vel(joint_index, vel)` | 每次一轴，轴号 1–6，速度 rad/s。SDK 处理轴向符号。 |
+| CPV 加速、减速 | `set_cpv_acc`、`set_cpv_dcc`；查询用 `get_cpv_acc`、`get_cpv_dcc` | 单轴轮廓参数，单位 rad/s²。设置返回确认状态；查询超时可返回 None。 |
+| 关节与法兰限值 | `set_joint_acc_limits`、`set_joint_angle_vel_limits`、`set_flange_vel_acc_limits` | 设置运动上限。当前公开接口没有逐拍关节加速度或 TCP 六维速度指令。 |
+| 其他功能 | `move_j`、`move_js`、`move_l`、`move_mit`、`get_motor_states`、`init_effector` 等 | 由所选固件对应的驱动提供。 |
 
-新窗口的 **窗口 → 移到主屏幕** 可重新定位并适配系统主屏；**窗口 → 适应当前屏幕** 则保留所在屏幕调整大小。主屏由桌面的“设置 → 显示器”指定，外接屏需在那里设为主显示器。首次适配只执行一次，后续移动不会被状态刷新拉回；不设置永久最大尺寸。官方 MotionPlanning 的最小尺寸若阻止窗口缩小，在外层提供滚动区。
-
-`PlanningScene(context, prefix=...)` 仅增删指定前缀物体，默认 `multi_point/`。纯规划任务可复用 `connect_model` 加载模型；实机任务仍通过 `connect` 检查真实反馈发布者。
-
-ArUco 多点任务与 Guard 共用 `snapshot_request` 和 `fingerprint`。场景指纹覆盖碰撞几何、附着物、固定变换和碰撞配置，供后台轨迹交接时复核。
-
-持续会话和命令队列位于 `multi_point/session.py`，RViz 服务在 `session_ros.py`；单点控制仍由官方 MotionPlanning 提供。
-
-`schema.DEFAULTS` 的速度、加速度缩放缺省值都是 0.10。随附多点配置显式设置为 0.30，随附避障配置为 0.15；装载配置时显式值优先。实际任务参数见[多点配置说明](../multi_point/README.md#可调项)和[避障配置说明](../obstacle_avoidance/README.md#配置目录与场景)。
-
-场景草稿、应用和保存规则，以及预览反馈短暂中断的界面说明，统一见 [RViz 面板说明](../multi_point/rviz_panel/README.md)。
-
-笛卡尔规划使用半份到位容差，实测验收使用原配置门限。`MoveItClient.stable_pose` 用新鲜关节反馈计算 FK，在同一停稳窗口内核验关节终点与 TCP 位姿；短暂超限继续观察，持续超限则超时报错，不补发运动。
-
-`hold` 在停留期间继续核验规划终点和原始目标：关节点检查关节误差，位姿点检查 TCP 位置/姿态误差；拒绝过期 FK 样本。服务等待和已完成的异步结果仍检查取消；执行服务就绪后重新核对起点和控制器活动，再发送轨迹。
-
-控制门恢复由显式 `recover` 操作触发：检查旧动作终止、真实反馈健康且停稳，在门关闭时经官方动作接口同步保持目标，核对输出后开门；不自动使能。
+视觉和速度伺服通过 `send_mit_reference(arm, position, velocity, kp, kd)` 提交 J1 至 J6 的位置、速度和增益。该函数先校验整组参数，再逐轴调用官方 `move_mit`，前馈力矩为零。六次 CAN 写入不具备原子性；驱动在写入异常时请求阻尼急停。

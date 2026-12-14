@@ -1,4 +1,4 @@
-"""Independent watchdog and command gate; forwards, never interpolates joints."""
+"""Independent watchdog and command gate for trajectory and MIT execution."""
 import json
 import time
 from copy import copy
@@ -12,21 +12,56 @@ from rclpy.qos import QoSProfile, DurabilityPolicy
 from rclpy.time import Time
 from sensor_msgs.msg import JointState
 from diagnostic_msgs.msg import DiagnosticArray
-from std_msgs.msg import String, Float64, UInt64
+from std_msgs.msg import String, Float64, Float64MultiArray, UInt64
 from piper_servo_tracking.msg import GamepadInput
 from std_srvs.srv import SetBool, Trigger
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 from moveit_msgs.msg import ServoStatus
 from action_msgs.msg import GoalStatusArray
 from action_msgs.srv import CancelGoal
-from .core import JOINTS, FreshJoints, RobotModel, gamepad_sample_time, gamepad_stop_buttons, load_config, validate_trajectory, validate_arm_mode, joint_speed_limits, HARDWARE_JOINT_SPEED_LIMITS
+from .core import vector, JOINTS, FreshJoints, RobotModel, gamepad_sample_time, gamepad_stop_buttons, load_config, validate_trajectory, validate_arm_mode, joint_speed_limits, HARDWARE_JOINT_SPEED_LIMITS
 from .joint_motion import (JointMotion, JOINT_STATES, JOINT_FORWARD_STATES, HomeCanceled,
                            POINT_RETURNS, CALIBRATION_RETURN_LEASE_S, GAMEPAD_JOINT_PURPOSES)
 from .stop_observer import StopObserver
+from .clearance import connector_probe
+from .joint_velocity import JointVelocityFilter, MitBrake, MIT_EXPIRY_S
+
+
+def servo_warning(code):
+    label = {-1: '指令无效', 1: '接近奇异位形减速', 2: '奇异位形暂停', 3: '离开奇异位形减速',
+             4: '接近碰撞减速', 5: '碰撞停止', 6: '关节边界暂停'}.get(code, '未知保护状态')
+    return f'Servo {code} {label}'
 
 
 def stamp_seconds(stamp):
     return stamp.sec + stamp.nanosec * 1e-9
+
+
+def terminal_joint_velocity(msg, config):
+    """Extract the endpoint reference from a trajectory already checked by Guard."""
+    last = msg.points[-1]
+    limits = joint_speed_limits(config)
+    if len(last.velocities):
+        velocity = np.asarray(last.velocities, dtype=float)
+        if velocity.shape != (6,) or not np.isfinite(velocity).all():
+            raise ValueError(f'轨迹末点速度字段无效：{last.velocities}')
+        allowed = np.minimum(1.05*limits, HARDWARE_JOINT_SPEED_LIMITS)
+    elif len(msg.points) > 1:
+        previous = msg.points[-2]
+        dt = stamp_seconds(last.time_from_start)-stamp_seconds(previous.time_from_start)
+        if dt <= 0.:
+            raise ValueError('轨迹末段时间间隔无效')
+        velocity = (np.asarray(last.positions)-np.asarray(previous.positions))/dt
+        allowed = np.minimum(1.2*limits, HARDWARE_JOINT_SPEED_LIMITS)
+    else:
+        # One position has no derivative. Request a smooth stop until the
+        # next verified sample; never extrapolate from an unrelated packet.
+        return np.zeros(6)
+    ratio = np.abs(velocity)/allowed
+    if not np.isfinite(ratio).all() or np.any(ratio > 1.+1e-12):
+        i = int(np.argmax(ratio))
+        raise ValueError(f'轨迹末端速度越限 J{i+1}：{velocity[i]:.4f} rad/s，上限 {allowed[i]:.4f}')
+    return velocity/max(1., float(np.max(abs(velocity)/limits)))
 
 
 PREPARING_STATES = ('pausing', 'syncing', 'resetting', 'prepared', 'opening')
@@ -63,7 +98,16 @@ class Guard(Node):
                                   self.get_parameter('control_config_file').value)
         self.model = RobotModel(self.get_parameter('robot_description').value)
         self.real = self.get_parameter('mode').value == 'real'
+        jerk = self.config['control']['joint_jerk_limit']
+        self.velocity_filter = JointVelocityFilter(self.config['joint_acceleration'], jerk) if jerk else None
+        if self.velocity_filter:
+            self.velocity_out = self.create_publisher(JointState, 'control/mit_reference', 1)
+            if self.real:
+                self.create_subscription(String, 'control/mit_reference_fault', self.velocity_fault, 1)
+            self.velocity_position = None
+            self.velocity_stamp = None
         self.gamepad_mode = bool(self.get_parameter('gamepad_mode').value)
+        self.connector = connector_probe(self) if not (self.real or self.visual_mode or self.gamepad_mode) else None
         self.gamepad_input_timeout = float(self.get_parameter('gamepad_input_timeout_s').value)
         self.gamepad_gui_timeout = float(self.get_parameter('gamepad_gui_timeout_s').value)
         self.gamepad_deadzone = float(self.get_parameter('gamepad_deadzone').value)
@@ -100,7 +144,7 @@ class Guard(Node):
         self.stop_settled = False
         self.stop_confirmed = False
         self.stop_hold_required = False
-        self.servo_code = None
+        self.servo_code = self.stop_servo_code = None
         self.servo_received = 0.
         self.last_forwarded = None
         self.last_visual_knot = self.bound_reference = None
@@ -114,9 +158,12 @@ class Guard(Node):
         # Only this watchdog forwards the mock controller's result to the official driver.
         self.driver_output = self.create_publisher(JointState, 'control/joint_states', 1) if self.real else None
         self.status = self.create_publisher(String, 'guard/status', QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-        self.create_subscription(JointState, 'feedback/joint_states' if self.real else 'commanded_joint_states', self.on_feedback, 1)
+        self.create_subscription(JointState, 'feedback/joint_states' if self.real else 'commanded_joint_states', self.on_feedback, 10)
         self.create_subscription(JointState, 'commanded_joint_states', self.on_commanded, 1)
-        self.create_subscription(JointTrajectory, 'servo/trajectory', self.on_trajectory, 1)
+        if self.velocity_filter:
+            self.create_subscription(Float64MultiArray, 'servo/mit_velocity', self.on_mit_velocity, 1)
+        else:
+            self.create_subscription(JointTrajectory, 'servo/trajectory', self.on_trajectory, 1)
         self.create_subscription(Float64, 'backend/heartbeat', self.on_heartbeat, 1)
         if self.gamepad_mode:
             self.calibration_return_lease = (0, 0.)
@@ -133,6 +180,7 @@ class Guard(Node):
                                          lambda msg, k=kind: self.on_diagnostic(k, msg), 1)
         self.gate = self.create_client(SetBool, 'control_enable') if self.real else None
         self.hold = self.create_client(Trigger, 'hold_position') if self.real else None
+        self.mit_abort = self.create_client(Trigger, 'control/mit_abort') if self.real and self.velocity_filter else None
         self.pause_servo = self.create_client(SetBool, 'servo_node/pause_servo')
         self.joint = JointMotion(self)
         if self.visual_mode:
@@ -144,11 +192,11 @@ class Guard(Node):
         self.create_timer(.1, self.publish_status)
 
     def on_heartbeat(self, msg):
-        if 0 <= time.time()-msg.data < .3:
+        if -0.5 <= time.time()-msg.data < .3:
             self.heartbeat = time.monotonic()
 
     def on_gamepad_ui_heartbeat(self, msg):
-        if 0 <= time.time()-msg.data < self.gamepad_gui_timeout:
+        if -0.5 <= time.time()-msg.data < self.gamepad_gui_timeout:
             self.gui_heartbeat = time.monotonic()
 
     def on_calibration_return_heartbeat(self, msg):
@@ -265,6 +313,8 @@ class Guard(Node):
                 self.stop('检测到其他轨迹任务', fault=True)
 
     def on_servo(self, msg):
+        if msg.code and msg.code != getattr(self, 'servo_code', None) and getattr(self, 'connector', None):
+            self.get_logger().warning(servo_warning(msg.code) + '：' + msg.message)
         self.servo_code, self.servo_received = int(msg.code), time.monotonic()
         if self.state in JOINT_STATES:
             # Servo is deliberately paused; its stale Cartesian status cannot
@@ -279,7 +329,7 @@ class Guard(Node):
             # Code 2 cannot be produced by the configured native JOINT_JOG
             # path. Fail closed if an unexpected Cartesian mode is selected;
             # never reinterpret its halted output as an executable command.
-            label = '运动学约束暂停' if msg.code == 2 else '关节边界暂停'
+            label = servo_warning(msg.code)
             if msg.code == 6 and getattr(self, 'visual_mode', False):
                 # Latch evidence before stop() closes forwarding. The most recent
                 # validated Servo endpoint may be ahead of measured hardware.
@@ -288,9 +338,13 @@ class Guard(Node):
             self.stop(label + '：' + msg.message, paused=True,
                       pause_cause='singularity' if msg.code == 2 else 'joint_bound')
         elif self.state in ACTIVE_STATES and msg.code in (-1, 5):
-            self.stop('Servo 停止：' + msg.message, fault=True)
+            self.stop(servo_warning(msg.code) + '：' + msg.message, fault=True)
 
     def on_diagnostic(self, kind, msg):
+        stamp = stamp_seconds(msg.header.stamp)
+        previous = self.diagnostics.get(kind)
+        if previous is not None and stamp <= stamp_seconds(previous[1].header.stamp):
+            return
         self.diagnostics[kind] = (time.monotonic(), msg)
 
     def health(self):
@@ -316,16 +370,29 @@ class Guard(Node):
                     if s is None or s.level != s.OK:
                         raise ValueError(f'{name} 状态异常')
                     if kind == 'motor' and {v.key: v.value for v in s.values}.get('enabled') != 'true':
-                        raise ValueError('实机未使能，请使用官方使能服务')
+                        raise ValueError(f'{name} 电机使能反馈为 {s.message}，撤销运动许可')
                     if kind == 'arm':
                         validate_arm_mode({v.key: v.value for v in s.values})
         return q
 
     def on_feedback(self, msg):
         previous = self.feedback.stamp
+        previous_q = self.feedback.q
         self.feedback.update(msg.name, msg.position, stamp_seconds(msg.header.stamp))
         if self.feedback.stamp <= previous or self.feedback.error:
             return
+        if (self.real and getattr(self, 'visual_mode', False) and not getattr(self, 'visit_mode', False)
+                and self.config.get('control', {}).get('joint_command_mode') == 'mit_tracking'):
+            self.model.observe_mit_zero_start(self.feedback.q, self.state, time.monotonic())
+        if (self.real and getattr(self, 'velocity_filter', None) and self.state == 'running'
+                and previous_q is not None):
+            dt = self.feedback.stamp-previous
+            travel = np.abs(self.feedback.q-previous_q)
+            # Allow a complete extra feedback period for the SDK's CAN group
+            # sampling skew. Implausible feedback must never seed another jog.
+            if np.any(travel > HARDWARE_JOINT_SPEED_LIMITS*(dt+1./self.config['rate'])):
+                self.stop('MIT 实测关节位置跳变，停止跟踪', fault=True)
+                return
         if not self.stop_has_been_requested and self.servo_joint_states is None:
             return
         try:
@@ -351,6 +418,12 @@ class Guard(Node):
         except ValueError:
             pass
 
+    def controller_alignment_reference(self, q):
+        if (self.real and getattr(self, 'visual_mode', False)
+                and self.config.get('control', {}).get('joint_command_mode') == 'mit_tracking'):
+            return self.model.planning_joints(q, self.config['zero_feedback_tolerance'])
+        return q
+
     def planning_start(self):
         raw = self.health()
         tolerance = self.config.get('zero_feedback_tolerance', 0.) if self.real else 0.
@@ -374,6 +447,8 @@ class Guard(Node):
         self.commanded.update(msg.name, msg.position, stamp_seconds(msg.header.stamp))
         if not self.real or self.state not in ('running',) + JOINT_FORWARD_STATES:
             return
+        if self.state == 'running' and getattr(self, 'velocity_filter', None):
+            return  # Continuous tracking owns the MIT route; joint plans still use positions.
         source = ''
         try:
             actual = self.health()
@@ -398,6 +473,8 @@ class Guard(Node):
                 limits = np.minimum(joint_speed_limits(self.config)*1.5, HARDWARE_JOINT_SPEED_LIMITS)
                 if np.any(np.abs(q-self.last_forwarded) > limits * dt + .001):
                     raise ValueError('控制器关节指令跳变')
+            elif np.any(np.abs(q - actual) > .01):
+                raise ValueError('首帧控制器关节指令偏离实测位置')
             out = JointState()
             out.header.stamp = self.get_clock().now().to_msg()
             out.name, out.position = JOINTS, q.tolist()
@@ -407,6 +484,99 @@ class Guard(Node):
             self.last_forwarded, self.last_forwarded_time = q, now
         except ValueError as exc:
             self.stop((source if getattr(self, 'gamepad_mode', False) else '') + str(exc), fault=True)
+
+    def velocity_fault(self, msg):
+        reason = '速度驱动中止：' + msg.data
+        if self.state != 'fault':
+            self.stop(reason, fault=True)
+        elif self.state == 'fault' and reason not in self.reason:
+            # The Guard may observe lost permission before the driver fault arrives.
+            self.reason += '；' + reason
+            self.mit_fault_reason = self.reason
+
+    def forward_velocity(self, msg, actual):
+        # MoveIt already checked collisions, bounds, and the proposed joint motion.
+        # A protective deceleration takes priority over continuous tracking.
+        clearance = None
+        if self.servo_code == 4 and not self.real and getattr(self, 'connector', None) is not None:
+            clearance = self.connector.sample(actual)
+        elif self.servo_code not in (None, 0):
+            raise ValueError(servo_warning(self.servo_code) + '，撤销速度指令')
+        if self.real and (self.velocity_out.get_subscription_count() < 1 or
+                          self.count_publishers('control/mit_reference') != 1):
+            raise ValueError('MIT 速度通道未独占或驱动未连接')
+        now = self.get_clock().now()
+        stamp = now.nanoseconds
+        first = self.velocity_stamp is None
+        if first:
+            self.velocity_origin_ns = stamp
+        dt = 1./self.config['rate'] if first else (stamp-self.velocity_stamp)*1e-9
+        target = terminal_joint_velocity(msg, self.config)
+        if len(msg.points[-1].velocities) == 0:
+            action = '使用末段位置差分' if len(msg.points) > 1 else '单点无导数，平滑减速'
+            self.get_logger().info(f'Servo 末点未带速度，{action}，轨迹点数={len(msg.points)}',
+                                   throttle_duration_sec=2.)
+        if self.servo_code is None:
+            target = np.zeros(6)
+        elif clearance is not None:
+            target = clearance.escape(target)
+        elapsed = (stamp-self.velocity_origin_ns)*1e-9
+        velocity = self.velocity_filter.update(elapsed, target, MIT_EXPIRY_S)
+        if clearance is not None and (clearance.gradient @ velocity < -1e-10 or np.max(abs(velocity)) > .100001):
+            raise ValueError('Servo 4 接近碰撞，当前速度无法安全退让，已停止')
+        if first:
+            self.velocity_position = actual.copy()
+            self.previous_velocity = np.zeros(6)
+        period = 1./self.config['rate']
+        if first:
+            self.velocity_position = self.model.planning_joints(actual, self.config['zero_feedback_tolerance']) if self.real else actual.copy()
+        next_q = self.model.check_joints(self.velocity_position + .5*dt*(self.previous_velocity+velocity))
+        error_limit = self.config['control']['mit_following_error_rad']
+        if np.max(abs(next_q-actual)) > error_limit:
+            raise ValueError('MIT 参考与实测关节跟随误差超限')
+        brake = MitBrake(next_q, velocity, self.config['joint_acceleration'], self.config['control']['joint_jerk_limit'])
+        final, _ = brake.sample(brake.duration)
+        # Reserve both command expiry and the full stop, from the less favorable position.
+        outward = np.where(velocity > 0, np.maximum(next_q, actual), np.minimum(next_q, actual))
+        predicted = outward + MIT_EXPIRY_S*velocity + final-next_q
+        excess = np.where(velocity > 0, predicted-self.model.upper, self.model.lower-predicted)
+        crossed = np.flatnonzero((velocity != 0) & (excess > 0))
+        if crossed.size:
+            detail = ', '.join(f'J{i+1} q={outward[i]:.5f} rad v={velocity[i]:.4f} rad/s '
+                               f'预计越界={np.rad2deg(excess[i]):.3f}°' for i in crossed)
+            raise ValueError(f'速度制动距离到达关节边界，制动时间={brake.duration:.3f}s，{detail}')
+        stamp_msg = now.to_msg()
+        packet = JointState(name=JOINTS, position=next_q.tolist(), velocity=velocity.tolist())
+        packet.header.stamp = stamp_msg
+        # Drive the ROS mock from the same speed sequence used by the physical drive.
+        trajectory = JointTrajectory(joint_names=JOINTS, points=[
+            JointTrajectoryPoint(positions=next_q.tolist(), time_from_start=Duration(seconds=period).to_msg())])
+        trajectory.header.stamp = stamp_msg
+        self.output.publish(trajectory)
+        self.velocity_out.publish(packet)
+        if getattr(self, 'visual_mode', False):
+            self.last_visual_knot = next_q.tolist()
+            sample = JointState(name=JOINTS, position=self.last_visual_knot, velocity=packet.velocity)
+            sample.header.stamp = (now + Duration(seconds=period)).to_msg()
+            self.trajectory_tail.publish(sample)
+        self.velocity_position, self.previous_velocity, self.velocity_stamp = next_q, velocity, stamp
+
+    def on_mit_velocity(self, msg, info):
+        if self.state != 'running':
+            return
+        try:
+            now = self.get_clock().now()
+            if not 0 <= now.nanoseconds - info.get('source_timestamp', 0) < 100_000_000:
+                raise ValueError('MoveIt MIT 速度样本过期')
+            if self.count_publishers('servo/mit_velocity') != 1:
+                raise ValueError('MoveIt MIT 速度来源冲突')
+            velocity = vector(msg.data, 6)
+            actual = self.health()
+            trajectory = JointTrajectory(joint_names=JOINTS, points=[JointTrajectoryPoint(velocities=velocity.tolist())])
+            self.forward_velocity(trajectory, actual)
+            self.last_trajectory = time.monotonic()
+        except ValueError as exc:
+            self.stop(str(exc), fault=True)
 
     def on_trajectory(self, msg):
         if self.state != 'running':
@@ -418,6 +588,11 @@ class Guard(Node):
             source = 'Servo 轨迹目标：'
             validate_trajectory(msg, actual, self.model, self.config, time.time())
             visual = getattr(self, 'visual_mode', False)
+            raw_msg = msg
+            if getattr(self, 'velocity_filter', None):
+                self.forward_velocity(msg, actual)
+                self.last_trajectory = time.monotonic()
+                return
             if visual:
                 # The position controller interpolates these verified Servo
                 # knots linearly. Cubic endpoint derivatives can overshoot the
@@ -432,25 +607,38 @@ class Guard(Node):
             if visual:
                 self.last_visual_knot = list(msg.points[-1].positions)
             if gamepad or (visual and len(msg.points) >= 2):
-                tail = msg.points[-1]
+                tail = raw_msg.points[-1]
                 velocity = np.zeros(len(JOINTS))
-                if len(msg.points) >= 2:
-                    previous = msg.points[-2]
+                if len(raw_msg.points) >= 2:
+                    previous = raw_msg.points[-2]
                     dt = stamp_seconds(tail.time_from_start)-stamp_seconds(previous.time_from_start)
                     velocity = (np.asarray(tail.positions)-np.asarray(previous.positions))/dt
                 if tail.velocities:
                     endpoint_velocity = np.asarray(tail.velocities)
                     velocity = np.where(np.abs(endpoint_velocity) > np.abs(velocity), endpoint_velocity, velocity)
                 sample = JointState(name=JOINTS, position=tail.positions, velocity=velocity.tolist())
-                sample.header.stamp = (Time.from_msg(msg.header.stamp)+Duration.from_msg(tail.time_from_start)).to_msg()
+                sample.header.stamp = (Time.from_msg(raw_msg.header.stamp)+Duration.from_msg(tail.time_from_start)).to_msg()
                 self.trajectory_tail.publish(sample)
             self.last_trajectory = time.monotonic()
         except ValueError as exc:
             self.stop((source if gamepad else '') + str(exc), fault=True)
 
     def controller_hold(self, q):
+        brake = getattr(self, 'pending_brake', None)
+        if brake is not None:
+            self.pending_brake = None
+            period = 1./self.config['rate']
+            samples = np.arange(period, brake.duration+period, period)
+            points = []
+            for t in samples:
+                position, velocity = brake.sample(t)
+                points.append(JointTrajectoryPoint(positions=position.tolist(), velocities=velocity.tolist(),
+                                                  time_from_start=Duration(seconds=t).to_msg()))
+            if points:
+                self.output.publish(JointTrajectory(joint_names=JOINTS, points=points))
+                return
         reference = q
-        if self.real and (getattr(self, 'visual_mode', False) or self.gamepad_mode):
+        if self.real:
             reference = self.model.planning_joints(q, self.config.get('zero_feedback_tolerance', 0.))
         msg = JointTrajectory()
         msg.joint_names = JOINTS
@@ -500,7 +688,16 @@ class Guard(Node):
         return q
 
     def stop(self, reason, fault=False, paused=False, holding=False, pause_cause=''):
+        if getattr(self, 'mit_fault_reason', ''):
+            # A backend stop acknowledgement must not turn a MIT fault into
+            # idle or submit another position hold when telemetry recovers.
+            return
         was_active = self.state in ACTIVE_STATES
+        if fault and self.real and getattr(self, 'velocity_filter', None):
+            self.mit_fault_reason = reason
+            # Fault is latched for this session. Supersede even an in-flight ordinary hold.
+            self.hold_pending = True
+            self.stop_future = None
         if fault and self.gamepad_mode and self.state in JOINT_STATES:
             now = time.monotonic()
             def age(stamp):
@@ -526,6 +723,16 @@ class Guard(Node):
         if getattr(self, 'joint', None) is not None:
             self.joint.invalidate()
         self.last_forwarded = None
+        if getattr(self, 'velocity_filter', None):
+            if self.velocity_stamp is not None:
+                self.pending_brake = MitBrake(self.velocity_position, self.previous_velocity,
+                                              self.config['joint_acceleration'], self.config['control']['joint_jerk_limit'])
+            self.velocity_filter.reset()
+            self.velocity_stamp = None
+        # Preserve diagnostic evidence only. The live status must start
+        # unknown again before a later session can forward any velocity.
+        self.stop_servo_code = getattr(self, 'servo_code', None)
+        self.servo_code = None
         self.stable_since, self.stable_q = 0., None
         self.get_logger().warning(f'停止跟踪 [{self.state}] {reason}; {self.condition_snapshot()}')
         self.request_pause()
@@ -548,9 +755,10 @@ class Guard(Node):
                     and not service_result(self.stop_future)[0]):
                 # A new explicit stop may retry a failed write after feedback recovers.
                 self.stop_future = None
-            if self.hold_pending and self.stop_future is None and self.hold.service_is_ready():
+            stop_service = self.mit_abort if getattr(self, 'mit_fault_reason', '') else self.hold
+            if self.hold_pending and self.stop_future is None and stop_service.service_is_ready():
                 # Official service requests holding current measured joints. It is not a certified E-stop.
-                self.stop_future = self.hold.call_async(Trigger.Request())
+                self.stop_future = stop_service.call_async(Trigger.Request())
 
     def hold_service(self, request, response):
         """Latch a settled session with forwarding closed; only enable can resume."""
@@ -614,7 +822,7 @@ class Guard(Node):
             if checked.shape != (6,) or not np.isfinite(checked).all() or np.max(np.abs(q-checked)) > .002:
                 response.retry, response.message = True, '实测关节位置已变化，重新验证首段'
                 return response
-            if np.max(np.abs(self.commanded.get(self.config['feedback_timeout'])-q)) > .003:
+            if np.max(np.abs(self.commanded.get(self.config['feedback_timeout'])-self.controller_alignment_reference(q))) > .003:
                 self.stop('控制器准备后关节位置变化，重新对齐', holding=True)
                 response.retry, response.message = True, self.reason
                 return response
@@ -636,6 +844,8 @@ class Guard(Node):
             response.success, response.message = True, self.reason
             return response
         try:
+            if getattr(self, 'mit_fault_reason', ''):
+                raise ValueError(self.mit_fault_reason)
             if getattr(self, 'visit_preview', False):
                 raise ValueError('四板访问当前处于预览模式')
             if getattr(self, 'visual_mode', False) and not visual_request:
@@ -658,6 +868,8 @@ class Guard(Node):
                 raise ValueError(f'关节控制器未就绪：订阅数={self.output.get_subscription_count()}')
             if not self.pause_servo.service_is_ready():
                 raise ValueError('Servo 暂停/重置服务不可用')
+            if self.real and getattr(self, 'velocity_filter', None) and not self.mit_abort.service_is_ready():
+                raise ValueError('MIT 故障中止服务未就绪')
             if self.real and (not self.gate.service_is_ready() or not self.hold.service_is_ready()):
                 raise ValueError('实机停止/控制服务不可用')
             if getattr(self, 'joint', None) is not None:
@@ -711,7 +923,7 @@ class Guard(Node):
             return
         try:
             q = self.preparation_health()
-            if np.max(np.abs(self.commanded.get(self.config['feedback_timeout'])-q)) > .003:
+            if np.max(np.abs(self.commanded.get(self.config['feedback_timeout'])-self.controller_alignment_reference(q))) > .003:
                 raise ValueError('Servo 重置期间关节位置变化，请重新开启跟踪')
             if getattr(self, 'visual_mode', False):
                 if not self.closed:
@@ -737,6 +949,10 @@ class Guard(Node):
 
     def enter_running(self, q=None):
         q = self.preparation_health()
+        if self.commanded.q is not None:
+            commanded = self.commanded.get(self.config['feedback_timeout'])
+            if np.max(np.abs(commanded - self.controller_alignment_reference(q))) > .005:
+                raise ValueError('开门后控制器未对齐真实关节')
         if getattr(self, 'visual_mode', False):
             if time.monotonic() >= self.visual_open_deadline:
                 self.stop('视觉开门校验已过期', holding=True)
@@ -745,6 +961,7 @@ class Guard(Node):
                 self.stop('视觉开门期间实测关节位置变化', holding=True)
                 return
         self.last_visual_knot = self.bound_reference = None
+        self.servo_code = self.stop_servo_code = None
         self.state, self.reason = 'running', '跟踪已开启'
         self.last_trajectory = time.monotonic()
         # MoveIt Servo may not publish status while paused. Start its freshness
@@ -760,7 +977,8 @@ class Guard(Node):
                 self.stop('控制门响应已过期，请重新开启跟踪', fault=True)
             elif self.real:
                 self.closed = False
-                self.closing = self.gate.call_async(SetBool.Request(data=False))
+                if self.gate.service_is_ready():
+                    self.closing = self.gate.call_async(SetBool.Request(data=False))
             return
         success, message = service_result(future)
         if not success:
@@ -775,14 +993,23 @@ class Guard(Node):
         now = time.monotonic()
         closed_states = ('idle', 'fault', 'paused', 'holding', 'joint_done', 'joint_finishing')
         if self.real and self.hold_pending and self.state in closed_states:
-            if self.stop_future is None and self.hold.service_is_ready():
-                self.stop_future = self.hold.call_async(Trigger.Request())
+            stop_service = self.mit_abort if getattr(self, 'mit_fault_reason', '') else self.hold
+            if self.stop_future is None and stop_service.service_is_ready():
+                self.stop_future = stop_service.call_async(Trigger.Request())
             elif self.stop_future is not None and self.stop_future.done():
                 success, message = service_result(self.stop_future)
                 if success:
                     self.hold_pending = False
                 else:
-                    self.reason = '驱动保持失败：' + message
+                    hold_error = '驱动保持失败：' + message
+                    first_fault = getattr(self, 'mit_fault_reason', '')
+                    if not first_fault:
+                        self.reason = hold_error
+                    elif hold_error not in self.reason:
+                        self.reason += '；' + hold_error
+                    if getattr(self, 'velocity_filter', None):
+                        self.state = 'fault'
+                        self.mit_fault_reason = self.reason
         if self.real and self.closing is not None and self.closing.done():
             try:
                 self.closed = self.closing.result().success
@@ -831,8 +1058,8 @@ class Guard(Node):
                 raise ValueError('检测到其他轨迹控制来源')
             if self.real and self.count_publishers('control/joint_states') != 1:
                 raise ValueError('检测到其他实机控制来源')
-            if getattr(self, 'visual_mode', False) and self.count_publishers('servo_node/delta_joint_cmds') != 1:
-                raise ValueError('检测到其他视觉伺服 JointJog 输入来源')
+            if (self.gamepad_mode or getattr(self, 'visual_mode', False)) and self.count_publishers('servo_node/delta_joint_cmds') != 1:
+                raise ValueError('检测到其他 JointJog 输入来源')
             if self.state in JOINT_STATES:
                 self.joint.tick(q, now)
                 return
@@ -852,7 +1079,7 @@ class Guard(Node):
                     if not all(isinstance(stamp, (float, int)) and np.isfinite(stamp) and stamp > 0
                                for stamp in stamps):
                         raise ValueError('控制器同步反馈时间戳无效')
-                    if np.max(np.abs(commanded-q)) > .003 or np.max(np.abs(q-self.stable_q)) > .002:
+                    if np.max(np.abs(commanded-self.controller_alignment_reference(q))) > .003 or np.max(np.abs(q-self.stable_q)) > .002:
                         self.controller_hold(q)
                         self.stable_since, self.stable_q = 0., q
                         self.sync_source_stamps, self.sync_samples = stamps, 0
@@ -883,6 +1110,8 @@ class Guard(Node):
 
     def publish_status(self):
         status = {'state': self.state, 'reason': self.reason, 'epoch': self.epoch,
+                  'servo_code': self.servo_code,
+                  'stop_servo_code': getattr(self, 'stop_servo_code', None),
                   'pause_cause': getattr(self, 'pause_cause', '') if self.state == 'paused' else '',
                   'gate_closed': self.closed, 'mode': 'real' if self.real else 'sim',
                   'other_action_active': self.action_active,
@@ -893,9 +1122,17 @@ class Guard(Node):
                   'stop_settled': self.stop_settled,
                   'stop_confirmed': self.stop_confirmed,
                   'stop_generation': self.stop_generation,
+                  'stop_requested': self.stop_has_been_requested,
                   'stop_requested_at': self.stop_requested_at,
                   'stop_sample_count': len(self.stop_observer.samples)}
+        status['visual_mode'] = bool(getattr(self, 'visual_mode', False))
         status.update(self.joint.status())
+        if self.real and getattr(self, 'visit_mode', False):
+            try:
+                self.health()
+                status['hardware_error'] = ''
+            except ValueError as exc:
+                status['hardware_error'] = str(exc)
         if self.gamepad_mode:
             frame = self.gamepad_input
             status['input_lb'] = bool(frame and frame.lb)
@@ -906,6 +1143,9 @@ class Guard(Node):
             status['joint_bound_reference_rad'] = self.bound_reference
         if getattr(self, 'visual_mode', False) and self.state == 'running' and self.last_visual_knot is not None:
             status.update(servo_reference_rad=self.last_visual_knot, reference_received=self.last_trajectory)
+        if getattr(self, 'velocity_filter', None):
+            status.update(velocity_servo=True, velocity_settled=self.velocity_stamp is not None
+                          and not np.any(self.previous_velocity))
         self.status.publish(String(data=json.dumps(status, ensure_ascii=False)))
 
 

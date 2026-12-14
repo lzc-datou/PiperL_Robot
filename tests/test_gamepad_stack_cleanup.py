@@ -134,7 +134,7 @@ while True: time.sleep(.1)
         from PyQt5 import QtCore, QtWidgets
         section = (ROOT/'scripts/tools/gamepad_control/REAL_MACHINE.md').read_text().split(
             '## 3. 启动手柄实机栈')[1].split('## 4.')[0]
-        commands = [shlex.split(line) for line in section.splitlines() if line.startswith('PIPERL_ROS_DOMAIN_ID=')]
+        commands = [shlex.split(line) for line in section.replace('\\\n', ' ').splitlines() if line.startswith('PIPERL_ROS_DOMAIN_ID=')]
         self.assertEqual(len(commands), 2)
         for command, transport in zip(commands, ('usb', 'bluetooth')):
             with self.subTest(transport=transport), \

@@ -36,7 +36,7 @@ class PanelUITests(unittest.TestCase):
                 self.assertFalse(panel.findChildren(QtWidgets.QTabWidget))
                 self.until(lambda: panel.reset.isEnabled())
                 # Reset is a direct command, including before the first stop.
-                for button,frame in ((panel.reset,'重置指令已发送'),(panel.enable,'模拟确认'),(panel.stop,'150#01'),(panel.home,'回零指令已发送')):
+                for button,frame in ((panel.reset,'重置指令已发送'),(panel.enable,'模拟确认'),(panel.stop,'150#01'),(panel.home,'MoveJ 回零模拟完成')):
                     QtTest.QTest.mouseClick(button,QtCore.Qt.LeftButton)
                     self.until(lambda: frame in panel.status.text())
                     self.until(lambda: not backend.busy)

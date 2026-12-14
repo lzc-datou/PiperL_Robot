@@ -1,4 +1,5 @@
 from collections import Counter
+from io import StringIO
 import json
 import time
 from types import SimpleNamespace as NS
@@ -7,20 +8,21 @@ import unittest
 from unittest.mock import Mock, patch
 
 import cv2
+from control_msgs.msg import JointJog
 from geometry_msgs.msg import PoseStamped
 from moveit_msgs.msg import MoveItErrorCodes
 from rclpy.task import Future
 from rclpy.time import Time
-from sensor_msgs.msg import JointState
+from sensor_msgs.msg import CameraInfo, JointState
 import numpy as np
 from scipy.spatial.transform import Rotation
 from servo_tracking.node import Backend, pose_message
 from servo_tracking.guard import Guard
 
 from scripts.task.visual_servo.backend import DELAY_HOLD, IK_HOLD, LOST_HOLD, NATIVE_BOUND, STALLED_HOLD, VisualBackend
-from scripts.task.visual_servo.geometry import (CameraTarget, Goal, stabilize_goal, TargetGeometry, WristReach, calibration,
+from scripts.task.visual_servo.geometry import (CameraTarget, DepthTargetGeometry, Goal, stabilize_goal, TargetContinuity, TargetGeometry, WristReach, calibration,
     chessboard_target, joint_boundary, matrix, nearby_poses, pose7, settings, smooth_center, workspace_reason)
-from scripts.task.visual_servo.observation import CenterVelocity, Observations
+from scripts.task.visual_servo.observation import CenterVelocity, Observations, WorkpointMotion
 from scripts.task.visual_servo.progress import FrozenProgress
 from scripts.task.visual_servo.scene import BoardScene
 from scripts.tools.handeye_calibration.chessboard import (
@@ -29,11 +31,86 @@ from scripts.tools.handeye_calibration.chessboard import (
 
 class GeometryTests(unittest.TestCase):
     def setUp(self):
-        self.cfg = settings()
+        self.cfg = dict(settings(), distance_m=.30,
+                        stationary_position_m=.001, normal_filter_s=.2)
         self.ec, _, _ = calibration(self.cfg, None, sim=True)
         self.be = matrix([.2, -.1, .4, *Rotation.from_euler('xyz', [14, 55, 7], degrees=True).as_quat()])
         self.scene = BoardScene(self.cfg, self.ec, self.be)
         self.tracker = TargetGeometry(self.cfg, self.ec)
+
+    def test_motion_normal_fit_preserves_rest_and_rejects_one_spike(self):
+        tracker = DepthTargetGeometry(dict(self.cfg, motion_normal_fit=True), self.ec)
+        tracker.normal = np.array([0., 0., 1.])
+        for i in range(10):
+            angle = 3. if i == 9 else 0.
+            axis = Rotation.from_euler('x', angle, degrees=True).apply(tracker.normal)
+            tracker.accept_motion_normal(i*.04, axis)
+        np.testing.assert_allclose(tracker.moving_normal(), tracker.normal, atol=1e-10)
+        for i in range(10):
+            axis = Rotation.from_euler('x', i*.5, degrees=True).apply(tracker.normal)
+            tracker.accept_motion_normal(1.+i*.04, axis)
+        np.testing.assert_allclose(tracker.moving_normal(), axis, atol=1e-4)
+
+    def test_exposure_trim_is_bounded_and_cleared_on_untrusted_motion(self):
+        motion = WorkpointMotion(self.cfg)
+        for speed in (.015, .1):
+            motion.reset()
+            velocity = np.array([0., speed, 0.])
+            for t in np.arange(0., 1., .04):
+                motion.update(t, velocity*t, velocity*t)
+                trim = motion.align(np.array([0., .002, 0.]), velocity)
+                self.assertLessEqual(trim, .015)
+                self.assertLessEqual(trim*speed, .0005)
+            self.assertGreater(trim, .004)
+            self.assertEqual(motion.align(np.array([0., .004, 0.]), velocity), 0.)
+            self.assertEqual(motion.align(np.zeros(3), np.zeros(3)), 0.)
+            self.assertLess(motion.align(np.array([0., -.001, 0.]), velocity), 0.)
+            motion.update(2., velocity, velocity)
+            self.assertEqual(motion.trim_s, 0.)
+
+    def test_workpoint_motion_tracks_slow_lateral_drift_and_expires_on_gap(self):
+        motion = WorkpointMotion(self.cfg)
+        speed = np.array([0., .020, 0.])
+        for stamp in np.arange(0., 1., 1/30):
+            point = stamp*speed
+            position, ff = motion.update(stamp, point, point-.025*speed)
+        np.testing.assert_allclose(position, point, atol=1e-8)
+        np.testing.assert_allclose(ff, speed*self.cfg['feedforward_gain'], atol=1e-8)
+        for stamp in [2., 2., 2.04, 2.08, 2.12, 2.16]:
+            position, ff = motion.update(stamp, point, point)
+            np.testing.assert_allclose(ff, 0., atol=1e-8)
+
+    def test_workpoint_static_scatter_and_single_depth_spike_do_not_drive_feedforward(self):
+        motion = WorkpointMotion(dict(self.cfg, stationary_position_m=.004))
+        for i in range(35):
+            p = np.array([.00008*(-1)**i, 0., .007 if i == 15 else 0.])
+            position, ff = motion.update(i/30., p, np.zeros(3))
+            np.testing.assert_array_equal(ff, np.zeros(3))
+            np.testing.assert_array_equal(motion.acceleration, np.zeros(3))
+            np.testing.assert_array_equal(position, np.zeros(3))
+
+    def test_workpoint_reversal_keeps_curvature_and_resets_after_dropout(self):
+        motion = WorkpointMotion(dict(self.cfg, feedforward_gain=1.))
+        for stamp in np.linspace(.4, 1., 16):
+            p = np.array([0., .02-.04*(stamp-1.)**2, 0.])
+            position, ff = motion.update(stamp, p, p)
+        self.assertLess(abs(position[1]-.02), .0002)
+        self.assertLess(abs(ff[1]), .002)
+        self.assertLess(motion.acceleration[1], -.06)
+        _, ff = motion.update(2., p, p)
+        np.testing.assert_array_equal(ff, np.zeros(3))
+        np.testing.assert_array_equal(motion.acceleration, np.zeros(3))
+
+    def test_live_camera_target_stays_in_base_when_simulated_wrist_moves(self):
+        target = CameraTarget(np.array([.02, .01, .35]), np.array([0., 0., 1.]),
+                              corners=np.array([[x, y, .35] for x in (-.03, .03) for y in (-.03, .03)]))
+        physical = self.be @ self.ec
+        expected = self.tracker.measure(self.be, target)
+        virtual = self.be @ matrix([.01, -.03, .02, *Rotation.from_euler('y', 9, degrees=True).as_quat()])
+        converted = target.transformed(np.linalg.solve(virtual @ self.ec, physical))
+        moved = self.tracker.measure(virtual, converted)
+        for key in ('center', 'normal', 'corners'):
+            np.testing.assert_allclose(getattr(moved, key), getattr(expected, key), atol=1e-12)
 
     def observe(self, angle, roll=0, tilt_axis='x'):
         offset = np.eye(4)
@@ -42,24 +119,36 @@ class GeometryTests(unittest.TestCase):
         cg = self.scene.camera_board(self.be, offset)
         return self.tracker.measure(self.be, chessboard_target(cg, self.cfg))
 
+    def test_approved_workpoint_continuity_in_both_x_directions(self):
+        from scripts.task.visual_servo.geometry import approved_step_jump
+        previous = np.array([.3, 0., .4, 0., 0., 0., 1.])
+        dt = 1./30
+        for distance in (-.038, .038, .074):
+            updated = previous.copy()
+            updated[0] += distance
+            self.assertTrue(approved_step_jump(previous, updated, dt, self.cfg))
+        updated = previous.copy()
+        updated[0] += .003
+        self.assertFalse(approved_step_jump(previous, updated, dt, self.cfg))
+
     def test_endpoints_both_directions_composite_and_roll(self):
         for axis in 'xy':
             for angle in (-7, -5, -3, 0, 3, 5, 7):
                 for roll in (-30, 0, 30):
                     goal = self.observe(angle, roll, axis)
                     self.assertAlmostEqual(goal.alpha, abs(angle), places=8)
-                    self.assertEqual(goal.correcting, abs(angle) > 5)
+                    self.assertTrue(goal.correcting)
                     # Reconstruct the measured board in the commanded tool frame.
                     tcp = matrix(goal.pose)
                     np.testing.assert_allclose(tcp[:3, :3].T @ (goal.center-tcp[:3, 3]),
                                                [0, 0, self.cfg['distance_m']], atol=1e-12)
                     residual = np.rad2deg(np.arccos(np.clip(matrix(goal.pose)[:3, 2] @ goal.normal, -1., 1.)))
-                    self.assertAlmostEqual(residual, 4 if abs(angle) > 5 else abs(angle), places=5)
+                    self.assertAlmostEqual(residual, 0., places=5)
         self.assertTrue(self.observe([4., 4.], tilt_axis='xy').correcting)
 
     def test_stationary_noise_slow_accumulated_motion_and_tilt_boundary(self):
         base = self.observe(4.85)
-        for offset in (.0002, .0005, .0009):
+        for offset in (.0002, .0004, .0006):
             raw = self.observe(4.97)
             raw.center = base.center + [offset, 0., 0.]
             raw.pose[:3] += [offset, 0., 0.]
@@ -69,11 +158,78 @@ class GeometryTests(unittest.TestCase):
         raw.center = base.center + [.0012, 0., 0.]
         self.assertIs(stabilize_goal(raw, base, self.cfg), raw)
         crossed = self.observe(5.01)
-        self.assertIs(stabilize_goal(crossed, base, self.cfg), crossed)
+        np.testing.assert_allclose(stabilize_goal(crossed, base, self.cfg).pose, base.pose)
         self.assertTrue(crossed.correcting)
         returned = self.observe(5.)
-        self.assertIs(stabilize_goal(returned, crossed, self.cfg), returned)
-        self.assertFalse(returned.correcting)
+        self.assertFalse(returned.switched)
+        self.assertTrue(returned.correcting)
+
+    def test_filtered_small_tilt_aligns_in_zero_motion_scene(self):
+        geometry = DepthTargetGeometry(self.cfg, np.eye(4))
+        normal = Rotation.from_euler('x', 3., degrees=True).apply([0., 0., 1.])
+        observation = CameraTarget(np.array([0., 0., .3]), normal)
+        for i in range(12):
+            _, goal = geometry.measure_pair(np.eye(4), observation, 1. + i/30.)
+        np.testing.assert_allclose(matrix(goal.pose)[:3, 2], normal, atol=1e-12)
+        self.assertFalse(goal.switched)
+
+    def test_depth_normal_outlier_preserves_tracking_goal_and_live_center(self):
+        geometry = DepthTargetGeometry(self.cfg, np.eye(4))
+        be = np.eye(4)
+        center = np.array([0., 0., .3])
+        for i, tilt in enumerate((0., 0., 0., 20.)):
+            direction = Rotation.from_euler('x', tilt, degrees=True).apply([0., 0., 1.])
+            raw, goal = geometry.measure_pair(be, CameraTarget(center, direction), 1.+i*.033)
+        self.assertTrue(raw.correcting)
+        self.assertAlmostEqual(goal.alpha, 0.)
+        np.testing.assert_allclose(goal.pose[:3], np.zeros(3), atol=1e-10)
+        center[0] += .015
+        _, moved = geometry.measure_pair(be, CameraTarget(center), 1.14)
+        self.assertIsNone(moved.normal)
+        self.assertAlmostEqual(moved.pose[0], .015)
+        for i in range(30):
+            _, turned = geometry.measure_pair(be, CameraTarget(center, direction), 1.18+i*.033)
+        self.assertTrue(turned.correcting)
+        self.assertGreater(turned.alpha, 18.)
+        _, reacquired = geometry.measure_pair(be, CameraTarget(center, direction), 3.)
+        self.assertIsNone(reacquired.normal)
+
+    def test_work_tcp_preserves_camera_and_tracks_at_the_tool_tip(self):
+        from scripts.task.visual_servo.geometry import tcp_transform
+        offset = [.02, -.05, .086, .2, -.1, .3]
+        work = self.be @ tcp_transform(offset)
+        work_camera, _, _ = calibration(self.cfg, None, sim=True, work_offset=offset)
+        np.testing.assert_allclose(work @ work_camera, self.be @ self.ec, atol=1e-12)
+        center = np.array([.02, -.01, .32])
+        goal = TargetGeometry(self.cfg, work_camera).measure(work, CameraTarget(center))
+        np.testing.assert_allclose(goal.center, (self.be @ self.ec @ np.r_[center, 1.])[:3])
+        np.testing.assert_allclose(goal.center-goal.pose[:3], work[:3, 2]*self.cfg['distance_m'])
+
+    def test_center_spike_and_reacquisition_respect_tool_standoff(self):
+        stream = TargetContinuity(self.cfg)
+        first = self.observe(0.)
+        stream.update(first, 10.)
+        jumped = self.observe(30.)
+        jumped.center += [.10, 0., 0.]
+        self.assertIsNone(stream.update(jumped, 10.03))
+        self.assertIs(stream.goal, first)
+        moved = stream.update(jumped, 10.06)
+        self.assertLessEqual(np.linalg.norm(moved.center-first.center), .01501)
+        offset = moved.center-moved.pose[:3]
+        self.assertAlmostEqual(np.linalg.norm(offset), self.cfg['distance_m'])
+        previous_offset = first.center-first.pose[:3]
+        self.assertGreater((offset-previous_offset) @ (jumped.normal-previous_offset/self.cfg['distance_m']), 0.)
+        self.assertLess(np.linalg.norm(moved.pose[:3]-first.pose[:3]), .04)
+
+    def test_first_camera_info_uses_depth_geometry_handeye(self):
+        frame = 'camera_color_optical_frame'
+        backend = NS(inputs=NS(frame=frame), geometry=DepthTargetGeometry(self.cfg, self.ec),
+                     visual=self.cfg, view=None)
+        info = CameraInfo(width=640, height=480, distortion_model='plumb_bob',
+                          k=[500., 0., 320., 0., 500., 240., 0., 0., 1.], d=[0.]*5)
+        info.header.frame_id = frame
+        VisualBackend.on_camera_info(backend, info)
+        np.testing.assert_allclose(backend.view.ec, self.ec)
 
     def test_flip_rejected(self):
         self.observe(1)
@@ -156,7 +312,7 @@ class GeometryTests(unittest.TestCase):
             stream.receive(msg, 100.04, 55.03)
         msg.header.frame_id, msg.header.stamp.sec = 'camera', 101
         stream.receive(msg, 101.01, 56)
-        self.assertRaises(ValueError, stream.match, 101.16, 56.02)
+        self.assertRaises(ValueError, stream.match, 101.+self.cfg['max_age_s']+.01, 56.02)
         stream.feedback.append((102.03, self.be))
         msg.header.stamp.sec = 102
         stream.receive(msg, 102.03, 57)
@@ -186,18 +342,42 @@ class GeometryTests(unittest.TestCase):
 
 
 class BoundaryTests(unittest.TestCase):
+    def test_idle_joint_jog_writes_control_tick(self):
+        node = self.s
+        node.active = False
+        node.scale, node.generation, node.approved_revision = .5, 0, None
+        node.approved_target = node.approval_exposure = node.trial_command = None
+        node.trial_log = StringIO()
+        node.feedback = NS(stamp=12., q=None)
+        jog = JointJog()
+        jog.header.stamp = Time(seconds=12, nanoseconds=250000000).to_msg()
+        jog.velocities = [0.] * 6
+        with patch.object(Backend, 'publish_twist', return_value=jog):
+            VisualBackend.publish_twist(node, np.zeros(6))
+        tick = json.loads(node.trial_log.getvalue())
+        self.assertEqual(tick['command_stamp'], 12.25)
+        self.assertEqual(tick['jog_rad_s'], [0.] * 6)
+        self.assertIsNone(tick['approved_target'])
+
     def setUp(self):
         self.s = s = object.__new__(VisualBackend)
+        s.scale = .5
+        s.geometry, s.aruco_selection = Mock(), Mock()
+        s.aruco_options, s.aruco_ids, s.aruco_stamp = (None, 0, None, {}), [], 0.
         s.mode = 'sim'
         s.retreat_stamp = 0.
-        s.filtered_center = None
         s.brake_sample, s.recovery_weight, s.input_reason = None, 1., ''
-        s.visual = settings()
+        s.visual = dict(settings(), tracking_mode='normal_align', stationary_position_m=.001, max_age_s=.15, tracking_loss_timeout_s=1.5)
+        s.continuity = TargetContinuity(s.visual)
         s.frozen_progress = FrozenProgress(s.visual)
         s.approach_progress = FrozenProgress(s.visual)
         s.approach_goal = None
         s.center_velocity = CenterVelocity(s.visual)
         s.feedforward_samples = {}
+        s.workpoint_motion = WorkpointMotion(s.visual)
+        s.trim_samples = {}
+        s.acceleration_samples = {}
+        s.angular_feedforward_samples = {}
         s.linear_feedforward = np.zeros(3)
         s.view = s.view_margin = None
         s.view_source_ok = s.view_limited = False
@@ -223,6 +403,7 @@ class BoundaryTests(unittest.TestCase):
         s.unverified_since = None
         s.ik_wait_reason = ''
         s.nearby_revision, s.nearby_motion = -1, ''
+        s.feedforward_restart_revision = -1
         s.deadlines = {}
         s.switched = True
         s.ik, s.gate = Mock(), Mock()
@@ -253,6 +434,156 @@ class BoundaryTests(unittest.TestCase):
         s.config = dict(rate=100., joint_acceleration=1.5, joint_margin=.015, command_timeout=.2)
         s.model = NS(lower=np.full(6, -3.), upper=np.full(6, 3.))
         s.approved_revision = s.revision = 28
+
+    @patch('scripts.task.visual_servo.backend.tracking_step')
+    def test_roll_relief_falls_back_when_predicted_view_is_limited(self, step):
+        s = self.s
+        s.velocity_servo = True
+        s.roll_relief = Mock(reason='active')
+        s.goal.correcting = True
+        s.raw_goal = NS(correcting=True, corners=np.zeros((4, 3)))
+        s.view_source_ok = True
+        s.view = Mock()
+        s.view.joint_scale.side_effect = [.5, .8]
+        s.model.pose = lambda q: s.approved_target
+        s.model.jacobian = lambda q: np.eye(6)
+        s.braking_reference = Mock(return_value=None)
+        s.joint_stopping_envelope = Mock()
+        s.workspace_speed_scale = Mock(return_value=1.)
+        step.side_effect = [(np.ones(6), 1.), (np.full(6, .25), 1.)]
+        velocity = s.joint_velocity(np.zeros(6), np.ones(6), moving_reference=True)
+        self.assertIs(step.call_args_list[0].kwargs['relief'], s.roll_relief)
+        self.assertIsNone(step.call_args_list[1].kwargs.get('relief'))
+        s.roll_relief.idle.assert_called_once_with('view')
+        np.testing.assert_allclose(velocity, .2)
+
+    def test_vision_avoidance_yields_to_view_and_rechecks_replacement_jog(self):
+        from servo_tracking.clearance import Clearance
+        s = self.s
+        s.velocity_servo = s.goal.correcting = s.view_source_ok = True
+        s.roll_relief = Mock(reason='avoiding')
+        s.raw_goal = NS(correcting=True, corners=np.zeros((4, 3)))
+        s.view = Mock()
+        s.view.joint_scale.side_effect = [.5, 1.]
+        s.model.pose = lambda q: s.approved_target
+        s.model.jacobian = lambda q: np.eye(6)
+        s.braking_reference = Mock(return_value=None)
+        s.joint_stopping_envelope = Mock()
+        s.workspace_speed_scale = Mock(return_value=1.)
+        s.connector, s.priority = Mock(), NS(previous=np.zeros(6))
+        s.config.update(rate=100., joint_acceleration=1.5, control=dict(joint_jerk_limit=45.))
+        gap = Clearance(.011, np.array([0., 0., 0., -1., 0., 0.]))
+        s.connector.sample.return_value = gap
+        with patch('scripts.task.visual_servo.backend.tracking_step',
+                   side_effect=[(-np.ones(6), 1.), (np.ones(6), 1.)]) as step:
+            velocity = s.joint_velocity(np.zeros(6), np.ones(6), moving_reference=True)
+        self.assertIs(step.call_args_list[0].kwargs['clearance'], gap)
+        s.roll_relief.idle.assert_called_once_with('view')
+        np.testing.assert_array_equal(velocity, np.zeros(6))
+        self.assertEqual(s.connector_gap_mm, 11.)
+        self.assertEqual(s.clearance_scale, 0.)
+        self.assertEqual(s.connector_scale(gap, -np.ones(6)), 1.)
+
+    def test_cpv_stationary_hold_and_release_on_new_motion(self):
+        s = self.s
+        s.velocity_servo = True
+        s.stationary_since, s.resting = s.stamp-1., False
+        s.scale = .5
+        s.feedback = NS(stamp=s.stamp)
+        s.approved_sample_time = s.approved_target_time = s.stamp
+        s.config.update(hold_settle_time=.3, hold_position_tolerance=.003, hold_orientation_tolerance=.02)
+        s.shape_view = lambda actual, twist: twist
+        s.controller.tracking_feedforward = np.zeros(6)
+        s.controller.update.return_value = np.ones(6)
+        for _ in range(3):
+            np.testing.assert_array_equal(s.control_twist(s.approved_target), np.zeros(6))
+        s.controller.reset.assert_called_once()
+        s.controller.update.assert_not_called()
+        s.stationary_since = None
+        np.testing.assert_array_equal(s.control_twist(s.approved_target), np.ones(6))
+        self.assertFalse(s.resting)
+
+    def test_held_position_preserves_velocity_samples_until_observations_stop(self):
+        s = self.s
+        s.visual.update(tracking_mode='center_only', stationary_position_m=.005)
+        s.raw_goal = s.goal = s.locked_rotation = None
+        s.pending = True
+        s.update_target = Mock()
+        s.candidate_boundary = lambda pose: ''
+        checked_hold = False
+        for frame in range(51):
+            stamp = 101.+frame/30
+            x = min(frame, 30)*.0015
+            center = np.array([x, 0., s.visual['distance_m']])
+            goal = Goal(np.array([x, 0., 0., 0., 0., 0., 1.]), center, center,
+                        None, None, False, False, None)
+            previous = s.goal
+            s.accept_observation(stamp, time.monotonic(), np.eye(4), .005, goal, goal)
+            if 15 <= frame <= 30 and np.array_equal(previous.pose, s.goal.pose):
+                self.assertGreater(s.feedforward_samples[s.revision][0], .025)
+                checked_hold = True
+        self.assertTrue(checked_hold)
+        np.testing.assert_array_equal(s.feedforward_samples[s.revision], np.zeros(3))
+        s.geometry = s.aruco_selection = Mock()
+        s.clear_visual_target()  # Target selection revokes the previous target.
+        self.assertFalse(s.feedforward_samples)
+        self.assertIsNone(s.center_velocity.center)
+
+    def test_tilt_feedforward_tracks_offset_tcp_for_fixed_board_center(self):
+        s = self.s
+        s.visual.update(workpoint_feedforward=True, feedforward_deadband_mps=.005)
+        s.angular_feedforward_samples = {}
+        s.raw_goal = s.goal = None
+        s.pending = True
+        s.update_target = Mock()
+        s.candidate_boundary = lambda pose: ''
+        center = np.array([0., 0., .15])
+        for frame in range(20):
+            rotation = Rotation.from_euler('x', .6*frame, degrees=True)
+            normal = rotation.apply([0., 0., 1.])
+            pose = np.r_[center-.15*normal, rotation.as_quat()]
+            omega = np.array([np.deg2rad(18.), 0., 0.])
+            goal = Goal(pose, center, center, normal, 8., True, False, 1.,
+                        workpoint_velocity=-.15*np.cross(omega, normal), angular_velocity=omega)
+            s.accept_observation(101.+frame/30, time.monotonic(), np.eye(4), .005, goal, goal)
+        self.assertGreater(s.feedforward_samples[s.revision][1], .015)
+        self.assertGreater(s.angular_feedforward_samples[s.revision][0], .1)
+        s.reset_feedforward()
+        self.assertFalse(s.feedforward_samples)
+
+    def test_center_only_holds_exposure_rotation_through_loss_and_guard(self):
+        s = self.s
+        s.visual['tracking_mode'] = 'center_only'
+        s.geometry = DepthTargetGeometry(s.visual, np.eye(4))
+        s.locked_rotation = None
+        s.generation = 4
+        s.goal = s.raw_goal = None
+        s.inputs.match = Mock()
+        s.update_target = s.validation_tick = s.check_previous_observation = Mock()
+        s.candidate_boundary = lambda pose: ''
+        s.pending = None
+        corners = np.array([[-.02,-.02,.3], [.02,-.02,.3], [.02,.02,.3], [-.02,.02,.3]])
+        for i, (t, tilt, direction) in enumerate(((101., 0., None), (101.033, 8., [1.,0.,0.]),
+                                                   (102.8, 17., None))):
+            be = np.eye(4)
+            be[:3,:3] = Rotation.from_euler('z', tilt, degrees=True).as_matrix()
+            s.clock_s.return_value = t+.02
+            s.guard_state = 'holding' if i else 'running'
+            if i == 2:
+                s.boundary = LOST_HOLD
+            s.inputs.match.return_value = (t, time.monotonic(), be,
+                CameraTarget([.001*i,0.,.3], direction, corners=corners), .005)
+            s.consume()
+            np.testing.assert_allclose(matrix(s.goal.pose)[:3,:3], np.eye(3), atol=1e-12)
+            np.testing.assert_allclose(s.goal.center-s.goal.pose[:3], [0.,0.,s.visual['distance_m']])
+            self.assertFalse(s.goal.correcting)
+            self.assertIsNotNone(s.goal.corners)
+        s.view_source_ok, s.view = True, Mock()
+        self.assertIs(s.current_view(), s.view)
+        s.aruco_selection = Mock()
+        s.revoke_visual_command = Mock()
+        s.clear_visual_target()
+        self.assertIsNone(s.locked_rotation)
 
     def prepared_retreat(self):
         s = self.s
@@ -298,7 +629,13 @@ class BoundaryTests(unittest.TestCase):
         s.approval_fresh = VisualBackend.approval_fresh.__get__(s)
         s.inputs.last_input = s.stamp
         header = NS(frame_id='camera', stamp=NS(sec=100, nanosec=140_000_000))
+        s.feedforward_samples[s.revision] = np.ones(3)
+        s.linear_feedforward[:] = .03
+        s.center_velocity.update(s.stamp, np.zeros(3))
         s.on_miss(header)
+        self.assertFalse(s.feedforward_samples)
+        self.assertIsNone(s.center_velocity.center)
+        np.testing.assert_array_equal(s.linear_feedforward, np.zeros(3))
         self.assertTrue(s.observation_ready())
         self.assertTrue(s.approval_fresh())
         s.approved_revision -= 1
@@ -390,10 +727,14 @@ class BoundaryTests(unittest.TestCase):
         from servo_tracking.core import RobotModel, load_config
         s = self.s
         s.config = load_config(s.visual['servo_config'])
+        s.config['control'].update(linear_acceleration=.20, angular_acceleration=np.deg2rad(40.))
         s.config['control'].update(linear_speed=.03, angular_speed=np.deg2rad(5.))
         s.model = RobotModel(URDF.read_text(), tip='link6')
+        # These recordings used the original zero-edge limits.
+        s.model.lower[1] = s.model.upper[2] = 0.
         s.scale, s.dragging = .5, False
-        s.controller = CartesianController(s.config['control'])
+        from servo_tracking.cartesian_control import DirectPBVS
+        s.controller = DirectPBVS(s.config['control'])
         s.start_step = VisualBackend.start_step.__get__(s)
         s.blocked = VisualBackend.blocked.__get__(s)
         q = np.zeros(6)
@@ -450,6 +791,7 @@ class BoundaryTests(unittest.TestCase):
         from tests.visual_servo_kinematics import URDF
         s = self.s
         s.config = load_config(s.visual['servo_config'])
+        s.config['control'].update(linear_acceleration=.20, angular_acceleration=np.deg2rad(40.))
         s.model = RobotModel(URDF.read_text(), tip='link6')
         # Guard feedback at the two native joint4 warnings in the 11:08 session.
         for q, speed, with_reference in (
@@ -566,6 +908,8 @@ class BoundaryTests(unittest.TestCase):
         s = self.s
         s.mode = 'real'
         s.model = RobotModel(URDF.read_text(), tip='link6')
+        # These recordings used the original zero-edge limits.
+        s.model.lower[1] = s.model.upper[2] = 0.
         s.config['zero_feedback_tolerance'] = np.deg2rad(.1)
         s.feedback = FreshJoints()
         msg = JointState(name=JOINTS, position=[0.]*6)
@@ -619,6 +963,56 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(s.retreat_axes, [(3, -1)])
         s.request_motion.assert_called_once_with(False)
 
+    def test_visual_protection_reports_servo_code_and_stops(self):
+        from std_msgs.msg import String
+        s = self.s
+        s.stop_tracking = Mock()
+        s.on_guard(String(data=json.dumps(dict(state='fault', reason='Servo 4', servo_code=4))))
+        self.assertEqual(s.servo_code, 4)
+        s.stop_tracking.assert_called_once_with('Servo 4')
+
+    def test_mit_j4_brakes_before_hard_limit_and_preserves_inward_travel(self):
+        from scripts.task.visual_servo.velocity import stopping_envelope
+        s = self.s
+        s.model.lower[3], s.model.upper[3] = np.deg2rad([-127., 127.])
+        s.config['control'] = dict(joint_jerk_limit=45.)
+        reserve = np.deg2rad(2.)
+        for direction, label in ((1., 'J4 上限'), (-1., 'J4 下限')):
+            q, speed = np.zeros(6), np.zeros(6)
+            q[3], speed[3] = np.deg2rad([124.7*direction, 7.*direction])
+            motion = [(q, speed, .2)]
+            old = stopping_envelope(q, s.model, s.config, motion=motion)
+            new = stopping_envelope(q, s.model, s.config, motion=motion, j4_reserve=reserve)
+            self.assertNotIn(label, old.hold)
+            self.assertIn(label, new.hold)
+            reverse = stopping_envelope(q, s.model, s.config, motion=[(q, -speed, .2)], j4_reserve=reserve)
+            self.assertFalse(reverse.hold or reverse.braking)
+            np.testing.assert_array_equal(np.delete(old.upper, 3), np.delete(new.upper, 3))
+
+    def test_prediction_reserves_common_cubic_stop_for_all_axes(self):
+        from scripts.task.visual_servo.velocity import stopping_envelope
+        from servo_tracking.joint_velocity import MitBrake
+        s = self.s
+        s.config.update(control=dict(hierarchical_ik=True, joint_jerk_limit=45.))
+        q, speed = np.zeros(6), np.array([-.01, .03, -.02, .05, .04, -.1])
+        brake = MitBrake(q, speed, s.config['joint_acceleration'], 45.)
+        stop = brake.sample(brake.duration)[0] + .12*speed
+        envelope = stopping_envelope(q, s.model, s.config, motion=[(q, speed, .12)])
+        np.testing.assert_allclose(envelope.lower, np.minimum(q, stop))
+        np.testing.assert_allclose(envelope.upper, np.maximum(q, stop))
+
+    def test_logged_j4_restart_needs_clearance_for_observed_outward_drift(self):
+        s = self.s
+        s.j4_brake_reserve = np.deg2rad(2.)
+        s.model.lower[3], s.model.upper[3] = np.deg2rad([-127., 127.])
+        s.enter_boundary('J4 上限')
+        q, actual = s.actual()
+        inward = np.zeros(6)
+        inward[3] = -.01
+        for degrees, allowed in ((125.75, False), (124.26, True)):
+            q[3] = np.deg2rad(degrees)
+            self.assertEqual(s.retreat_step_ok(q, actual, inward), allowed)
+
     def test_new_outward_exposure_vetoes_pending_joint_retreat(self):
         s = self.s
         s.enter_boundary('J4 上限')
@@ -636,6 +1030,7 @@ class BoundaryTests(unittest.TestCase):
         from servo_tracking.core import RobotModel, load_config
         s = self.s
         s.config = load_config(s.visual['servo_config'])
+        s.config['control'].update(linear_acceleration=.20, angular_acceleration=np.deg2rad(40.))
         s.model = RobotModel(URDF.read_text(), tip='link6')
         q = np.zeros(6)
         actual = s.model.pose(q)
@@ -726,6 +1121,7 @@ class BoundaryTests(unittest.TestCase):
         from servo_tracking.core import RobotModel, load_config
         s = self.s
         s.config = load_config(s.visual['servo_config'])
+        s.config['control'].update(linear_acceleration=.20, angular_acceleration=np.deg2rad(40.))
         s.model = RobotModel(URDF.read_text(), tip='link6')
         q = np.array(s.config['initial_joints'])
         s.actual.return_value = (q, s.model.pose(q))
@@ -782,7 +1178,7 @@ class BoundaryTests(unittest.TestCase):
         np.testing.assert_array_equal(s.last_command, np.zeros(6))
         # The next recognized exposure is only 100 ms after the preceding
         # one. It must pass a new IK check before leaving zero output.
-        s.geometry = TargetGeometry(s.visual, np.eye(4))
+        s.geometry = DepthTargetGeometry(s.visual, np.eye(4))
         cg = matrix([0., 0., .35, 0., 0., 0., 1.])
         s.inputs = NS(match=Mock(return_value=(100.1, time.monotonic(), np.eye(4), chessboard_target(cg, s.visual), .005)))
         s.candidate_boundary = lambda pose: ''
@@ -800,6 +1196,7 @@ class BoundaryTests(unittest.TestCase):
         from tests.visual_servo_kinematics import URDF
         from servo_tracking.core import RobotModel, load_config
         s.config = load_config(s.visual['servo_config'])
+        s.config['control'].update(linear_acceleration=.20, angular_acceleration=np.deg2rad(40.))
         s.model = RobotModel(URDF.read_text(), tip='link6')
         q = np.array(s.config['initial_joints'])
         s.actual.return_value = (q, s.model.pose(q))
@@ -820,6 +1217,7 @@ class BoundaryTests(unittest.TestCase):
         s = self.s
         s.model = RobotModel(URDF.read_text(), tip='link6')
         s.config = load_config(s.visual['servo_config'])
+        s.config['control'].update(linear_acceleration=.20, angular_acceleration=np.deg2rad(40.))
         s.controller = CartesianController(s.config['control'])
         s.heartbeat, s.ensure_switched = Mock(), lambda: True
         s.scale, s.linear_until, s.stamp = .5, 0., 100.
@@ -874,6 +1272,7 @@ class BoundaryTests(unittest.TestCase):
         s = self.s
         s.model = RobotModel(URDF.read_text(), tip='link6')
         s.config = load_config(s.visual['servo_config'])
+        s.config['control'].update(linear_acceleration=.20, angular_acceleration=np.deg2rad(40.))
         s.controller = CartesianController(s.config['control'])
         s.heartbeat, s.ensure_switched = Mock(), lambda: True
         s.scale, s.stamp, s.received, s.panel_seen = .5, 100., 200., 200.
@@ -917,7 +1316,7 @@ class BoundaryTests(unittest.TestCase):
                 s.fresh = VisualBackend.fresh.__get__(s)
                 s.active = True
                 s.stop_tracking.side_effect = lambda _: setattr(s, 'active', False)
-                s.geometry = TargetGeometry(s.visual, np.eye(4))
+                s.geometry = DepthTargetGeometry(s.visual, np.eye(4))
                 cg = matrix([0., 0., .35, 0., 0., 0., 1.])
                 s.inputs.match = Mock(return_value=(100.+stamp_gap, now, np.eye(4), chessboard_target(cg, s.visual), 0.))
                 s.pending = None
@@ -993,6 +1392,7 @@ class BoundaryTests(unittest.TestCase):
         from tests.visual_servo_kinematics import URDF
         from servo_tracking.core import RobotModel, load_config
         s.config = load_config(s.visual['servo_config'])
+        s.config['control'].update(linear_acceleration=.20, angular_acceleration=np.deg2rad(40.))
         s.model = RobotModel(URDF.read_text(), tip='link6')
         q = np.asarray(s.config['initial_joints'])
         s.actual.return_value = (q, s.model.pose(q))
@@ -1007,6 +1407,42 @@ class BoundaryTests(unittest.TestCase):
         self.assertFalse(s.boundary)
         self.assertGreater(np.linalg.norm(s.last_command), 0.)
         s.event.assert_called_with('delayed_input_recovered', '新鲜棋盘位姿已验证，Guard 已恢复')
+
+    def test_reacquisition_after_long_freeze_holds_for_validation(self):
+        s = self.s
+        pose = s.approved_target.copy()
+        goal = Goal(pose, pose[:3], np.zeros(3), None, None, False, False, None)
+        s.raw_goal = s.goal = goal
+        s.frozen_revision = s.revision
+        s.pending, s.update_target = True, Mock()
+        s.candidate_boundary = lambda pose: ''
+        s.visual.update(center_alpha_beta=False)
+        s.clock_s.return_value = s.stamp+1.
+        s.accept_observation(s.stamp+.9, time.monotonic(), np.eye(4), .01, goal, goal)
+        self.assertEqual(s.boundary, LOST_HOLD)
+        self.assertTrue(s.active)
+        self.assertIsNone(s.approved_target)
+        s.request_motion.assert_called_once_with(False)
+        s.stop_tracking.assert_not_called()
+
+    def test_frozen_goal_reversal_preserves_feasible_attitude_correction(self):
+        from tests.visual_servo_kinematics import URDF
+        from servo_tracking.core import RobotModel, load_config, pose_error
+        from scripts.task.visual_servo.velocity import tracking_step
+
+        # 22:28:02 real run: translation was reversing while attitude still converged.
+        model = RobotModel(URDF.read_text(), tip='link6', tip_offset=[.002877, -.054000, .086246, 0., 0., 0.])
+        from scripts.task.visual_servo.geometry import DEFAULT
+        cfg = load_config(self.s.visual['servo_config'], DEFAULT.with_name('control_velocity.yaml'))
+        q = np.array([.2690076, 1.6924632, -1.4731277, .7197389, -.2052158, .651479])
+        goal = np.array([.5858298, .0400296, .3824768, .3898586, .5826494, .4581512, .5464681])
+        twist = np.array([.0116331, .0556797, .0079913, -.6404055, -.0470692, -.161214])
+        step, _ = tracking_step(q, twist, model, cfg, .5, moving_goal=(goal, goal, np.zeros(6)))
+        dp, dr = pose_error(goal, model.pose(q))
+        self.assertLess(dp @ twist[:3], 0.)
+        self.assertGreater(dr @ (model.jacobian(q) @ step)[3:], 0.)
+        rest, _ = tracking_step(q, np.zeros(6), model, cfg, .5, moving_goal=(goal, goal, np.zeros(6)))
+        np.testing.assert_array_equal(rest, np.zeros(6))
 
     def test_far_reacquisition_requires_three_new_frames_then_opens_for_a_moving_board(self):
         s = self.s
@@ -1069,7 +1505,7 @@ class BoundaryTests(unittest.TestCase):
         s = self.s
         s.topic, s.mode, s.board_gid = '/handeye/chessboard/pose', 'real', bytes([1]*16)
         s.get_publishers_info_by_topic = Mock(side_effect=[
-            [NS(node_name='handeye_chessboard', endpoint_gid=[2]*16)],
+            [NS(node_name='depth_chessboard', endpoint_gid=[2]*16)],
             [NS(node_name='agx_arm_ctrl_single_node')]])
         s.check_source()
         self.assertFalse(s.source_ok)
@@ -1134,7 +1570,7 @@ class BoundaryTests(unittest.TestCase):
         s.received = now-.141
         s.fresh = VisualBackend.fresh.__get__(s)
         s.approved_target, s.valid_revision = np.ones(7), s.revision
-        s.geometry = TargetGeometry(s.visual, np.eye(4))
+        s.geometry = DepthTargetGeometry(s.visual, np.eye(4))
         cg = matrix([0., 0., .35, 0., 0., 0., 1.])
         s.inputs = NS(match=Mock(return_value=(100.167, now, np.eye(4), chessboard_target(cg, s.visual), .005)))
         s.pending = None
@@ -1165,6 +1601,7 @@ class BoundaryTests(unittest.TestCase):
         self.assertIsNone(s.approved_target)
         np.testing.assert_array_equal(s.last_command, np.zeros(6))
         s.config = load_config(s.visual['servo_config'])
+        s.config['control'].update(linear_acceleration=.20, angular_acceleration=np.deg2rad(40.))
         s.model = RobotModel(URDF.read_text(), tip='link6')
         q = np.asarray(s.config['initial_joints'])
         target_q = q.copy()
@@ -1177,8 +1614,8 @@ class BoundaryTests(unittest.TestCase):
         s.get_clock = Mock()
         s.get_clock.return_value.now.return_value = Time(seconds=100)
         s.ik.call_async.side_effect = lambda req: Future()
-        s.geometry = NS(measure=Mock(return_value=Goal(target, target[:3], np.array([0., 0., .35]),
-                                                      None, None, False, False, None)))
+        returned = Goal(target, target[:3], np.array([0., 0., .35]), None, None, False, False, None)
+        s.geometry = NS(measure_pair=Mock(return_value=(returned, returned)))
         s.inputs = NS(match=Mock(return_value=(100.233, time.monotonic(), np.eye(4), np.eye(4), .005)))
         s.candidate_boundary = lambda p: ''
         s.target, s.pending = target, None
@@ -1214,7 +1651,9 @@ class BoundaryTests(unittest.TestCase):
         self.assertTrue(s.approval_fresh())
         self.assertFalse(s.ik_wait_reason)
         s.control_twist = Mock(return_value=np.array([.002, 0., 0., 0., 0., 0.]))
+        s.log = Mock()
         s.tick()
+        self.assertEqual(json.loads(s.log.write.call_args.args[0])['event'], 'tracked_command')
         self.assertGreater(np.linalg.norm(s.last_command), 0.)
         s.stop_tracking.assert_not_called()
         s.request_motion.assert_not_called()
@@ -1269,6 +1708,7 @@ class BoundaryTests(unittest.TestCase):
         s = self.s
         s.scale = .3
         s.config = load_config(s.visual['servo_config'])
+        s.config['control'].update(linear_acceleration=.20, angular_acceleration=np.deg2rad(40.))
         s.model.jacobian = lambda q: np.eye(6)
         s.goal.pose = np.r_[.8, 0., .3, 0., 0., 0., 1.]
         actual = s.goal.pose.copy()
@@ -1301,6 +1741,7 @@ class BoundaryTests(unittest.TestCase):
         from servo_tracking.core import JOINTS, load_config
         s = self.s
         s.config = load_config(s.visual['servo_config'])
+        s.config['control'].update(linear_acceleration=.20, angular_acceleration=np.deg2rad(40.))
         s.mode, s.control_mode, s.pause_revision, s.joint_epoch = 'sim', 'servo', -1, 0
         s.nearby_revision, s.approved_revision = -1, -1
         s.approved_target, s.pending = None, None
@@ -1323,6 +1764,8 @@ class BoundaryTests(unittest.TestCase):
         s.target = s.model.pose([.1])
         now = time.monotonic()
         s.deadlines[s.revision] = now+.1
+        s.exposure_stamps[s.revision] = s.stamp
+        s.last_visual_reference = s.stamp-1/30, s.target.copy()
         s.validation_tick()
 
         def complete(q):
@@ -1342,7 +1785,8 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(s.nearby_motion, '分段接近')
         self.assertEqual(s.reachability, '接近点已验证')
         self.assertEqual(s.nearby_revision, s.revision)
-        np.testing.assert_array_equal(s.target, s.approved_target)
+        np.testing.assert_array_equal(s.target, s.model.pose([.1]))
+        np.testing.assert_array_equal(s.approved_target, s.model.pose([.025]))
         self.assertEqual(s.deadlines[s.approved_revision], now+.1)
         s.request_motion.assert_not_called()
 
@@ -1350,6 +1794,27 @@ class BoundaryTests(unittest.TestCase):
         revision = s.revision
         s.update_target(pose_message(s.model.pose([.1])))
         self.assertEqual(s.revision, revision+1)
+
+        s.stop_tracking.assert_not_called()
+        np.testing.assert_array_equal(s.last_visual_reference[1], s.model.pose([.1]))
+        s.exposure_stamps[s.revision] = s.stamp+1/30
+        s.deadlines[s.revision] = time.monotonic()+.1
+        s.validation_tick()
+        complete([.1, 0., 0., 0., 0., 0.])
+        self.assertFalse(s.nearby_motion)
+        self.assertEqual(s.feedforward_restart_revision, s.revision)
+        s.stop_tracking.assert_not_called()
+
+        # A true full-reference jump still stops, even when the local IK succeeds.
+        s.log = Mock()
+        s.update_target(pose_message(s.model.pose([.3])))
+        s.exposure_stamps[s.revision] = s.stamp+2/30
+        s.deadlines[s.revision] = time.monotonic()+.1
+        s.validation_tick()
+        complete([.3, 0., 0., 0., 2.99, 0.])
+        complete([.025, 0., 0., 0., 0., 0.])
+        s.stop_tracking.assert_called_once()
+        self.assertIn('200.0 mm', s.stop_tracking.call_args.args[0])
 
     def test_rejection_of_old_goal_cannot_stop_the_current_session(self):
         s = self.s
@@ -1384,8 +1849,11 @@ class BoundaryTests(unittest.TestCase):
         from scripts.task.visual_servo.velocity import tracking_velocity
         cfg = load_config(self.s.visual['servo_config'])
         model = RobotModel(URDF.read_text(), tip='link6')
+        # These recordings used the original zero-edge limits.
+        model.lower[1] = model.upper[2] = 0.
         goal_q = np.array([-1.102641, 1.895403, -.720784, 1.747986, 1.278640, -2.650087])
         goal = model.pose(goal_q)
+        cfg['control']['joint_command_mode'] = 'mit_tracking'
         for j3 in (0., -.015, -.029):
             q = np.array([0., -j3, j3, 0., 0., 0.])
             error = np.concatenate(pose_error(goal, model.pose(q)))
@@ -1687,7 +2155,7 @@ class TrackingUpgradeTests(unittest.TestCase):
 
     def test_velocity_estimate_uses_exposures_and_clears_across_occlusion(self):
         cfg = settings()
-        estimator = CenterVelocity(cfg)
+        estimator = CenterVelocity(dict(cfg, feedforward_filter_s=.06))
         for i in range(10):
             speed = estimator.update(100+i*.033, np.array([.05*.033*i, 0., 0.]))
         np.testing.assert_allclose(speed, [.05*cfg['feedforward_gain'], 0., 0.], atol=.001)

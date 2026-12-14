@@ -1,21 +1,25 @@
 """Repeatable single-process FK/Cartesian controller closed loop; no ROS transport."""
 import json
 from pathlib import Path
-from types import SimpleNamespace
-
-from cv_bridge import CvBridge
 from sensor_msgs.msg import CameraInfo
+from scripts.task.visual_servo.visibility import BoardView
+
+
+from scripts.task.common.aruco import Camera
+from scripts.tools.handeye_calibration.chessboard import BoardSearch
 
 import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from scripts.task.servo_tracking.cartesian_control import CartesianController
+from scripts.task.servo_tracking.cartesian_control import CartesianController, DirectPBVS, ExecutionFeedback
 from scripts.task.servo_tracking.core import RobotModel, damped_joint_velocity, load_config
 from scripts.task.visual_servo.geometry import TargetGeometry, calibration, chessboard_target, matrix, settings, stabilize_goal, SIM_FRAME
-from scripts.task.visual_servo.observation import read_pose
-from scripts.task.visual_servo.scene import BoardScene, K, render_board
-from scripts.tools.handeye_calibration.chessboard import BoardSearch, ChessboardDetector, object_grid
+from scripts.task.visual_servo.tracking_metrics import measure
+from scripts.task.visual_servo.observation import CenterVelocity, position_feedforward
+from scripts.task.visual_servo.aruco_detector import chessboard_depth, chessboard_frame
+from scripts.task.visual_servo.scene import BoardScene, K, render_board, render_depth
+
 
 ROOT = Path(__file__).resolve().parents[1]
 URDF = ROOT/'piperl_ws/src/agx_arm_ros/src/agx_arm_description/agx_arm_urdf/piper_l/urdf/piper_l_description.urdf'
@@ -26,7 +30,9 @@ def scenario(offset, tilt, roll=0., images=False):
     servo = load_config(cfg['servo_config'])
     control = dict(servo['control'], linear_speed=cfg['linear_speed_mps'],
                    angular_speed=np.deg2rad(cfg['angular_speed_deg_s']))
-    controller = CartesianController(control)
+    control.update(linear_acceleration=cfg['linear_acceleration_mps2'],
+                   angular_acceleration=np.deg2rad(cfg['angular_acceleration_deg_s2']))
+    controller = DirectPBVS(control)
     model = RobotModel(URDF.read_text(), tip='link6')
     q = np.array(servo['initial_joints'])
     initial = matrix(model.pose(q))
@@ -39,13 +45,10 @@ def scenario(offset, tilt, roll=0., images=False):
     board[:3, 3] = offset
     actual_center = scene.origin + initial[:3, :3] @ board[:3, 3]
     actual_normal = initial[:3, :3] @ board[:3, 2]
-    poses = []
-    detector = SimpleNamespace(frame=SIM_FRAME, pattern=cfg['pattern'], bridge=CvBridge(), search=BoardSearch(tracking=True),
-        points=object_grid(cfg['pattern'], cfg['size']), poses=SimpleNamespace(publish=poses.append),
-        projection=None, preview=SimpleNamespace(get_subscription_count=lambda: 0),
-        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=0)))
+    search = BoardSearch(tracking=True)
+    camera = Camera(640, 480, K, np.zeros(5))
     info = CameraInfo(width=640, height=480, k=K.ravel().tolist(), d=[0.]*5, distortion_model='plumb_bob')
-    info.header.frame_id = SIM_FRAME
+    view = BoardView(info, ec, cfg)
     settled, first_reentry, verified, frames = [], None, 0, 0
     held, maximum_hold_drift, simultaneous = None, 0., False
     command = np.zeros(6)
@@ -58,14 +61,14 @@ def scenario(offset, tilt, roll=0., images=False):
             frames += 1
             cg = scene.camera_board(be, board)
             if images:
-                msg = detector.bridge.cv2_to_imgmsg(render_board(cg, cfg), encoding='bgr8')
-                msg.header.frame_id = SIM_FRAME
-                msg.header.stamp.sec = 100 + step//100
-                msg.header.stamp.nanosec = (step%100)*10000000
-                info.header.stamp = msg.header.stamp
-                ChessboardDetector.detect(detector, msg, info)
-                assert poses and poses[-1].header == msg.header, f'image lost at t={t:.2f}'
-                cg = read_pose(poses.pop().pose)
+                nx, ny = cfg['pattern']
+                corners = np.array([[-1,-1,0], [nx,-1,0], [nx,ny,0], [-1,ny,0]])*cfg['size']
+                px = camera.project(corners @ cg[:3, :3].T+cg[:3, 3])
+                depth = render_depth([(cg, px)])
+                gray = cv2.cvtColor(render_board(cg, cfg), cv2.COLOR_BGR2GRAY)
+                _, boards = chessboard_depth(gray, cfg['pattern'], t, camera, depth, camera, np.eye(4), search)
+                assert boards, f'RGB-D target lost at t={t:.2f}'
+                cg = chessboard_frame(boards[0][0], cfg['pattern'], cfg['size'])
             raw = tracker.measure(be, chessboard_target(cg, cfg))
             goal = stabilize_goal(raw, goal, cfg)
             verified += 1
@@ -83,6 +86,8 @@ def scenario(offset, tilt, roll=0., images=False):
                 held = None
         command = controller.update(goal.pose, actual, now=t, target_time=target_time,
                                     speed_scale=.5, actual_time=t)
+        if images and raw.correcting:
+            command, _, _ = view.shape(raw.corners, actual, command, control['linear_speed']*.5)
         simultaneous |= bool(goal.correcting and np.linalg.norm(command[:3]) > .001 and
                              np.linalg.norm(command[3:]) > .001)
         q += .01*damped_joint_velocity(q, command, model, servo, scale=.5)
@@ -103,6 +108,54 @@ def scenario(offset, tilt, roll=0., images=False):
                 hold_reference_drift_rad=maximum_hold_drift)
 
 
+def reciprocating_trial(controller_type, acceleration=.35):
+    """Controlled A/B with identical cap, delayed pose observations and six-axis FK/DLS."""
+    cfg = settings()
+    servo = load_config(cfg['servo_config'])
+    control = dict(servo['control'], linear_speed=.12, angular_speed=.52,
+                   linear_acceleration=acceleration, angular_acceleration=1.)
+    if controller_type is CartesianController:
+        # The legacy controller multiplies acceleration by the 0.5 slider as well.
+        control.update(linear_acceleration=2*acceleration, angular_acceleration=2.)
+    controller = controller_type(control)
+    model = RobotModel(URDF.read_text(), tip='link6')
+    q = np.array(servo['initial_joints'])
+    origin = model.pose(q)
+    rows, history = [], []
+    velocity = CenterVelocity(cfg)
+    estimate, applied = np.zeros(3), np.zeros(6)
+    goal = origin.copy()
+    stamp = 0.
+    for step in range(1600):
+        t = step*.01
+        actual = model.pose(q)
+        truth = origin.copy()
+        truth[0] += .025*np.sin(2*np.pi*.4*t)
+        history.append((t, truth, actual))
+        if step >= 6 and (step-6) % 4 == 0:
+            stamp, goal, measured = history[step-6]
+            estimate = velocity.update(stamp, goal[:3])
+            if stamp >= 2.:
+                rows.append(dict(event='tracking_sample', generation=1, target_id=100, stamp=stamp,
+                                 target_m=goal[:3].tolist(), tcp_m=measured[:3].tolist()))
+        feedback = None
+        if controller.last_command_time is not None:
+            feedback = ExecutionFeedback(t, controller.last_command_time, controller.last_command_twist,
+                                         (False, False), applied)
+        error = goal[:3]-actual[:3]
+        band = cfg['feedforward_position_band_m']
+        ff = (estimate*max(0., 1.-np.linalg.norm(error)/band) if controller_type is CartesianController
+              else position_feedforward(estimate, error, band))
+        twist = controller.update(goal, actual, t, stamp, .5, feedforward_active=False, actual_time=t,
+            linear_feedforward=ff,
+            execution_feedback=feedback)
+        dq = damped_joint_velocity(q, twist, model, servo, .5)
+        applied = model.jacobian(q) @ dq
+        q += .01*dq
+        model.check_joints(q, margin=servo['joint_margin'])
+    return measure(rows)[0]
+
+
 def main():
     cv2.setNumThreads(2)
     results = [scenario((np.eye(3)[axis]*sign*.03).tolist(), 3) for axis in range(3)
@@ -113,6 +166,10 @@ def main():
     out = ROOT/'outputs/tasks/visual_servo/kinematics.json'
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(results, indent=2))
+    comparison = {cls.__name__: reciprocating_trial(cls) for cls in (CartesianController, DirectPBVS)}
+    comparison.update(simulated=True, amplitude_mm=25, frequency_hz=.4, camera_period_ms=40,
+                      injected_latency_ms=60, effective_speed_limit_mps=.06)
+    out.with_name('pbvs_reciprocating.json').write_text(json.dumps(comparison, indent=2))
     for r in results:
         print(f"{r['step_m']} tilt={r['tilt_deg']}° image={r['image_input']} "
               f"P95 {r['distance_p95_mm']:.2f} mm, {r['lateral_p95_mm']:.2f} mm, "

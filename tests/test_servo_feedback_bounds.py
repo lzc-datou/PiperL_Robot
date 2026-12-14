@@ -23,6 +23,8 @@ CONFIG = ROOT / 'scripts/task/servo_tracking/config/config.yaml'
 class FeedbackBoundsTests(unittest.TestCase):
     def setUp(self):
         self.model = RobotModel(URDF.read_text(), tip='link6')
+        # Replay the zero-edge model used by these historical sessions.
+        self.model.lower[1] = self.model.upper[2] = 0.
         self.tolerance = MAX_ZERO_FEEDBACK_TOLERANCE
         self.safe = np.array([0., 1.4, -1.2, .3, 1., 0.])
 
@@ -43,6 +45,41 @@ class FeedbackBoundsTests(unittest.TestCase):
                 self.assertTrue(np.isfinite(self.model.pose(checked)).all())
                 with self.assertRaisesRegex(ValueError, '关节角超出模型限位.*joint2'):
                     self.model.check_joints(checked)
+
+    def test_mit_start_feedback_window_does_not_relax_commands_or_rearm_in_motion(self):
+        import time
+        now = time.monotonic()
+        raw = np.zeros(6)
+        raw[1:3] = np.deg2rad([-1., 1.])
+        self.model.observe_mit_zero_start(np.zeros(6), 'idle', now)
+        self.model.observe_mit_zero_start(raw, 'running', now)
+        np.testing.assert_array_equal(self.model.check_feedback(raw, self.tolerance), raw)
+        np.testing.assert_array_equal(self.model.planning_joints(raw, self.tolerance), np.zeros(6))
+        with self.assertRaises(ValueError):
+            self.model.check_joints(raw)
+        with self.assertRaises(ValueError):
+            self.model.check_feedback(raw * 1.001, self.tolerance)
+        self.model.observe_mit_zero_start(self.safe, 'running', now)
+        self.model.observe_mit_zero_start(raw, 'running', now)
+        with self.assertRaises(ValueError):
+            self.model.check_feedback(raw, self.tolerance)
+        self.model.observe_mit_zero_start(raw, 'idle', now-1.)
+        self.model.observe_mit_zero_start(raw, 'running', now-1.)
+        with self.assertRaises(ValueError):
+            self.model.check_feedback(raw, self.tolerance)
+
+    def test_mit_start_tolerances_are_independent_of_other_joint_motion(self):
+        import time
+        now = time.monotonic()
+        raw = np.deg2rad([5., 0., 0., -2., 0., 4.])
+        self.model.observe_mit_zero_start(raw, 'idle', now)
+        for j2, j3, j5 in [(-.873, .666, 1.139), (4., .730, 6.)]:
+            raw[[1, 2, 4]] = np.deg2rad([j2, j3, j5])
+            self.model.observe_mit_zero_start(raw, 'running', now)
+            np.testing.assert_array_equal(self.model.check_feedback(raw, self.tolerance), raw)
+        raw[4] = self.model.upper[4]+.001
+        with self.assertRaisesRegex(ValueError, 'joint5'):
+            self.model.check_feedback(raw, self.tolerance)
 
     def test_only_j2_lower_and_j3_upper_zero_edges_receive_tolerance(self):
         for joint, sign in ((1, -1.), (2, 1.)):

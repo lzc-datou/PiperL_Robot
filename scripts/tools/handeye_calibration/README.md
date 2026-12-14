@@ -1,124 +1,104 @@
 # PiPER-L + D405 眼在手上标定
 
-## 用手柄采一轮标定
+将 D405 彩色光学系标定到机械臂末端坐标系（输出 `end_T_camera`，单位：米）。采样全程只读反馈，不自动移动机械臂。
 
-固定标定板和相机支架，关闭占用 D405 的其他程序。以下命令均从仓库根目录运行，三个终端使用同一个 ROS Domain（示例为 **64**）。
+## 环境准备
 
-**终端 1 · 打开 D405、标定板检测和结果窗口**
-
-```bash
-PIPERL_ROS_DOMAIN_ID=64 bash scripts/tools/handeye_calibration/run.sh preview
-```
-
-**终端2 · 启动采样器**。等预览里能稳定识别整块板，再运行：
-
-```bash
-PIPERL_ROS_DOMAIN_ID=64 bash scripts/tools/handeye_calibration/run.sh calibrate
-```
-
-如果此时提示“等待机器人 TCP 位姿反馈”，保持采样器运行，继续启动终端 1。
-
-默认按 D405 当前 USB 连接实际提供的 RGB8 档位选择最高分辨率，同分辨率优先较高帧率。启动时会显示所选档位。USB 2 连接可能提供较低帧率或较小分辨率。可在本次预览目录的 `camera.log` 中核对 `Open profile: stream_type: Color` 一行的实际宽、高和帧率。
-
-**终端 3 · 启动实机手柄示教器**。如果手柄会话已在同一域运行，保留现有会话，跳过这一步。首次使用先按[实机手柄说明](../gamepad_control/REAL_MACHINE.md)核对连接和按键映射，在控制面板确认六轴已使能，再按连接方式任选一条。
-
-USB 有线：
-
-```bash
-PIPERL_ROS_DOMAIN_ID=64 bash scripts/piperl/run.sh python scripts/tools/gamepad_control/run.py --mode real --input-source evdev --device usb --verified-link --verified-mapping
-```
-
-蓝牙：
-
-```bash
-PIPERL_ROS_DOMAIN_ID=64 bash scripts/piperl/run.sh python scripts/tools/gamepad_control/run.py --mode real --input-source evdev --device bluetooth --verified-link --verified-mapping
-```
-
-等终端 3 自动找到实机位姿话题并进入采样提示后，按下面的步骤采样。
-
-1. 用手柄移动到一个新姿态，松开 LB，停稳约 2 秒。
-2. 在终端 3 按 **Enter** 采一组，看到接受提示再移动。输入 **d** 再回车可撤销上一组。
-3. 默认采满 **10 组**后即可输入 **q** 再回车求解。只想保存样本时输入 **c** 再回车。
-4. 打开终端打印的 `results/<时间戳>/`，读取 `T_end_camera.json`。结束预览用 Ctrl+C。
-
-## 1. 环境准备
-
-首次安装在仓库根目录运行以下命令。现有环境可直接运行第二条检查依赖。准备脚本针对本项目的 amd64、ROS 2 Jazzy 和 RealSense SDK 2.59.2 环境。
+首次使用在仓库根目录执行（已安装直接跑第二条检查）：
 
 ```bash
 python3 scripts/tools/handeye_calibration/prepare.py
 bash scripts/tools/handeye_calibration/run.sh check
 ```
 
-`prepare.py` 会为固定版本的 ArUco 检测器应用 [相机参数补丁](config/aruco_camera_info.patch) 后构建。原始彩色图按行读取 K，D405 的五个畸变系数全部用于估计位姿。更新后重新启动已有的预览进程即可加载新检测器。
+`prepare.py` 会在 `.deps/handeye_ws/` 下构建 D405 驱动、`aruco_ros`（含 [相机参数补丁](config/aruco_camera_info.patch)）与标定依赖。
 
-## 选择标定板与末端
+## 快速采样流程
 
-编辑 [config.yaml](config/config.yaml)。切换标定板或修改尺寸后，重启预览和采样，另开一轮。
+固定标定板和相机，关闭占用 D405 的其他程序。以下三个终端使用**同一 ROS Domain**（示例 `64`）：
 
-| 使用的板  | 需要核对                                                                                                                                                                                 |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| ArUco 582 | 设置 `target: aruco`、`marker_id: 582`。`marker_size_m` 填黑框外沿的实测边长（米），白边不计。当前配置的 0.14 对应 140 mm。[A4 打印图](assets/original_582_A4.svg) 按实际大小打印。 |
-| 棋盘格    | 设置 `target: chessboard`。`columns`、`rows` 分别填写横、纵内角点数，`square_size_mm` 填实测格长。当前棋盘配置是 8 × 11 个内角点、15 mm 格长。                                  |
+**终端 1 · 启动 D405、检测器与预览窗口**（默认自动选当前 USB 支持的最高 RGB8 分辨率，建议 USB 3.0 以获得 `1280×720`）：
 
-相机刚性安装在末端。保留手柄已有的官方驱动并确认驱动使用零 TCP 偏移。使用单点控制时可以改用该会话的官方位姿反馈。采样与后续应用应使用相同的末端坐标定义。
-
-## 选择手眼标定算法
-
-在启动 `calibrate` 前修改 [config.yaml](config/config.yaml) 的 `handeye_method`。默认是 `tsai`，也可填 `park`、`horaud`、`andreff` 或 `daniilidis`。例如，使用 Park–Martin 法时填写以下配置。
-
-```yaml
-handeye_method: park
+```bash
+PIPERL_ROS_DOMAIN_ID=64 bash scripts/tools/handeye_calibration/run.sh preview
 ```
 
-启动采样器时会显示所选算法，按 **q** 用该算法求解。会话配置 `session.json` 和结果报告 `consistency.json` 均记录算法名。五种方法输出的矩阵方向相同，均将相机彩色光学系中的点转换到末端系。
+**终端 2 · 启动标定采样器**（预览中稳定识别整板后再开）：
 
-## 怎样采到有效样本
+```bash
+PIPERL_ROS_DOMAIN_ID=64 bash scripts/tools/handeye_calibration/run.sh calibrate
+```
 
-一轮采样内保持板和底座固定。改变观察位置、距离和倾角，包含绕至少两根不平行轴的旋转。每个姿态都让整板清晰入镜，如果求解时提示旋转覆盖不足，换一个不同的旋转轴补采。
+**终端 3 · 启动实机手柄**（若同域手柄已运行可跳过；启动前先用控制面板使能）：
 
-按 Enter 后，采样器配对同一曝光的彩色原图、内参和板位姿，并利用曝光前后的实测末端位姿反馈插值。默认检查曝光前 1 秒内的位置与姿态变化（1 mm、0.2°）。采样超时会拒绝本组，已接受的样本仍然保留。
+```bash
+# USB 有线（蓝牙将 --device usb 改为 bluetooth）
+PIPERL_ROS_DOMAIN_ID=64 bash scripts/piperl/run.sh python scripts/tools/gamepad_control/run.py \
+  --mode real --input-source evdev --device usb --verified-link --verified-mapping
+```
 
-## 读取与验证结果
+**采样操作（在终端 2）**：
+1. 用手柄移动至新姿态，松开 `LB` 停稳约 2 秒（程序自动检查曝光前 1 秒内变化 ≤ 1 mm / 0.2°）。
+2. 按 `Enter` 采一组（`d` + 回车删除上一组）。
+3. 建议采 **20–25 组**（最少 10 组），输入 `q` + 回车求解（仅保存样本输 `c` + 回车）。
+4. 结果保存在 `scripts/tools/handeye_calibration/results/<时间戳>/`，读取 `T_end_camera.json`。
 
-| 结果目录里的文件                                   | 用途                                                                     |
-| -------------------------------------------------- | ------------------------------------------------------------------------ |
-| `T_end_camera.json`、`*_calibration.json`      | 相机彩色光学系到末端系的 4×4 变换，以及对应的位置和姿态。平移单位为米。 |
-| `session.json`、`samples.json`、`images/`    | 配置、坐标系、每组位姿、时间戳、内参和原图，用于复核与离线重算。         |
-| `consistency.json`                               | 训练样本的旋转覆盖和固定板反算散布。                                     |
-| `input_diagnostics.json`、`sampling_error.txt` | 超时或异常时记录的输入状态或错误堆栈。                                   |
+## 打开旧会话、按残差删点和续采
 
-定位板时使用 `base_T_marker = base_T_end × end_T_camera × camera_T_marker`。末项来自彩色光学系下的检测结果。要检查换姿态后的定位一致性，另开一轮，用至少 5 个新姿态采同一块固定板，输入 **c** 保存。将以下两个路径替换成实际会话目录：
+在项目根目录启动，`--resume` 接受会话名或目录路径，源目录需要包含 `session.json` 和 `samples.json`。
+
+```bash
+PIPERL_ROS_DOMAIN_ID=64 bash scripts/tools/handeye_calibration/run.sh calibrate --resume 20261206_203211_311714
+```
+
+工具复制样本及其原图到新的时间戳目录。输入 `l` 查看当前拟合的逐样本编号、平移和旋转残差，输入如 `d 8` 删除当前编号 8 的样本。编号从 0 开始，删除后后续编号前移。样本不足以求解时，`l` 仍可查看编号。输入 `q` 求解，或用 `c` 只保存编辑后的样本。查看、删除和重算可离线进行。
+
+追加采样要求相机装夹、反馈 TCP 和标定板相对基座的位置与姿态与原会话一致。按原流程启动相机、检测和机械臂反馈，换姿态停稳后按 Enter 采入新样本。若标定板已挪动，请另开采样会话。
+
+## 标定配置与提精度要点
+
+编辑 [config.yaml](config/config.yaml)（修改后重启预览和采样）：
+
+| 配置项 | 推荐值与说明 |
+| --- | --- |
+| `target` | `chessboard`（推荐，多角点更稳）或 `aruco` |
+| `marker_size_m` / `square_size_mm` | 用游标卡尺实测打印尺寸（ArUco 582 测黑框外沿，不含白边，默认 `0.14` m；棋盘格默认 `8×11` 内角点、`15.0` mm） |
+| `handeye_method` | 默认 **`horaud`**（可选 `park` / `tsai` / `andreff` / `daniilidis`；`horaud`/`park` 远比 `tsai` 稳定） |
+| `outlier_reject` | 默认 `true`：自动迭代剔除明显离群样本（同时保留旋转可观性） |
+| `nonlinear_refine` | 默认 `true`：线性初值后做 SE(3) 非线性联合精修 |
+
+**实机采样建议**：
+- **距离控制在 200–400 mm**（严禁超过 500 mm；D405 短焦在 600 mm 外误差剧增）。
+- **重点做三轴充分旋转**（俯仰、偏航、滚转都要转到位），臂展尽量贴近实际作业区，避免大范围拉伸引入机械臂挠度误差。
+- 求解完成后终端会打印逐样本 `t_err` / `r_err` 与剔除列表，正常情况平移 RMS 应控制在 **< 3–5 mm**。
+
+## 结果文件与独立验证
+
+| 文件 | 说明 |
+| --- | --- |
+| `T_end_camera.json` | 4×4 变换矩阵（`p_end = R @ p_cam + t`，单位 m） |
+| `session.json` / `samples.json` / `images/` | 参数、完整位姿样本、内参与原图（支持离线重算） |
+| `consistency.json` | 求解方法、剔除样本、整体与逐样本残差 |
+
+**独立验证**：另采 ≥5 个新姿态按 `c` 保存，运行（对比旧矩阵可追加 `--baseline <旧目录>`）：
 
 ```bash
 bash scripts/piperl/run.sh python scripts/tools/handeye_calibration/verify.py \
-  --calibration /实际的求解目录 --validation /独立验证目录
+  --calibration <求解目录> --validation <独立验证目录>
 ```
 
-验证报告写入求解目录。固定板散布衡量换姿态后的重复性；评价绝对定位误差还需要已知位置的外部参考。比较旧矩阵可加 `--baseline`。当相机与 TCP 安装一致、不同轮次之间移动过棋盘时，用 `combined.py` 按固定板位置分别传入 `--group`，并用 `--context-note` 记录安装与分组依据。每组内部保持板固定，联合求解后另取独立验证集。
-
-多轮联合求解示例（路径需换成实际会话目录）：
+**多板位联合求解**（相机装夹未动、标定板移动过时，按固定板位分 `--group`）：
 
 ```bash
 bash scripts/piperl/run.sh python scripts/tools/handeye_calibration/combined.py \
-  --group /板在位置A时的会话1 /板在位置A时的会话2 \
-  --group /板在位置B时的会话3 \
-  --context-note '相机与末端安装未变，板在两组之间移动，组内固定'
+  --group <位置A会话1> <位置A会话2> \
+  --group <位置B会话3> \
+  --context-note '相机与末端安装未变，组内板固定'
 ```
 
-## 遇到问题时
+## 常见问题
 
-| 现象                    | 先检查什么                                                                                                                                                                                      |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 找不到机器人 TCP 发布者 | 核对手柄、预览、采样三者的域号。手柄示例用 64，项目默认 43。手柄发布 `/piper_servo/feedback/tcp_pose`，官方单点通常发布 `/feedback/tcp_pose`。`robot_pose_topic: auto` 只在当前域内查找。 |
-| 有图像但没检测到板      | 检查所选板型、ID 或内角点数、整板是否入镜。ArUco 模式查看 `/aruco_single/pose`，棋盘格查看 `/handeye/chessboard/pose`。                                                                     |
-| Enter 后超时            | 查本次的 `input_diagnostics.json`，区分位姿、图像、检测或内参缺失，以及数据过期或停稳不足。                                                                                                   |
-| 需要单独定位预览故障    | 退出三合一预览，在三个终端依次启动下面的相机、检测和显示命令。                                                                                                                                  |
-
-```bash
-PIPERL_ROS_DOMAIN_ID=64 bash scripts/tools/handeye_calibration/run.sh camera
-PIPERL_ROS_DOMAIN_ID=64 bash scripts/tools/handeye_calibration/run.sh marker
-PIPERL_ROS_DOMAIN_ID=64 bash scripts/tools/handeye_calibration/run.sh view
-```
-
-软件检查可用 `run.sh offline-test` 或 `run.sh integration-test`（合成 ROS 输入）。标定算法、坐标系审计与历史验证见 [AUDIT.md](AUDIT.md)。
+- **找不到机器人 TCP 话题**：核对三个终端的 `PIPERL_ROS_DOMAIN_ID`（手柄发 `/piper_servo/feedback/tcp_pose`，单点发 `/feedback/tcp_pose`）。
+- **有图但未检出标定板**：检查 `target`、ID / 内角点数与整板入镜；ArUco 看 `/aruco_single/pose`，棋盘格看 `/handeye/chessboard/pose`。
+- **按 Enter 超时**：查看本次目录下的 `input_diagnostics.json`；需要单独排查时退出 `preview`，分三个终端依次运行 `run.sh camera`、`run.sh marker`、`run.sh view`。
+- 离线自测：`run.sh offline-test` / `run.sh integration-test`。坐标系审计见 [AUDIT.md](AUDIT.md)。

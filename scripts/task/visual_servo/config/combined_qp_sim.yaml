@@ -1,0 +1,9 @@
+# 实验专用。仅限仿真图像或模拟位姿输入，使用 --velocity-servo --predictive。
+sim_servo: unified
+sim_local_rgbd: true  # 同进程渲染与检测，仍从彩色像素和深度计算板位姿
+sim_camera_hz: 30  # D405 640×480 图像采样频率，设为 25 可复现旧采样周期
+sim_normal_gain: 2.5
+sim_start_after_ready: true
+qp_common: true
+default_speed_scale: 0.50
+sim_dynamic_board: true  # 轨迹选择和参数见同目录 sim_trajectory.yaml

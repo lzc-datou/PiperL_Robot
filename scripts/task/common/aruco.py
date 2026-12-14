@@ -2,7 +2,6 @@
 from dataclasses import dataclass, replace
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 
 def aruco_dictionary(name):
@@ -95,29 +94,56 @@ def square_corners(size_m):
     return size_m/2*np.array([[-1., 1., 0.], [1., 1., 0.], [1., -1., 0.], [-1., -1., 0.]])
 
 
-def pnp_candidates(marker_id, stamp, pixels, camera, size_m, max_error_px):
+def refine_square_normal(board, pixels, camera, size):
+    """Refine a measured depth plane with observed square geometry when unambiguous."""
     import cv2
-    square = square_corners(size_m)
-    pixels = np.ascontiguousarray(pixels, dtype=np.float64)
-    # IPPE can yield a degenerate orientation near a head-on square in OpenCV 4.6.
-    for method in (cv2.SOLVEPNP_IPPE_SQUARE, cv2.SOLVEPNP_ITERATIVE):
-        count, rotations, translations, _ = cv2.solvePnPGeneric(
-            square, pixels, camera.matrix, camera.distortion, flags=method)
-        if not count:
+    if not isinstance(board, Board):
+        return board
+    # A low-residual plane that already reconstructs the metric square
+    # need not inherit the normal ambiguity of near-frontal pixel corners.
+    edges = np.linalg.norm(np.roll(board.corners, -1, axis=0)-board.corners, axis=1)
+    if board.inliers >= 40 and board.rms_m <= .00015 and np.max(abs(edges-size)) <= .002:
+        return board
+    square = square_corners(size)
+    uv = np.ascontiguousarray(pixels, dtype=np.float64).reshape(4, 2)
+    try:
+        success, rotations, translations, _ = cv2.solvePnPGeneric(
+            square, uv, camera.matrix, camera.distortion, flags=cv2.SOLVEPNP_IPPE_SQUARE)
+    except cv2.error:
+        return board
+    if not success:
+        return board
+    choices = []
+    for rvec, tvec in zip(rotations, translations):
+        rotation = cv2.Rodrigues(rvec)[0]
+        normal = rotation[:, 2]
+        corners = square @ rotation.T + tvec.ravel()
+        if (not np.isfinite(corners).all() or corners[:, 2].min() <= 0 or
+                normal @ board.center >= 0 or
+                np.linalg.norm(tvec.ravel()-board.center) > max(.012, .06*board.center[2])):
             continue
-        candidates = []
-        for rvec, tvec in zip(rotations, translations):
-            if not np.isfinite(rvec).all() or not np.isfinite(tvec).all():
-                continue
-            rotation = Rotation.from_rotvec(rvec.ravel()).as_matrix()
-            center, normal = tvec.ravel(), rotation[:, 2]
-            corners = square @ rotation.T+center
-            if np.any(corners[:, 2] <= 0.) or center @ normal >= 0.:
-                continue
-            difference = camera.project(corners)-pixels
-            rms = float(np.sqrt(np.mean(np.sum(difference*difference, axis=1))))
-            if rms <= max_error_px:
-                candidates.append(Board(marker_id, stamp, center, normal, corners, reprojection_px=rms))
-        if candidates:
-            return candidates
-    raise ValueError('方形码 PnP 的朝向或重投影误差无效')
+        rms = np.sqrt(np.mean(np.sum((camera.project(corners)-uv)**2, axis=1)))
+        if rms <= 1.:
+            choices.append((rms, normal))
+    if not choices:
+        return board
+    choices.sort(key=lambda x: x[0])
+    rms, normal = choices[0]
+    if len(choices)>1 and choices[1][0]-rms < .35:
+        # A nearly front-facing square can explain the same pixels with two
+        # distinct normals. Keep the depth result if it cannot resolve the tie.
+        ranked = sorted(choices, key=lambda x: -float(x[1] @ board.normal))
+        normal = ranked[0][1]
+        if (normal @ ranked[1][1] < np.cos(np.deg2rad(6.))
+                and normal @ board.normal-ranked[1][1] @ board.normal < .03):
+            return board
+        rms = ranked[0][0]
+    if normal @ board.normal < np.cos(np.deg2rad(35.)):
+        return board
+    # Retain depth translation; place the measured corner rays on the refined plane.
+    rays = camera.rays(uv)
+    denominator = rays @ normal
+    if np.any(denominator >= -.12):
+        return board
+    return replace(board, normal=normal, corners=rays*((board.center @ normal)/denominator)[:, None],
+                   reprojection_px=float(rms))

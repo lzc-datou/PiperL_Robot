@@ -1,6 +1,10 @@
 # ROS-independent Cartesian controller. Input: verified base_link pose7 + raw FK
 # and original monotonic target receipt time. Output: TCP [m/s, rad/s] in base_link.
 algorithm: pi
+# Quaternion backstepping can also be evaluated independently of translation.
+attitude_backstepping: false
+backstepping_k1: 5.0
+backstepping_k2: 25.0
 # Release braking uses source-timed actual velocity; P gains remain unchanged.
 settling_linear_prediction_time: 0.18
 settling_angular_prediction_time: 0.18

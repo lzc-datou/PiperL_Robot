@@ -51,8 +51,27 @@ def _ray_limit(offset, direction, low, high):
     return max(0., end), joint if end < 1. - 1e-8 else 0
 
 
+def tangent_velocity(offset, direction, low, high):
+    """Nearest to full progress on a signed tangent, including reversal braking."""
+    moving = abs(direction) > 1e-12
+    if not moving.any() or np.any(~moving & ((offset < low-1e-10) | (offset > high+1e-10))):
+        return None
+    a = (low[moving]-offset[moving])/direction[moving]
+    b = (high[moving]-offset[moving])/direction[moving]
+    lo, hi = np.max(np.minimum(a,b)), np.min(np.maximum(a,b))
+    if lo > hi+1e-12:
+        return None
+    return offset + min(hi,max(lo,1.))*direction
+
+
 def _transition_velocity(jacobian, inverse, correction, request, previous, target, low, high):
     """Blend feasible TCP velocities, subject to the joint acceleration box."""
+    # At a reversal, the old velocity is still nonzero. Recompute its tangent
+    # at the new pose instead of propagating a straight line in joint space.
+    if not np.any(request[3:]):
+        braking = tangent_velocity(inverse @ correction, inverse @ request, low, high)
+        if braking is not None:
+            return braking
     prior_twist = jacobian @ previous
     if np.any(request[:3]) and not np.any(request[3:]):
         prior_twist[3:] = correction[3:]
@@ -80,6 +99,55 @@ def _translation_inverse(jacobian, weight, damping):
     orientation_inverse = (free @ right.T * gains(values)) @ left.T * weight
     return np.column_stack((position_inverse - orientation_inverse @ angular @ position_inverse,
                             orientation_inverse))
+
+
+def rotation_velocity(jacobian, twist, config):
+    """Keep the tool point stationary even when damping a weak wrist direction."""
+    inverse = _translation_inverse(jacobian, config['dls_rotation_weight'], config['dls_damping'])
+    desired = inverse @ twist
+    angular = twist[3:]
+    norm = np.linalg.norm(angular)
+    if norm < 1e-12:
+        return np.zeros(6)
+    axis = angular / norm
+
+    def aligned(v):
+        actual = jacobian @ v
+        progress = actual[3:] @ axis
+        return (progress > 1e-8*norm and np.linalg.norm(actual[:3]) < 1e-9 and
+                np.linalg.norm(actual[3:]-progress*axis) <= PATH_DIRECTION_TOLERANCE*progress)
+
+    if aligned(desired):
+        return desired
+    # Damping must not turn an unattainable axis into a different gesture.
+    # Retry along the exact ray. The speed and acceleration boxes set its scale.
+    exact = np.linalg.lstsq(jacobian, twist, rcond=1e-7)[0]
+    return exact if aligned(exact) else None
+
+
+def rotation_step(model, reference, twist, previous, config, dt):
+    """Keep angular path direction while ramping and use a midpoint tangent."""
+    jac = model.jacobian(reference)
+    desired = rotation_velocity(jac, twist, config)
+    limits = joint_speed_limits(config)
+    delta = config['joint_acceleration']*dt
+    previous = np.clip(previous, -limits, limits)
+    low, high = np.maximum(-limits, previous-delta), np.minimum(limits, previous+delta)
+    if desired is None:
+        return previous * max(0., 1.-delta/max(np.max(abs(previous)), 1e-12)), True
+    zero = np.zeros(6)
+    current = tangent_velocity(zero, desired, low, high)
+    if current is None:
+        # The previous tick may be a different gesture. Brake before turning.
+        return previous * max(0., 1.-delta/max(np.max(abs(previous)), 1e-12)), False
+    if np.max(abs(current))*dt > 1e-5:
+        mid = model.jacobian(reference + .5*dt*current)
+        refined = rotation_velocity(mid, twist, config)
+        if refined is not None and refined @ desired > 0.:
+            v = tangent_velocity(zero, refined, low, high)
+            if v is not None:
+                current = v
+    return current, False
 
 
 def _orientation_fraction(error, change, limit, fraction):

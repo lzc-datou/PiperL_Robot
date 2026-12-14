@@ -8,11 +8,12 @@ import tty
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from .tcp_source import resolve_profile, TcpFollower
 from .point_snapshot import Capture, documents, point_text, save_snapshot
 
 
 class LocalFK:
-    def __init__(self, root, frame, tcp):
+    def __init__(self, root, frame, tcp, profile=None):
         from scripts.piperl.deployment import load_driver_config
         from scripts.task.servo_tracking.core import RobotModel, load_config
 
@@ -23,7 +24,10 @@ class LocalFK:
         description = (root / 'piperl_ws/src/agx_arm_ros/src/agx_arm_description'
                        / 'agx_arm_urdf/piper_l/urdf/piper_l_description.urdf')
         task_config = root / 'scripts/task/servo_tracking/config/config.yaml'
-        offset = load_config(task_config)['tcp_offset']
+        if profile is None or isinstance(profile,str):
+            profile = resolve_profile(profile, load_config(task_config)['tcp_offset'])
+        self.profile = profile if tcp == 'tcp_link' else None
+        offset = profile.model_offset()
 
         # Match agx_arm.urdf.xacro for piper_l / none, using the same arm
         # description and TCP configuration as the gamepad launch.
@@ -117,7 +121,16 @@ class ReadOnlyFK:
     def close(self): self.context.close()
 
 class PointPanel:
-    def __init__(self, root, frame='base_link', tcp='tcp_link', snapshot_dir=None, fk_source='local'):
+    MAX_GAP = .12
+    DWELL = .30
+    MAX_SPAN = .003
+
+    def __init__(self, root, frame='base_link', tcp='tcp_link', snapshot_dir=None, fk_source='local', tcp_profile=None, follow_channel=None):
+        self.root = root
+        self.follower = None
+        if tcp_profile is not None or follow_channel:
+            if fk_source != 'local' or tcp != 'tcp_link' or (tcp_profile is not None and follow_channel):
+                raise ValueError('指定或跟随 TCP 仅支持本地 FK 和 tcp_link')
         self.frame,self.tcp=frame,tcp
         self.directory=Path(snapshot_dir or Path(root)/'outputs/points')
         self.local_fk = None
@@ -130,9 +143,13 @@ class PointPanel:
         self.pending_capture=None
         self.number=1
         self.history=deque()
-        self.last_stamp=None
         self.terminal=None
-        if fk_source == 'local':
+        if follow_channel:
+            self.follower = TcpFollower(follow_channel)
+            self.fk_source = 'gamepad'
+        elif tcp_profile is not None:
+            self.local_fk = LocalFK(root,frame,tcp,tcp_profile)
+        elif fk_source == 'local':
             try:
                 self.local_fk = LocalFK(root, frame, tcp)
             except (ImportError, OSError, ValueError, ET.ParseError) as exc:
@@ -155,19 +172,56 @@ class PointPanel:
             result+=sys.stdin.read(1)
         return result
 
-    def stable(self,capture):
-        stamp=min(capture.received)
-        if self.last_stamp!=stamp:
-            self.last_stamp=stamp
+    def _remember(self, capture):
+        # Only count windows covered by all six feedback channels. Also retain
+        # partial updates so a short excursion between redraws invalidates rest.
+        stamps = capture.received
+        if self.history:
+            gap = [t-u for t,u in zip(stamps,self.history[-1].received)]
+            if (min(gap) < 0 or max(gap) > self.MAX_GAP + 1e-9
+                    or any(dt == 0 and q != prev for dt,q,prev in zip(gap,capture.q,self.history[-1].q))):
+                self.history.clear()
+        if not self.history or self.history[-1].received != stamps:
             self.history.append(capture)
-        while len(self.history)>2 and self.history[1].monotonic<capture.monotonic-0.4:
+        end = min(stamps)
+        while len(self.history)>1 and max(self.history[1].received) <= end-self.DWELL:
             self.history.popleft()
-        return (len(self.history)>=3 and capture.monotonic-self.history[0].monotonic>=0.3 and
-                all(max(c.q[i] for c in self.history)-min(c.q[i] for c in self.history)<=0.003 for i in range(6)))
+
+    def stable(self, capture):
+        self._remember(capture)
+        end = min(capture.received)
+        return (capture.monotonic-end <= self.MAX_GAP + 1e-9 and len(self.history)>=3 and
+                end-max(self.history[0].received) >= self.DWELL-1e-9 and
+                all(max(c.q[i] for c in self.history)-min(c.q[i] for c in self.history) <= self.MAX_SPAN
+                    for i in range(6)))
+
+    def observe(self,feedback,now,stale_after):
+        try:
+            # Mid-cycle feedback can mix the previous and next CAN triplet.
+            # Retain each update for motion detection, but apply the stricter
+            # snapshot skew limit when rendering or freezing a complete set.
+            self._remember(Capture.from_feedback(feedback, now, stale_after, max_skew=self.MAX_GAP+1e-9))
+        except ValueError:
+            self.history.clear()
+
+    def sync_profile(self):
+        profile = self.follower.poll()
+        if self.local_fk and self.local_fk.profile == profile:
+            return
+        self.history.clear()
+        self.local_fk = self.latest = None
+        self.fk_error = '等待同一 CAN 端口的唯一新鲜实机手柄 TCP 状态，暂停新存点'
+        if profile:
+            self.local_fk = LocalFK(self.root,self.frame,self.tcp,profile)
+            self.fk_error = ''
 
     def records(self, capture, pose=None, model=None, *, kinematics=None):
-        return documents(capture, pose, frame=self.frame, tcp=self.tcp, model_sha256=model,
+        result = documents(capture, pose, frame=self.frame, tcp=self.tcp, model_sha256=model,
                          kinematics_sha256=kinematics, number=self.number)
+        if self.local_fk and self.local_fk.profile:
+            for entry in result.values():
+                entry['capture'].update(tcp_profile=self.local_fk.profile.as_dict(),tcp_source=self.fk_source)
+        return result
 
     def freeze(self,records,save):
         self.frozen=records
@@ -178,6 +232,8 @@ class PointPanel:
         else: self.note=''
 
     def render(self,feedback,now,stale_after):
+        if self.follower:
+            self.sync_profile()
         pressed=self.keys()
         if 'r' in pressed:
             self.frozen=None
@@ -190,8 +246,7 @@ class PointPanel:
             steady=self.stable(capture)
         except ValueError as exc:
             self.latest=None
-            self.history.clear()
-            self.last_stamp=None
+            self.observe(feedback,now,stale_after)
             feedback_error=str(exc)
         if capture and self.local_fk:
             pose = self.local_fk.pose(capture)
@@ -213,7 +268,9 @@ class PointPanel:
         if 's' in pressed and self.frozen:
             self.freeze(self.frozen,True)
         elif ('p' in pressed or 's' in pressed) and capture:
-            if not steady:
+            if self.follower and not self.local_fk:
+                self.note = ''
+            elif not steady:
                 self.note='Keep arm still for 0.3 s before recording'
             else:
                 if self.fk and self.fk.model_sha256 and self.fk.context.fk_client.service_is_ready():
@@ -238,6 +295,12 @@ class PointPanel:
             meta=records['joint']['capture']
             source = f' | FK {self.fk_source}' if 'pose' in records else ''
             lines.append(('FROZEN ' if self.frozen else 'LIVE ')+meta['captured_at']+f' | {self.frame} -> {self.tcp}'+source)
+            if 'tcp_profile' in meta:
+                profile = meta['tcp_profile']
+                name = ''.join(c if c.isprintable() else '?' for c in profile['name'])
+                lines.append(f"TCP {name} | XYZ mm " +
+                             ' '.join(f'{v*1000:.2f}' for v in profile['position_m']) +
+                             ' | RPY deg ' + ' '.join(f'{v:.2f}' for v in profile['rpy_deg']))
             lines.append(point_text(records['joint']))
             if 'pose' in records:
                 lines.append(point_text(records['pose']))
@@ -246,6 +309,7 @@ class PointPanel:
         else: lines.append('# No fresh complete position sample')
         # Feedback warnings describe this render only; recovery clears them.
         if feedback_error: lines.append(feedback_error)
+        elif self.follower and self.fk_error: lines.append(self.fk_error)
         elif self.note: lines.append(self.note)
         elif self.fk_error: lines.append(self.fk_error)
         elif self.fk and self.fk.error: lines.append(self.fk.error)
@@ -255,3 +319,4 @@ class PointPanel:
         if self.terminal is not None:
             termios.tcsetattr(sys.stdin.fileno(),termios.TCSADRAIN,self.terminal)
         if self.fk: self.fk.close()
+        if self.follower: self.follower.close()

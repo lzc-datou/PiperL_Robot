@@ -22,7 +22,7 @@ from control_msgs.msg import JointJog
 from piper_servo_tracking.msg import GamepadInput
 from piper_servo_tracking.srv import (GamepadTeachReturn, GamepadCalibrationReturn, PlanJointTarget, SelectGamepadControl,
                                       SelectGamepadTcp, SetGamepadStep, SelectGamepadFrame)
-from .core import (JOINTS, SERVO_MAX_EXPECTED_LATENCY_S, FreshJoints, RobotModel, capped, damped_joint_velocity, load_config,
+from .core import (JOINTS, SERVO_MAX_EXPECTED_LATENCY_S, FreshJoints, RobotModel, capped, load_config,
                    gamepad_sample_time, gamepad_stop_buttons, joint_speed_limits, vector)
 from .jog_increment import IncrementSettings, JogIncrement
 from .joint_motion import CALIBRATION_RETURN, TEACH_RETURN, CALIBRATION_RETURN_LEASE_S
@@ -33,7 +33,8 @@ from scripts.tools.gamepad_control.core import (
     ControlState, ControlSelection, VelocityIntentFilter, stop_confirmed_for_generation,
     home_input_neutral)
 from scripts.tools.gamepad_control.motion import directional_joint_limit
-from .cartesian_jog import JogLimits, base_twist, cartesian_step
+from scripts.tools.gamepad_control.jog_constraints import JogPlanner, brake, queue_fraction
+from .cartesian_jog import JogLimits, base_twist, cartesian_step, rotation_step
 from scripts.tools.gamepad_control.jog_trace import JogTrace
 from scripts.tools.gamepad_control.workframes import load_workframes
 from scripts.tools.gamepad_control.settings import load_tool_config
@@ -67,6 +68,7 @@ class CartesianJogState:
     line_origin: np.ndarray | None = None
     line_axis: np.ndarray | None = None
     translation_orientation: Rotation | None = None
+    planner: JogPlanner = field(default_factory=JogPlanner)
     forecast: JogLimits = field(default_factory=JogLimits)
     increment: JogIncrement = field(default_factory=JogIncrement)
 
@@ -83,6 +85,7 @@ class GamepadBackend(Node):
         self.gp = load_tool_config(gp_path)
         self.intent_filter = VelocityIntentFilter(self.gp['input_filter_time_constant_s'])
         self.cartesian_jog = CartesianJogState()
+        self.assist_anchor = None
         self.requested_tcp_velocity = self.filtered_tcp_velocity = (0.,)*6
         self.requested_joint_velocity = self.filtered_joint_velocity = (0.,)*6
         self.bound_scale = 1.
@@ -143,7 +146,7 @@ class GamepadBackend(Node):
         self.servo_switch_future = None
         self.servo_switched = False
         self.create_subscription(GamepadInput, 'gamepad/input', self.on_input, 10)
-        self.create_subscription(JointState, 'feedback/joint_states' if self.mode == 'real' else 'commanded_joint_states', self.on_feedback, 1)
+        self.create_subscription(JointState, 'feedback/joint_states' if self.mode == 'real' else 'commanded_joint_states', self.on_feedback, 10)
         if self.mode == 'real':
             self.create_subscription(JointState, 'commanded_joint_states', self.on_interpolated, 3)
             self.create_subscription(JointState, 'control/joint_states', self.on_forwarded, 3)
@@ -216,7 +219,7 @@ class GamepadBackend(Node):
         return self.selection.speed_scale
 
     def on_ui_heartbeat(self, msg):
-        if 0 <= time.time()-msg.data < self.gp['gui_timeout_s']:
+        if -0.5 <= time.time()-msg.data < self.gp['gui_timeout_s']:
             self.ui_seen = time.monotonic()
 
     def on_speed(self, msg):
@@ -263,6 +266,7 @@ class GamepadBackend(Node):
         return True, self.reason
 
     def _reset_selection_motion(self):
+        self.assist_anchor = None
         self.epoch += 1
         self.last_step = None
         self.cartesian_jog = CartesianJogState()
@@ -600,6 +604,9 @@ class GamepadBackend(Node):
                 self._begin_prepare()
 
     def _begin_prepare(self):
+        if not self.servo_switched:
+            self.reason = '等待 MoveIt Servo 切换至 JOINT_JOG'
+            return
         if not self._healthy() or not self._fresh_input() or not self.input.lb:
             self.reason = '准备条件未满足：检查反馈、输入和 LB'
             return
@@ -719,6 +726,7 @@ class GamepadBackend(Node):
         epoch = self.epoch
         self.phase, self.reason = 'HOME_PLANNING', f'正在规划{label}路径'
         self.home_requested_at = now
+        self.home_guard_epoch = int(self.guard_status['epoch'])
         self.home_plan_id, self.home_guard_seen = '', False
         self._publish_zero()
         self.selection_observer.reset()
@@ -758,6 +766,10 @@ class GamepadBackend(Node):
         motion = self._active_calibration_return()
         label = self._joint_move_label()
         state = self.guard_state
+        if (not self.home_guard_seen
+                and int(self.guard_status.get('epoch', -1)) == getattr(self, 'home_guard_epoch', -1)
+                and state in ('fault', 'paused', 'holding')):
+            return
         if state == 'paused' and self.guard_status.get('pause_cause') == 'gamepad_home_canceled':
             self._begin_stop(self._joint_move_resume_phase(), str(self.guard_status.get('reason') or f'{label}已取消'),
                              guard_already_stopped=True)
@@ -842,6 +854,7 @@ class GamepadBackend(Node):
         self.disable_future = None if guard_already_stopped else self._request_guard(False)
 
     def _publish_zero(self):
+        self.cartesian_jog.planner.reset()
         self.intent_filter.reset()
         self.requested_tcp_velocity = self.filtered_tcp_velocity = (0.,)*6
         self.requested_joint_velocity = self.filtered_joint_velocity = (0.,)*6
@@ -901,6 +914,7 @@ class GamepadBackend(Node):
         return self.filtered_tcp_velocity
 
     def _cartesian_velocity(self, q, now):
+        started = time.perf_counter()
         single = self.selection.control_mode == 'cartesian_axis'
         if single:
             target = map_cartesian_axis_velocity(self.input, self.selection.cartesian_axis_index,
@@ -959,8 +973,17 @@ class GamepadBackend(Node):
         poses = self.model.transforms(q if tail is None else [q, tail[0], reference])
         measured_pose, reference_pose = poses[0], poses[-1]
         admitted_pose = poses[1] if tail is not None else measured_pose
-        twist = base_twist(twist, measured_pose[:3, :3], self.selection.reference_frame, self.work_rotation)
+        policy = self.gp['cartesian_policy'] if translating and not turning and not stepping and not translation_only else 'strict'
+        planner = rotation.planner
+        if turning:
+            self.assist_anchor = None
+        if policy != 'strict' and getattr(self, 'assist_anchor', None) is None:
+            self.assist_anchor = measured_pose[:3,:3].copy()
+        planner.anchor = getattr(self, 'assist_anchor', None)
+        axes = planner.anchor if policy != 'strict' else measured_pose[:3,:3]
+        twist = base_twist(twist, axes, self.selection.reference_frame, self.work_rotation)
         if stepping:
+            planner.reset()
             index = self.selection.cartesian_axis_index - 1
             source_axis = np.eye(3)[index % 3]
             world_axis = base_twist(np.r_[source_axis, source_axis], measured_pose[:3, :3],
@@ -975,24 +998,20 @@ class GamepadBackend(Node):
             rotation.forecast.braking_s = float(np.max(np.abs(tail[1])) / self.config['joint_acceleration'])
             horizon = max(horizon, tail[2] - time.time() + dt) + rotation.forecast.braking_s
         previous = self._previous_cartesian_velocity(tail, now, dt)
+        rotation.forecast.bound_direction = 0
+        rotation.forecast.constraint = ''
+        rotation.forecast.limiting_joint = 0
+        rotation.forecast.speed_fraction = 1.
         def limit_path(velocity):
             return self._limit_jog(q, velocity, now, coordinated=True)
+        progress = 1.
         if turning and not translating:
-            # Damped TCP twist. Pure rotation requests zero linear velocity,
-            # but carries no fixed XYZ target between control ticks.
             rotation.translation_orientation = rotation.line_origin = rotation.line_axis = None
-            # The mapped twist already contains the operator's speed scale.
-            desired = damped_joint_velocity(reference, twist, self.model, self.velocity_config)
-            change = desired - previous
-            delta = self.velocity_config['joint_acceleration'] * rotation.forecast.acceleration_dt
-            velocity = previous + min(1., delta / max(1e-12, np.max(np.abs(change)))) * change
-            velocity, scale, joint = limit_path(velocity)
-            velocity = np.asarray(velocity)
-            rotation.forecast.speed_fraction = scale
-            rotation.forecast.constraint = '关节制动距离' if scale < 1. else ''
-            rotation.forecast.limiting_joint = abs(joint)
-            rotation.forecast.bound_direction = joint
-            infeasible = scale == 0.
+            velocity, infeasible = rotation_step(self.model, reference, twist, previous,
+                                                 self.velocity_config, rotation.forecast.acceleration_dt)
+            if infeasible:
+                rotation.forecast.constraint = '奇异方向受限'
+                rotation.forecast.speed_fraction = 0.
         else:
             correction = np.zeros(6)
             speed = np.linalg.norm(twist[:3])
@@ -1007,15 +1026,71 @@ class GamepadBackend(Node):
                 offset = rotation.line_origin - reference_pose[:3, 3]
                 correction[:3] = capped(6. * (offset - axis * (axis @ offset)), .005)
                 orientation = Rotation.from_matrix(reference_pose[:3, :3])
-                correction[3:] = 6. * (rotation.translation_orientation * orientation.inv()).as_rotvec()
+                if policy == 'tool_axis':
+                    # Correct only the tilt. Do not spend the released roll twice.
+                    normal = planner.anchor[:,2]
+                    correction[3:] = 6.*np.cross(reference_pose[:3,2],normal)
+                elif policy == 'strict':
+                    correction[3:] = 6. * (rotation.translation_orientation * orientation.inv()).as_rotvec()
             if speed:
                 axis = twist[:3] / speed
                 lead = np.dot(reference_pose[:3, 3] - measured_pose[:3, 3], axis)
-                twist[:3] *= np.clip((speed * horizon - lead) / (speed * dt), 0., 1.)
+                progress = queue_fraction(twist, lead, horizon, dt)
+                twist *= progress
+                if progress == 0.:
+                    rotation.forecast.constraint = '等待已发轨迹'
+                    rotation.forecast.speed_fraction = 0.
+                    rotation.blocked, rotation.blocked_joint = False, 0
+                    planner.reset()
+                    planner.info = dict(policy=policy, queue_fraction=0., remaining_twist=twist.tolist())
+                    stopped = brake(previous,self.config['joint_acceleration']*rotation.forecast.acceleration_dt)
+                    return np.asarray(limit_path(stopped)[0])
             velocity, infeasible = cartesian_step(self.model, reference, reference_pose, twist, correction,
                                                    dt, self.velocity_config, previous, rotation.forecast,
-                                                   limit_velocity=limit_path, orientation_target=rotation.translation_orientation)
-        if translation_only and not infeasible:
+                                                   limit_velocity=limit_path if stepping else None,
+                                                   orientation_target=rotation.translation_orientation if policy=='strict' else None)
+        if not stepping:
+            interval = rotation.forecast.acceleration_dt
+            pre_qp_fraction = rotation.forecast.speed_fraction
+            velocity = planner.solve(self.model, q, reference, np.asarray(velocity), previous, interval,
+                                     self.velocity_config, self.gp, self._queued_braking(now), policy,
+                                     rotation.forecast, self.speed_scale, latched=getattr(self,'latched_bound',0))
+            elapsed = time.perf_counter()-started
+            planner.info.update(queue_fraction=progress, remaining_twist=twist.tolist(),
+                                solve_ms=round(elapsed*1000, 4))
+            if planner.info.get('time_to_margin_s') is not None and translating and pre_qp_fraction > 0.:
+                # Local tangent estimate at the pre-QP speed, not a swept-path certificate.
+                linear_speed = np.linalg.norm(twist[:3])*pre_qp_fraction
+                planner.info['distance_to_margin_mm'] = round(
+                    float(1000*linear_speed*planner.info['time_to_margin_s']), 2)
+            if elapsed > 1./self.gp['control_rate_hz']:
+                velocity = brake(previous, self.velocity_config['joint_acceleration']*interval)
+                planner.info.update(fallback='求解超时制动', relief_rad_s=0.)
+                rotation.forecast.constraint = '求解超时制动'
+                rotation.forecast.speed_fraction = 0.
+            velocity, bound, joint = limit_path(velocity)
+            velocity = np.asarray(velocity)
+            if bound < 1.:
+                rotation.forecast.constraint = '关节制动距离'
+                rotation.forecast.speed_fraction *= bound
+                rotation.forecast.bound_direction = joint
+                rotation.forecast.limiting_joint = abs(joint)
+            # A velocity transition may have zero *requested* progress while
+            # still actively braking. Do not latch a joint until the path stops.
+            if rotation.forecast.bound_direction and np.max(abs(velocity)) <= 1e-9:
+                infeasible = True
+            planner.acceleration = np.clip((velocity-previous)/interval,
+                                           -self.config['joint_acceleration'], self.config['joint_acceleration'])
+        elif turning and not translating:
+            velocity, bound, joint = limit_path(velocity)
+            velocity = np.asarray(velocity)
+            if bound < 1.:
+                rotation.forecast.constraint = '关节制动距离'
+                rotation.forecast.speed_fraction = bound
+                rotation.forecast.bound_direction = joint
+                rotation.forecast.limiting_joint = abs(joint)
+                infeasible = bound == 0.
+        if translation_only and not infeasible and not rotation.forecast.constraint:
             rotation.forecast.constraint = '腕部奇异，仅执行平移'
         if infeasible and stepping:
             rotation.increment.status = '步进受限'
@@ -1049,7 +1124,9 @@ class GamepadBackend(Node):
         response.success=True; response.message=self.reason; return response
 
     def shutdown_session(self, request, response):
-        if self.phase not in ('STOPPING', 'STOP_UNKNOWN', 'LOCKED') or self.after_stop != 'LOCKED':
+        if (self.phase not in ('STOPPING', 'STOP_UNKNOWN', 'LOCKED')
+                or self.after_stop != 'LOCKED'
+                or (self.phase == 'LOCKED' and not self.guard_status.get('stop_confirmed'))):
             self._begin_stop('LOCKED', '界面正在退出，等待实测停稳')
         response.success, response.message = True, self.reason
         return response
@@ -1058,6 +1135,8 @@ class GamepadBackend(Node):
         frame=self.input
         if self.phase not in ('LOCKED','STOP_UNKNOWN'):
             response.success=False; response.message='当前不是停止锁定状态'; return response
+        if not self.servo_switched:
+            response.success=False; response.message='等待 MoveIt Servo 切换至 JOINT_JOG'; return response
         if (not self.guard_seen or time.monotonic()-self.guard_seen > .35 or
                 not stop_confirmed_for_generation(self.guard_status, self.stop_generation_required)):
             response.success=False; response.message='停止尚未得到新鲜实测反馈确认'; return response
@@ -1115,7 +1194,7 @@ class GamepadBackend(Node):
             'forwarded': sample(self.forwarded),
             'tail': None if tail is None else {'q_rad': tail[0].tolist(), 'dq_rad_s': tail[1].tolist(),
                                                'source_s': tail[2], 'received_s': tail[3]},
-            'braking_s': rotation.forecast.braking_s,
+            'planner': dict(rotation.planner.info), 'braking_s': rotation.forecast.braking_s,
             'limited': bool(rotation.blocked),
             'path_speed_fraction': rotation.forecast.speed_fraction, 'constraint': rotation.forecast.constraint,
             'speed_limiting_joint': rotation.forecast.limiting_joint,
@@ -1215,6 +1294,7 @@ class GamepadBackend(Node):
 
     def publish_status(self):
         now=time.monotonic(); data={'mode':self.mode,'state':self.phase,'reason':self.reason,
+            'can_port':self.config['can_port'], 'published_wall_s':time.time(),
             'control_mode':self.selection.control_mode,'selected_joint':self.selection.joint_index,
             'selected_cartesian_axis':self.selection.cartesian_axis_index,
             'reference_frame':self.selection.reference_frame,
@@ -1243,6 +1323,8 @@ class GamepadBackend(Node):
             'joint_bound_limited':bool(self.guard_status.get('joint_bound_limited',False) or self.bound_scale < .999),
             'bound_velocity_scale':self.bound_scale,
             'joint_limit_direction':self.cartesian_jog.blocked_joint or self.bound_direction,
+            'cartesian_policy': self.gp['cartesian_policy'],
+            'jog_planner': self.cartesian_jog.planner.info,
             'cartesian_direction_blocked':bool(self.cartesian_jog.blocked),
             'cartesian_speed_fraction':self.cartesian_jog.forecast.speed_fraction,
             'cartesian_constraint':self.cartesian_jog.forecast.constraint,

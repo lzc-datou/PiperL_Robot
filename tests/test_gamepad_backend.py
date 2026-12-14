@@ -378,9 +378,13 @@ class GamepadCartesianAxisSimulationTests(unittest.TestCase):
                     return np.array(samples)
 
                 origin = model.pose(q)
-                move(down, 8)  # At this start a downward command drives J2/J3 out of bounds.
-                np.testing.assert_array_equal(q, initial)
-                self.assertTrue(state.cartesian_jog.blocked)
+                descent = move(down, 8)
+                if model.lower[1] < -.01 and model.upper[2] > .01:
+                    self.assertLess(descent[-1, 2], origin[2])
+                    self.assertLess(np.max(np.linalg.norm(descent[:, :2]-origin[:2], axis=1)), .0004)
+                else:
+                    np.testing.assert_array_equal(q, initial)
+                    self.assertTrue(state.cartesian_jog.blocked)
                 lifted = move(up, 135)
                 self.assertGreater(lifted[-1, 2] - origin[2], .05)
                 self.assertLess(np.max(np.linalg.norm(lifted[:, :2] - origin[:2], axis=1)), .0004)

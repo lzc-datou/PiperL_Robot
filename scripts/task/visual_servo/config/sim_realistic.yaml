@@ -1,0 +1,23 @@
+# 实机特性图像仿真，禁止用于真实驱动。手眼目录由命令行指定。
+qp_common: true
+sim_servo: unified
+sim_normal_gain: 2.5
+sim_local_rgbd: true
+sim_camera_hz: 30
+sim_start_after_ready: true
+sim_dynamic_board: true
+default_speed_scale: 0.50
+tracking_response_s: 0.065
+depth_trend: true
+square_motion: true
+tcp_file: ../../../tools/tcp_calibration/results/cam_connector_002/20261204_112604_757246_b61085/profile.yaml
+sim_replay:
+  seed: 1213
+  noise_scale: 1.0
+  processing_ms: 18.0  # 从曝光至接收预算中扣除本机检测与传输耗时
+  joint_extra_ms: [10, 20, 5, 10, 5, 15]  # 实测 55/65/50/55/50/60 减模拟基线 45
+  # 以下为可选压力测试，默认不假定实际丢帧或空洞率
+  drop_probability: 0.0
+  rgb_depth_skew_ms: 0.0
+  depth_step_mm: 0.0
+  depth_holes: 0.0

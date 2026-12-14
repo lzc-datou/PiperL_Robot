@@ -40,11 +40,11 @@ class PreviewBridge:
             'connected': True, 'home': False,
         }
         self.guard = {'state': 'idle', 'gate_closed': True, 'stop_confirmed': True, 'stop_generation': 0}
-        self.guard_received = 0.
+        self.status_received = self.guard_received = time.monotonic()
         self.last_reply = '仅渲染界面，没有连接设备或运行 ROS。'
 
     def spin(self):
-        self.input['received_at'] = time.monotonic()
+        self.input['received_at'] = self.status_received = self.guard_received = time.monotonic()
         self.status['feedback']['source_stamp'] = time.time()
 
     def heartbeat(self):

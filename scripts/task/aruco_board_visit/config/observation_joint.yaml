@@ -1,8 +1,5 @@
-# Replace this template with joint.yaml from the monitoring point snapshot.
-version: 1
-settings:
-  frame_id: base_link
-  tcp_link: tcp_link
-capture:
-  valid_at_capture: false
-points: []
+# J1 到 J6，单位为弧度。
+points:
+  - name: observation
+    type: joint
+    joints_rad: [1.250563, 1.648987, -0.845560, 0.088279, -0.400623, -0.068975]

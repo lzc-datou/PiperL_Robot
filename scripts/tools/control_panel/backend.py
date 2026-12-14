@@ -1,15 +1,35 @@
 """Send-only CAN control with interface discovery and cancellable queued work."""
+import fcntl
+import os
+from pathlib import Path
 import queue
+import time
 import threading
 
 from .core import (CanTransport, CanFeedback, activate_interface, inspect_interface,
-                   list_interfaces, ready, home_frames, COMMANDS)
+                   list_interfaces, ready, COMMANDS, MIT_MODE_FRAME)
 from .recovery import prepare_motion
+from .mit_home import DEFAULT_SPEED, run_home, save_report
 
 
 class Backend:
-    def __init__(self, channel=None, *, demo=False, home_speed=10, discover=True):
-        home_frames(home_speed)  # Validate before starting any worker.
+    def __init__(self, channel=None, *, demo=False, home_speed=DEFAULT_SPEED, home_mode='movej',
+                 discover=True, mit_integral=False):
+        if home_mode not in ('movej', 'mit', 'trajectory'):
+            raise ValueError('未知回零模式')
+        if mit_integral and home_mode != 'trajectory':
+            raise ValueError('积分补偿仅用于 MIT 连续回零')
+        self.mit_integral = mit_integral
+        self.home_mode = home_mode
+        self.home_label = {'movej': 'MoveJ', 'mit': 'MIT', 'trajectory': 'MIT 伺服'}[home_mode]
+        if mit_integral:
+            self.home_label = 'MIT 积分伺服'
+        if home_mode == 'movej' and home_speed is None:
+            home_speed = 10
+        if home_speed is not None and (type(home_speed) is not int or not 1 <= home_speed <= 100):
+            raise ValueError('回零速度比例必须为 1–100 的整数')
+        self.homing_epoch = None
+        self.home_requested_at = None
         self.channel, self.demo, self.home_speed = channel, demo, home_speed
         self.transport = None
         self.interface_index = None
@@ -36,7 +56,13 @@ class Backend:
     def note(self, text):
         self.events.put(text)
 
-    def invalidate(self):
+    def invalidate(self, *, stopping=False):
+        # Stop before releasing the original socket during close or port changes.
+        if not stopping and self.homing_epoch == self.epoch and self.transport:
+            try:
+                self.transport.send_frame(*COMMANDS['stop'])
+            except Exception as exc:
+                self.note(f'中断回零时急停发送失败：{exc}')
         self.epoch += 1
         self.cancel.set()
         self.cancel = threading.Event()
@@ -156,6 +182,9 @@ class Backend:
                 return
             self.busy = True
             self.busy_epoch = self.epoch
+            if action == 'home':
+                self.home_requested_at = time.monotonic()
+                self.note(f'{self.home_label} 回零准备，正在确认控制权和使能')
             self.jobs.put((action, self.epoch))
 
     def check_epoch(self, epoch):
@@ -180,7 +209,13 @@ class Backend:
         with self.lock:
             if self.shutdown.is_set() or not self.connected:
                 return
-            self.invalidate()
+            homing = self.homing_epoch == self.epoch
+            self.invalidate(stopping=True)
+            if homing:
+                # Do not let close or port selection retire the original socket
+                # between cancelling a live home group and sending its stop.
+                self._stop(self.epoch)
+                return
             epoch = self.epoch
             self.threads = [t for t in self.threads if t.is_alive()]
             thread = threading.Thread(target=self._stop, args=(epoch,), daemon=True)
@@ -195,10 +230,10 @@ class Backend:
         except Exception as exc:
             self.note('急停发送失败：'+str(exc))
 
-    def prepare(self, channel, epoch, *, enable):
+    def prepare(self, channel, epoch, *, enable, report_data=None):
         if self.demo:
-            self.send_frame(*home_frames(self.home_speed)[0], epoch)
             if enable:
+                self.send_frame(*MIT_MODE_FRAME, epoch)
                 self.send('enable', epoch)
             return
         self.check_epoch(epoch)
@@ -208,9 +243,25 @@ class Backend:
                 self.check_epoch(epoch)
                 self.note(message)
         try:
-            prepare_motion(reader, lambda identifier, payload: self.send_frame(identifier, payload, epoch),
-                           lambda: self.check_epoch(epoch), speed=self.home_speed,
-                           enable=enable, note=report)
+            def send(identifier, payload):
+                self.send_frame(identifier, payload, epoch)
+
+            def check():
+                self.check_epoch(epoch)
+
+            state = prepare_motion(reader, send, check, enable=enable, note=report, home_mode=self.home_mode)
+            if not enable:
+                with self.lock:
+                    check()
+                    self.homing_epoch = epoch
+                try:
+                    run_home(reader, state, send, check, self.home_speed, report,
+                             report=report_data, requested_at=self.home_requested_at,
+                             home_mode=self.home_mode, mit_integral=self.mit_integral)
+                finally:
+                    with self.lock:
+                        if self.homing_epoch == epoch:
+                            self.homing_epoch = None
         finally:
             reader.close()
 
@@ -240,15 +291,35 @@ class Backend:
             self.prepare(channel, epoch, enable=True)
             with self.lock:
                 self.check_epoch(epoch)
-                self.note(('演示 · ' if self.demo else '')+'CAN 运动模式和六轴使能已'+('模拟确认' if self.demo else '确认'))
+                self.note(('演示 · ' if self.demo else '')+'MIT 模式和六轴使能已'+('模拟确认' if self.demo else '确认'))
         elif action == 'home':
-            self.prepare(channel, epoch, enable=False)
-            for identifier, payload in home_frames(self.home_speed)[1:]:
-                # Release lock between frames so stop/switch can cancel the rest.
-                self.send_frame(identifier, payload, epoch)
+            if not self.demo:
+                data = dict(started_ns=time.time_ns(), channel=channel, speed_percent=self.home_speed,
+                            stage='prepare', home_mode=self.home_mode, integral_enabled=self.mit_integral, success=False)
+                try:
+                    # Use the same per-port lease as the gamepad/servo launcher.
+                    # Only homing participates. The stop path never waits for it.
+                    with (Path('/tmp')/f'piper_can_{os.getuid()}_{channel}.lock').open('a') as lease:
+                        try:
+                            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError as exc:
+                            raise RuntimeError('回零失败，该 CAN 端口仍由运动任务占用') from exc
+                        self.prepare(channel, epoch, enable=False, report_data=data)
+                        data['success'] = True
+                except Exception as exc:
+                    data['error'] = str(exc)
+                    raise
+                finally:
+                    try:
+                        save_report(data)
+                    except OSError as exc:
+                        self.note(f'{self.home_label} 回零记录保存失败 {exc}')
             with self.lock:
                 self.check_epoch(epoch)
-                self.note(('演示 · ' if self.demo else '')+'回零指令已发送')
+                if self.demo:
+                    self.note(f'演示 · {self.home_label} 回零模拟完成')
+                else:
+                    self.note(f"{self.home_label} 回零已确认到位，用时 {data['settled_s']:.2f} 秒，面板已停止发送")
         else:
             self.send(action, epoch)
 

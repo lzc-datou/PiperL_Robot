@@ -100,7 +100,7 @@ def run():
         probe = object.__new__(CheckedCalibration)
         probe.agx_arm_poses, probe.marker_poses, probe.output = robot, marker, Path(temp)
         from collector import HANDEYE_METHODS, configured_method
-        assert configured_method({}) == 'tsai'
+        assert configured_method({}) == 'horaud'
         for name in HANDEYE_METHODS:
             probe.handeye_method = configured_method({'handeye_method': name.upper()})
             np.testing.assert_allclose(matrix(probe.process_handeye()), expected, atol=1e-8)

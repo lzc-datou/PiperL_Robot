@@ -6,7 +6,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
+import unicodedata
 import time
 
 import numpy as np
@@ -15,6 +17,7 @@ import yaml
 from scripts.tools.handeye_calibration.quality import checked_transform
 
 from .geometry import CORNERS, METHODS, Detector
+from .quality import reference_geometry, reanalyze
 from .report import RunReport, probe_statistics
 
 
@@ -112,6 +115,7 @@ def read_config(path, reference_path):
         raise ValueError('depth.scale_m_per_unit 缺失，可填写 null 使用 ROS 标准单位')
     if depth['scale_m_per_unit'] is not None:
         positive(depth['scale_m_per_unit'], 'depth.scale_m_per_unit')
+    reference['geometry'] = reference_geometry(reference_mm, config['marker_size_mm'])
     return config, reference, reference_mm
 
 
@@ -154,7 +158,47 @@ def terminal_keys():
         termios.tcsetattr(fd, termios.TCSADRAIN, previous)
 
 
-def display(report, frame, message):
+@contextmanager
+def terminal_screen():
+    interactive = sys.stdout.isatty() and os.environ.get('TERM') != 'dumb'
+    previous = []
+    size = None
+
+    def render(lines):
+        nonlocal previous, size
+        if not interactive:
+            print('\n'.join(lines), flush=True)
+            return
+        current_size = shutil.get_terminal_size()
+        visible = []
+        for line in lines[:current_size.lines]:
+            width = 0
+            for index, char in enumerate(line):
+                width += 2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1
+                if width >= current_size.columns:
+                    line = line[:index]
+                    break
+            visible.append(line)
+        updates = []
+        for row in range(min(current_size.lines, max(len(previous), len(visible)))):
+            line = visible[row] if row < len(visible) else ''
+            if current_size != size or row >= len(previous) or previous[row] != line:
+                updates.append(f'\033[{row + 1};1H{line}\033[K')
+        if updates:
+            sys.stdout.write(''.join(updates))
+            sys.stdout.flush()
+        previous, size = visible, current_size
+
+    try:
+        if interactive:
+            print('\033[?1049h\033[?25l', end='', flush=True)
+        yield render
+    finally:
+        if interactive:
+            print('\033[?25h\033[?1049l', end='', flush=True)
+
+
+def display(report, frame, message, render, stale=False):
     def xyz(point):
         return ' '.join(f'{item:6.1f}' for item in point)
 
@@ -166,15 +210,17 @@ def display(report, frame, message):
         f'ArUco {report.metadata["config"]["marker_id"]} | {report.metadata["reference"]["frame_id"]} | mm   [s:采一组  q/Ctrl+C:退出]',
         f'输出: {output_label}',
     ]
-    if message:
-        lines.append(message)
+    lines.extend(message.splitlines())
+    lines.append(f'第 {report.group} 组  {len(report.frames)} / {report.capture_frames} 帧'
+                 if report.started_at is not None else '')
     if report.started_at is not None:
-        lines.append(f'第 {report.group} 组  {len(report.frames)} / {report.capture_frames} 帧')
+        lines.append(report.storage_status())
     if frame is None:
         lines.append('等待 RGB 图像。请核对相机话题和 ROS Domain。')
     else:
         depth, pnp = (frame.estimates[method] for method in METHODS)
-        lines.append(f'状态: D405 {depth.status}  |  PnP {pnp.status}')
+        state = '已暂停，以下为上一帧' if stale else '状态'
+        lines.append(f'{state}: D405 {depth.status}  |  PnP {pnp.status}')
         lines.append('')
         lines.append('角点 | 基座误差 D405 / PnP | 相机系 D405-PnP (dZ / 3D)')
         xyz_lines = ['角点 |     测针参考 XYZ     |       D405 XYZ       |       PnP XYZ']
@@ -198,22 +244,26 @@ def display(report, frame, message):
             xyz_lines.append(f' {corner:<2}  | {xyz(reference)} | {columns[0]} | {columns[1]}')
         lines.append('')
         lines.extend(xyz_lines)
-    prefix = '\033[H\033[J' if sys.stdout.isatty() and os.environ.get('TERM') != 'dumb' else ''
-    print(prefix + '\n'.join(lines), flush=True)
+    render(lines)
 
 
 def preview(config, calibration, detector, report_metadata, reference_mm, show_window=True):
+    import threading
     import rclpy
-    from rclpy.executors import ExternalShutdownException
+    from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 
     from .observer import Observer
 
     rclpy.init(args=[])
-    node, report, window = None, None, None
+    node, report, window, executor, spin_thread = None, None, None, None, None
     try:
         report = RunReport(ROOT / 'outputs' / TOOL.name, report_metadata, reference_mm,
                            config['capture_frames'], config['capture_timeout_s'])
         node = Observer(config, calibration, detector, report)
+        executor = SingleThreadedExecutor()
+        executor.add_node(node)
+        spin_thread = threading.Thread(target=executor.spin, name='d405_ros_spin', daemon=True)
+        spin_thread.start()
         if show_window:
             try:
                 from .window import LiveWindow
@@ -221,38 +271,36 @@ def preview(config, calibration, detector, report_metadata, reference_mm, show_w
             except ImportError as error:
                 print(f'预览组件加载失败，使用终端显示：{error}', file=sys.stderr)
         last_display, received, frame, message = 0.0, 0.0, None, ''
-        with terminal_keys() as read_keys:
+        with terminal_keys() as read_keys, terminal_screen() as render:
             while rclpy.ok():
                 keys = read_keys() + (window.poll() if window else '')
                 if 'q' in keys:
                     break
                 if 's' in keys:
                     message = report.start()
-                rclpy.spin_once(node, timeout_sec=0.005)
-                # Drain queued 200 Hz pose and image callbacks so pose buffer never overflows.
-                drain_until = time.monotonic() + 0.004
-                for _ in range(64):
-                    if time.monotonic() >= drain_until:
-                        break
-                    rclpy.spin_once(node, timeout_sec=0.0)
-                # Consume at most one queued observation per spin so feedback and TF can catch up.
                 measurement = node.next_frame()
                 if measurement is not None:
                     frame, received = measurement
                     message = report.record(frame, received, node.raw_pair) or message
                     if window:
                         window.draw(node.last_rgb, frame, report)
+                else:
+                    time.sleep(0.005)
                 message = report.check_timeout() or message
                 now = time.monotonic()
                 if now - last_display >= 1 / config['display_hz']:
                     if window:
-                        window.status(report, frame if now - received < 0.5 else None, message)
-                    display(report, frame if now - received < 0.5 else None, message)
+                        window.status(report, frame, message, received_at=received if frame is not None else None)
+                    display(report, frame, message, render, stale=now - received >= 0.5)
                     last_display = now
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         try:
+            if executor is not None:
+                executor.shutdown(timeout_sec=1.0)
+            if spin_thread is not None:
+                spin_thread.join(timeout=1.0)
             if report is not None:
                 if node is not None:
                     report.metadata['preview_depth_status_counts'] = dict(node.depth_status_counts)
@@ -270,6 +318,7 @@ def preview(config, calibration, detector, report_metadata, reference_mm, show_w
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--reanalyze', type=Path, help='只读重算历史 corners.csv')
     source.add_argument('--replay', type=Path, help='离线对比该会话的原始深度帧')
     source.add_argument('--handeye-dir', type=Path, help='本次手眼标定结果目录')
     parser.add_argument('--config', type=Path, default=TOOL / 'config/experiment.yaml')
@@ -279,11 +328,20 @@ def main():
     parser.add_argument('--check', action='store_true', help='离线核对输入及 OpenCV ArUco 依赖')
     args = parser.parse_args()
     try:
+        if args.reanalyze:
+            directory = ROOT / 'outputs' / TOOL.name / 'analysis'
+            directory.mkdir(parents=True, exist_ok=True)
+            out = directory / f'{args.reanalyze.name}_{time.time_ns()}.csv'
+            reanalyze(args.reanalyze, out)
+            print(out)
+            return
         if args.replay:
             from .replay import compare
             compare(args.replay)
             return
         config, reference, reference_mm = read_config(args.config, args.reference)
+        for warning in reference['geometry']['warnings']:
+            print('参考点质量提醒 · ' + warning, file=sys.stderr)
         if args.sdk_filtered_input:
             config['depth']['method'] = 'sdk_spatial_input'
         elif config['depth']['method'] == 'disparity_spatial':
@@ -292,6 +350,8 @@ def main():
         calibration = read_handeye(args.handeye_dir, reference['frame_id'])
         probe = probe_statistics(args.reference.with_name('probe_samples.csv'), reference_mm)
 
+        if args.check:
+            print(json.dumps(dict(geometry=reference['geometry'], probe=probe), ensure_ascii=False))
         import cv2
 
         detector = Detector(cv2, config['dictionary'], config['marker_id'])

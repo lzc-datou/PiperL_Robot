@@ -718,8 +718,13 @@ def recorded_z_lift(probe, model, mode, up):
     np.testing.assert_allclose(start, RobotModel(URDF.read_text(), tip='link6').transforms(nominal)[0], atol=1e-7)
     down = (0., 1., 0., 0.) if mode == 'cartesian_axis' else (0., 0., 0., 1.)
     probe.activate(down)
-    probe.wait_for(lambda: probe.backend['cartesian_direction_blocked'], 2., 'Z− at the initial J2/J3 margin')
-    require(np.max(np.abs(probe.joints[-1][1] - q0)) < 1e-5, 'outward Z− moved through the margin')
+    if model.lower[1] < -.01 and model.upper[2] > .01:
+        probe.wait_for(lambda: model.pose(probe.joints[-1][1])[2] < start[2,3]-.0002,
+                       2., 'Z− inside current J2/J3 limits')
+        model.check_joints(probe.joints[-1][1])
+    else:
+        probe.wait_for(lambda: probe.backend['cartesian_direction_blocked'], 2., 'Z− at the initial J2/J3 margin')
+        require(np.max(np.abs(probe.joints[-1][1] - q0)) < 1e-5, 'outward Z− moved through the margin')
     permit = probe.guard['epoch']
     since = time.monotonic()
     probe.set_input(axes=up, lb=True)
@@ -830,7 +835,8 @@ def main():
                'scripts/tools/gamepad_control/motion.py', 'scripts/tools/gamepad_control/config/config.yaml',
                'scripts/task/servo_tracking/gamepad_backend.py', 'scripts/task/servo_tracking/guard.py',
                'scripts/task/servo_tracking/task.launch.py', 'scripts/task/servo_tracking/core.py',
-               'scripts/task/servo_tracking/cartesian_jog.py',
+               'scripts/task/servo_tracking/cartesian_jog.py', 'scripts/tools/gamepad_control/jog_constraints.py',
+               'scripts/task/servo_tracking/joint_qp.py',
                'scripts/task/servo_tracking/jog_increment.py', 'scripts/tools/gamepad_control/workframes.py',
                'scripts/tools/gamepad_control/jog_trace.py', 'scripts/tools/gamepad_control/stack_supervisor.py']
     summary['source_sha256'] = {name: hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in sources}
@@ -922,7 +928,8 @@ def main():
     finally:
         if rclpy.ok(): rclpy.shutdown()
         (logs/'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
-        counts = {'fixed_point_round_trips': len(summary.get('turns', []))} if args.pendant else {'recorded_and_probe': 'fast_probe' in summary} if args.recorded else {
+        counts = {'z_lifts': len(summary.get('z_lifts', {})),
+                  'turn_and_steps': all(k in summary for k in ('recorded_turn', 'work_step', 'tool_step_deg'))} if args.recorded else {
             'directions': len(summary['directions']), 'translation_frames': len(summary.get('translation_frames', []))}
         print(json.dumps({'passed': summary['passed'], 'logs': str(logs), **counts}, ensure_ascii=False), flush=True)
         lockfile.close()

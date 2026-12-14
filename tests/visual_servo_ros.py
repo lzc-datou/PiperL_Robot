@@ -221,11 +221,17 @@ def main():
     # A test workspace face only 4 cm away lets the board stay in frame even
     # during boundary entry. All other limits remain the production limits.
     data = yaml.safe_load(DEFAULT.read_text())
+    # These tracking regressions place the board relative to the fixture's initial TCP.
     data.update(servo_config=cfg['servo_config'], board_config=cfg['board_config'])
     if not args.aruco:
         data['workspace_max_m'][0] = float(home[0, 3]+.04)
     directory = ROOT/'outputs/tasks/visual_servo'/f'ros_test_{time.time_ns()}'
     directory.mkdir(parents=True)
+    test_board = yaml.safe_load(Path(cfg['board_config']).read_text())
+    test_board['target'] = 'aruco' if args.aruco else 'chessboard'
+    board_path = directory/'board_config.yaml'
+    board_path.write_text(yaml.safe_dump(test_board))
+    data['board_config'] = str(board_path)
     recording = None
     if args.replay_start:
         with args.replay_start.open() as log:

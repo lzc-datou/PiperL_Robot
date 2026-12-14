@@ -117,7 +117,8 @@ class Panel(QtWidgets.QWidget):
 
         operations = QtWidgets.QHBoxLayout()
         operations.setSpacing(14)
-        self.home = self.button('机械臂回零', 'home', lambda: backend.submit('home'))
+        home_text = {'movej': f'MoveJ 回零 {backend.home_speed}%', 'mit': 'MIT 单次回零', 'trajectory': backend.home_label + '回零'}[backend.home_mode]
+        self.home = self.button(home_text, 'home', lambda: backend.submit('home'))
         self.reset = self.button('重置', 'reset', lambda: backend.submit('reset'))
         for button in (self.home, self.reset):
             button.setIcon(action_icon(button.objectName()))
@@ -130,8 +131,15 @@ class Panel(QtWidgets.QWidget):
         self.stop.setIconSize(QtCore.QSize(28, 28))
         self.stop.setMinimumHeight(66)
         layout.addWidget(self.stop)
-        self.home.setToolTip(f'先确认活动空间。六轴目标角度 0°，普通 MOVE J，速度比例 {backend.home_speed}%；不修改零点标定')
-        self.enable.setToolTip('恢复 CAN / MOVE J 模式并确认六轴使能；急停后请先重置')
+        limit = ('各轴最高速度的 10%' if backend.home_speed is None
+                 else f'{backend.home_speed/100:.2f} rad/s')
+        if backend.home_mode == 'movej':
+            self.home.setToolTip(f'切换至 MoveJ，以 {backend.home_speed}% 速度回零。确认净空和支撑，完成后保持 MoveJ 模式。')
+        elif backend.home_mode == 'mit':
+            self.home.setToolTip('每轴只发送一次 MIT 零位目标。无插值、无面板限速，大角度可能产生冲击。请确认净空和急停。')
+        else:
+            self.home.setToolTip(f'先确认活动空间并退出其他任务。MIT 六轴回零，J2 负角和 J3 正角可提前到零，峰值上限为{limit}，结束后停止发帧')
+        self.enable.setToolTip('先支撑机械臂。切换 MIT 并确认六轴使能，面板不提供持续力矩保持')
         self.stop.setToolTip('阻尼急停可能随负载移动，不代替物理急停。发送 150#0100000000000000')
         self.reset.setToolTip('先支撑机械臂。发送 150#0200000000000000；可能解除保持；等待约 1 秒后再使能')
         self.timer = QtCore.QTimer(self)

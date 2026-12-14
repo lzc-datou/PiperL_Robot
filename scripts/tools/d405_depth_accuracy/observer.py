@@ -1,8 +1,9 @@
 """Read camera images, camera TF and official TCP feedback from ROS 2."""
 
 from bisect import bisect_left
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass
+import threading
 import time
 
 import cv2
@@ -62,7 +63,7 @@ def image_array(image, dtype, channels=1):
     strides = (image.step, pixel_bytes) if channels == 1 else (image.step, pixel_bytes, dtype.itemsize)
     if image.step < image.width * pixel_bytes or len(image.data) < image.height * image.step:
         raise ValueError('ROS 图像缓冲区尺寸无效')
-    return np.ndarray(shape, dtype=dtype, buffer=bytes(image.data), strides=strides)
+    return np.ndarray(shape, dtype=dtype, buffer=memoryview(image.data), strides=strides)
 
 
 def grayscale(image):
@@ -89,20 +90,22 @@ class Observer(Node):
     def __init__(self, config, calibration, detector, report):
         super().__init__('d405_depth_accuracy')
         self.cfg, self.calibration, self.detector, self.report = config, calibration, detector, report
+        self._lock = threading.Lock()
         self.models = {}
         self.stream_metadata = {}
+        self._pending_streams = []
         self.history = DepthHistory()
         self.depth_status_counts = Counter()
         self.depth_fused_count = 0
         self.history_group = None
         self.depth_rays = None
         self.color_from_depth = None
-        self.pending = deque(maxlen=12)
+        self.pending = deque(maxlen=16)
         self.last_rgb = None
         self.raw_pair = None
-        self.depth_frames = deque(maxlen=30)
+        self.depth_frames = deque(maxlen=40)
         self.recent_rgb = deque(maxlen=60)
-        self.poses = {}
+        self.poses = OrderedDict()
         self.used_depth = deque(maxlen=60)
         self.publisher = None
         self.pose_status = 'pose_source_missing'
@@ -111,16 +114,21 @@ class Observer(Node):
         self.listener = TransformListener(self.tf, self)
         self.pose_topic = config['robot_pose_topic']
         prefix = config['camera_namespace']
-        self.create_subscription(Image, prefix + '/color/image_raw', self.on_color, qos_profile_sensor_data)
-        self.create_subscription(Image, prefix + '/depth/image_rect_raw', self.on_depth, qos_profile_sensor_data)
+        image_qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=20,
+        )
+        self.create_subscription(Image, prefix + '/color/image_raw', self.on_color, image_qos)
+        self.create_subscription(Image, prefix + '/depth/image_rect_raw', self.on_depth, image_qos)
         self.create_subscription(CameraInfo, prefix + '/color/camera_info',
                                  lambda msg: self.on_info('color', msg), qos_profile_sensor_data)
         self.create_subscription(CameraInfo, prefix + '/depth/camera_info',
                                  lambda msg: self.on_info('depth', msg), qos_profile_sensor_data)
         pose_qos = QoSProfile(
-            reliability=ReliabilityPolicy.BEST_EFFORT,
+            reliability=ReliabilityPolicy.RELIABLE,
             history=HistoryPolicy.KEEP_LAST,
-            depth=100,
+            depth=200,
         )
         self.create_subscription(PoseStamped, self.pose_topic, self.on_pose, pose_qos)
         self.create_timer(0.25, self.check_pose_source)
@@ -129,53 +137,64 @@ class Observer(Node):
         try:
             model = Intrinsics.read(info)
         except ValueError:
-            self.models[stream] = None
+            with self._lock:
+                self.models[stream] = None
             return
         metadata = model.describe()
-        if stream not in self.stream_metadata:
-            self.stream_metadata[stream] = metadata
-            self.report.set_camera_stream(stream, metadata)
-        self.models[stream] = model if self.stream_metadata[stream] == metadata else None
+        with self._lock:
+            if stream not in self.stream_metadata:
+                self.stream_metadata[stream] = metadata
+                self._pending_streams.append((stream, metadata))
+            self.models[stream] = model if self.stream_metadata[stream] == metadata else None
 
     def on_color(self, image):
         key = stamp_ns(image)
-        if key > 0 and key in self.recent_rgb:
-            return
-        self.recent_rgb.append(key)
-        self.pending.append((image, time.monotonic()))
+        now = time.monotonic()
+        with self._lock:
+            if key > 0 and key in self.recent_rgb:
+                return
+            self.recent_rgb.append(key)
+            self.pending.append((image, now))
 
     def on_depth(self, image):
         key = stamp_ns(image)
         if key > 0:
-            self.depth_frames.append((key, image))
+            with self._lock:
+                self.depth_frames.append((key, image))
 
     def check_pose_source(self):
         endpoints = self.get_publishers_info_by_topic(self.pose_topic)
         if len(endpoints) == 1 and endpoints[0].topic_type == POSE_TYPE:
             publisher = bytes(endpoints[0].endpoint_gid)
-            self.pose_status = 'pose_missing'
+            status = 'pose_missing'
         else:
             publisher = None
-            self.pose_status = 'pose_source_conflict' if endpoints else 'pose_source_missing'
-        if publisher != self.publisher:
-            self.poses.clear()
-            self.publisher = publisher
+            status = 'pose_source_conflict' if endpoints else 'pose_source_missing'
+        with self._lock:
+            self.pose_status = status
+            if publisher != self.publisher:
+                self.poses.clear()
+                self.publisher = publisher
 
     def on_pose(self, message):
-        if self.publisher is None or message.header.frame_id not in ('', self.calibration['base_frame']):
-            return
+        with self._lock:
+            if self.publisher is None or message.header.frame_id not in ('', self.calibration['base_frame']):
+                return
         key = stamp_ns(message)
         if key <= 0:
             return
         try:
-            self.poses[key] = transform_matrix(message.pose.position, message.pose.orientation)
+            mat = transform_matrix(message.pose.position, message.pose.orientation)
         except ValueError:
-            self.poses.pop(key, None)
+            with self._lock:
+                self.poses.pop(key, None)
             return
-        while len(self.poses) > 600:
-            self.poses.pop(min(self.poses))
+        with self._lock:
+            self.poses[key] = mat
+            while len(self.poses) > 1000:
+                self.poses.popitem(last=False)
 
-    def pose_at(self, stamp):
+    def _pose_at_locked(self, stamp):
         keys = sorted(self.poses)
         index = bisect_left(keys, stamp)
         if index < len(keys) and keys[index] == stamp:
@@ -192,23 +211,38 @@ class Observer(Node):
         return transform, gap_ms
 
     def next_frame(self):
-        if not self.pending:
-            return None
-        image, received = self.pending[0]
-        stamp = stamp_ns(image)
-        tolerance = self.cfg['max_rgb_depth_skew_ms'] * 1e6
-        depth_item = min((item for item in self.depth_frames if item[0] not in self.used_depth),
-                         key=lambda item: abs(item[0] - stamp), default=None)
-        if depth_item is not None and abs(depth_item[0] - stamp) > tolerance:
-            depth_item = None
-        base_from_feedback, gap = self.pose_at(stamp)
-        have_pair = depth_item is not None and any(t >= stamp for t, _ in self.depth_frames)
-        inputs_ready = have_pair and base_from_feedback is not None and all(self.models.get(n) for n in ('color', 'depth'))
-        if not inputs_ready and (time.monotonic() - received) * 1000 < self.cfg['input_wait_ms']:
-            return None
-        self.pending.popleft()
-        if depth_item is not None:
-            self.used_depth.append(depth_item[0])
+        with self._lock:
+            pending_streams = self._pending_streams[:]
+            self._pending_streams.clear()
+        for stream, metadata in pending_streams:
+            self.report.set_camera_stream(stream, metadata)
+
+        recording = self.report.started_at is not None
+        with self._lock:
+            if not self.pending:
+                return None
+            # During live preview, keep only the newest few frames so 1280x720 processing never falls behind.
+            if not recording:
+                while len(self.pending) > 2:
+                    self.pending.popleft()
+            image, received = self.pending[0]
+            stamp = stamp_ns(image)
+            tolerance = self.cfg['max_rgb_depth_skew_ms'] * 1e6
+            depth_item = min((item for item in self.depth_frames if item[0] not in self.used_depth),
+                             key=lambda item: abs(item[0] - stamp), default=None)
+            if depth_item is not None and abs(depth_item[0] - stamp) > tolerance:
+                depth_item = None
+            base_from_feedback, gap = self._pose_at_locked(stamp)
+            have_pair = depth_item is not None and any(t >= stamp for t, _ in self.depth_frames)
+            closed_pose_gap = base_from_feedback is None and gap is not None
+            inputs_ready = have_pair and base_from_feedback is not None and all(self.models.get(n) for n in ('color', 'depth'))
+            if not closed_pose_gap and not inputs_ready and (time.monotonic() - received) * 1000 < self.cfg['input_wait_ms']:
+                return None
+            self.pending.popleft()
+            if depth_item is not None:
+                self.used_depth.append(depth_item[0])
+            models_snapshot = dict(self.models)
+            pose_status = self.pose_status
         depth = depth_item[1] if depth_item else None
         self.last_rgb = image
         self.raw_pair = (image, depth, base_from_feedback)
@@ -217,7 +251,7 @@ class Observer(Node):
         if group != self.history_group:
             self.history.frames.clear()
             self.history_group = group
-        frame = self.measure(image, depth, base_from_feedback, gap)
+        frame = self.measure(image, depth, base_from_feedback, gap, models_snapshot, pose_status)
         estimate = frame.estimates['depth']
         self.depth_status_counts[estimate.status] += 1
         if estimate.metrics.get('depth_source_frames', 1) > 1:
@@ -226,9 +260,13 @@ class Observer(Node):
             self.history.frames.clear()
         return frame, received
 
-    def measure(self, rgb, depth, base_from_feedback, gap):
+    def measure(self, rgb, depth, base_from_feedback, gap, models=None, pose_status=None):
+        models = self.models if models is None else models
+        pose_status = self.pose_status if pose_status is None else pose_status
         frame = Frame(stamp_ns(rgb), stamp_ns(depth) if depth is not None else None, {}, pose_gap_ms=gap)
-        color = self.models.get('color')
+        color = models.get('color')
+        frame.pose_valid = base_from_feedback is not None
+        frame.feedback_pose = base_from_feedback
         status = 'ok'
         if frame.rgb_stamp_ns <= 0:
             status = 'rgb_stamp_invalid'
@@ -250,25 +288,28 @@ class Observer(Node):
             pnp = pnp_estimate(cv2, frame.pixels, color, self.marker_points, self.cfg['pnp_max_reprojection_px'])
         except cv2.error:
             pnp = Estimate('pnp_no_solution')
-        depth_result = self.measure_depth(depth, color, frame.pixels, frame.rgb_stamp_ns, base_from_feedback)
+        depth_result = self.measure_depth(depth, color, frame.pixels, frame.rgb_stamp_ns, base_from_feedback, models)
         frame.estimates = dict(depth=depth_result, pnp=pnp)
         base_from_camera = (base_from_feedback @ self.calibration['end_T_camera']
                             if base_from_feedback is not None else None)
+        if base_from_camera is not None:
+            frame.camera_reference_mm = transform_points(np.linalg.inv(base_from_camera),
+                                                          self.report.reference_mm*.001)*1000
         for estimate in frame.estimates.values():
             if estimate.points_m is None:
                 continue
             estimate.camera_points_m = estimate.points_m.copy()
             if base_from_camera is None:
-                estimate.status = 'pose_gap' if gap is not None else self.pose_status
+                estimate.status = 'pose_gap' if gap is not None else pose_status
                 estimate.points_m = None
                 continue
             estimate.points_m = transform_points(base_from_camera, estimate.points_m)
         return frame
 
-    def measure_depth(self, depth, color, pixels, stamp, pose):
+    def measure_depth(self, depth, color, pixels, stamp, pose, models=None):
         if depth is None:
             return Estimate('depth_missing')
-        model = self.models.get('depth')
+        model = (self.models if models is None else models).get('depth')
         if model is None or not model.matches(depth):
             return Estimate('depth_info')
         settings = self.cfg['depth']

@@ -60,6 +60,7 @@ class JointFeedback:
             first, values = decoded
             self.degrees[first:first + 2] = values
             self.received_at[first:first + 2] = [received_at, received_at]
+            return decoded
         speed = decode_speed(frame)
         if speed is not None:
             index, value = speed
@@ -150,7 +151,7 @@ class MonitorDisplay:
 
 def monitor(channel, *, hz=10.0, stale_after=0.5, seconds=None,
             socket_factory=None, clock=None, output=None, record_dir=None,
-            points=True, frame="base_link", tcp="tcp_link", snapshot_dir=None, fk_source="local"):
+            points=True, frame="base_link", tcp="tcp_link", snapshot_dir=None, fk_source="local", tcp_profile=None, follow_gamepad=False):
     """Loop over received frames; injectable transport/clock support offline tests."""
     interactive_points = points and socket_factory is None and clock is None and output is None
     panel = None
@@ -168,7 +169,8 @@ def monitor(channel, *, hz=10.0, stale_after=0.5, seconds=None,
         transport.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER, filters)
         if interactive_points:
             from scripts.tools.monitoring.point_panel import PointPanel
-            panel = PointPanel(ROOT, frame, tcp, snapshot_dir, fk_source)
+            panel = PointPanel(ROOT, frame, tcp, snapshot_dir, fk_source, tcp_profile,
+                               channel if follow_gamepad else None)
         transport.bind((channel,))
         if record_dir is not None:
             from scripts.tools.monitoring.joint_range_recorder import JointRangeRecorder
@@ -200,10 +202,11 @@ def monitor(channel, *, hz=10.0, stale_after=0.5, seconds=None,
             except socket.timeout:
                 continue
             received_at = clock.monotonic()
-            feedback.update(frame, received_at)
-            if recorder is not None:
-                decoded = decode_positions(frame)
-                if decoded is not None:
+            decoded = feedback.update(frame, received_at)
+            if decoded is not None:
+                if panel is not None:
+                    panel.observe(feedback, received_at, stale_after)
+                if recorder is not None:
                     recorder.update(*decoded, received_at, frame.hex())
     except KeyboardInterrupt:
         status = "interrupted"
@@ -244,6 +247,9 @@ def main(argv=None):
     parser.add_argument("--fk-source", choices=("local", "moveit"), default="local",
                         help="Local FK (default) or the running MoveIt model via /compute_fk")
     parser.add_argument("--frame", default="base_link", help="FK reference frame")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--tcp-profile", help="手柄 TCP 档案名或 flange")
+    profiles.add_argument("--follow-gamepad", action="store_true", help="跟随同域实机手柄当前 TCP")
     parser.add_argument("--tcp", default="tcp_link", help="FK end-effector link")
     parser.add_argument("--snapshot-dir", type=Path, help="Point snapshot output root (default: outputs/points)")
     args = parser.parse_args(argv)
@@ -254,6 +260,12 @@ def main(argv=None):
         if args.can is not None and args.can != channel:
             parser.error("--can differs from baseline.json; edit the shared configuration instead")
         options = {} if args.record_dir is None else {"record_dir": args.record_dir}
+        if args.tcp_profile is not None and not args.tcp_profile.strip():
+            parser.error("--tcp-profile 不能为空")
+        if args.tcp_profile is not None or args.follow_gamepad:
+            if args.no_points or args.fk_source != "local" or args.tcp != "tcp_link":
+                parser.error("TCP 档案需要启用点位与本地 FK，使用 tcp_link")
+            options.update(tcp_profile=args.tcp_profile, follow_gamepad=args.follow_gamepad)
         if args.no_points: options["points"] = False
         if args.fk_source != "local": options["fk_source"] = args.fk_source
         if args.frame != "base_link": options["frame"] = args.frame
@@ -262,6 +274,9 @@ def main(argv=None):
         monitor(channel, hz=args.hz, stale_after=args.stale_after, seconds=args.seconds, **options)
     except KeyboardInterrupt:
         print("\nStopped reading. No control commands were sent.")
+    except ImportError as error:
+        print(f"缺少监控依赖 {error}。跟随手柄模式需要通过 run.sh 启动并移除 --python-only。", file=sys.stderr)
+        return 1
     except (OSError, ValueError) as error:
         print(f"Cannot read joint feedback: {error}", file=sys.stderr)
         print("Check that the configured CAN interface exists, is UP, and is accessible.", file=sys.stderr)

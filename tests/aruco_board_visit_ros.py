@@ -10,6 +10,8 @@ import sys
 import time
 
 import rclpy
+from rclpy.action import ActionClient
+from control_msgs.action import FollowJointTrajectory
 from std_srvs.srv import Trigger
 import yaml
 
@@ -20,6 +22,7 @@ OUTPUTS = ROOT/'outputs/tasks/aruco_board_visit'
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--velocity-servo', action='store_true')
     parser.add_argument('--config', type=Path, help='仿真布局配置')
     parser.add_argument('--initial-ids', type=int, nargs='*', help='期望在第一段开始前入队的板号')
     args = parser.parse_args()
@@ -27,11 +30,14 @@ def main():
     rclpy.init()
     node = rclpy.create_node('aruco_board_visit_smoke')
     client = node.create_client(Trigger, '/piper_servo/start')
+    controller = ActionClient(node, FollowJointTrajectory, '/piper_servo/arm_controller/follow_joint_trajectory')
     if client.service_is_ready():
         raise RuntimeError('测试 ROS Domain 中已有运动任务')
     domain = os.environ.get('ROS_DOMAIN_ID', '0')
     previous_runs = set(OUTPUTS.glob(f'*_sim_d{domain}_*'))
     command = [sys.executable, str(ENTRY), '--mode', 'sim', '--no-rviz']
+    if args.velocity_servo:
+        command.append('--velocity-servo')
     if args.config:
         command.extend(['--config', str(args.config.resolve())])
     process = subprocess.Popen(command, cwd=ROOT)
@@ -40,7 +46,7 @@ def main():
         response = None
         finish_by = time.monotonic()+40.
         while not started and time.monotonic() < finish_by and process.poll() is None:
-            if not client.service_is_ready():
+            if not client.service_is_ready() or not controller.server_is_ready():
                 rclpy.spin_once(node, timeout_sec=.2)
                 continue
             call = client.call_async(Trigger.Request())
@@ -65,11 +71,10 @@ def main():
                     settings = yaml.safe_load(result_path.with_name('effective_config.yaml').read_text())
                     allowed = set(settings['ids'])
                     expected = {board['id'] for board in settings['sim_boards']} & allowed
-                    expected_status = 'complete' if expected == allowed else 'waiting'
+                    expected_status = 'complete' if expected == allowed else 'partial'
                 result = json.loads(result_path.read_text())
                 visited = {int(key) for key, value in result['boards'].items() if value['status'] == 'visited'}
-                if result['status'] in ('complete', 'stopped') or (
-                        result['status'] == 'waiting' and expected_status == 'waiting' and visited == expected):
+                if result['status'] in ('complete', 'partial', 'stopped'):
                     break
             time.sleep(.25)
         if not result or result['status'] != expected_status or visited != expected:

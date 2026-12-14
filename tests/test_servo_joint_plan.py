@@ -96,7 +96,9 @@ class JointPlanTests(unittest.TestCase):
         trajectory.points[-1].positions[0] += .004
         with self.assertRaisesRegex(ValueError, '终点'):
             self.check(trajectory)
-        goal = self.actual.copy(); goal[1] = 0.
+        # J2 zero can be inside a calibrated URDF. Exercise the actual margin.
+        goal = self.actual.copy()
+        goal[1] = self.model.lower[1] + self.config['joint_margin']/2
         trajectory = NS(joint_names=JOINTS, points=[point(0., self.actual), point(20., goal)])
         with self.assertRaisesRegex(ValueError, '限位'):
             validate_joint_plan(trajectory, self.actual, goal, self.model, self.config)

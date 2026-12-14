@@ -155,6 +155,9 @@ Panel::Panel(QWidget *parent):rviz_common::Panel(parent) {
   position_error_=new StableLabel("位置误差 — mm");position_error_->setObjectName("sectionTitle");
   orientation_error_=new StableLabel("姿态误差 — °");orientation_error_->setObjectName("sectionTitle");
   body->addWidget(position_error_);body->addWidget(orientation_error_);
+  roll_error_=new StableLabel("滚转偏差 — °");roll_error_->hide();
+  roll_error_->setToolTip("实际工具相对目标参考绕工具轴旋转的角度，允许范围 ±15°");
+  body->addWidget(roll_error_);
   position_error_->setToolTip("目标虚影 TCP 与实际 TCP 的直线距离；远目标按限速逐步跟踪");
   orientation_error_->setToolTip("目标虚影 TCP 与实际 TCP 的三维最短旋转角，不是关节角；只平移目标时，姿态误差可为 0°");
   reach_=new StableLabel("目标：未检查");reach_->setObjectName("muted");body->addWidget(reach_);
@@ -211,6 +214,7 @@ Panel::Panel(QWidget *parent):rviz_common::Panel(parent) {
       setState("连接中断 / 等待任务");
       position_error_->setText("位置误差 — mm");
       orientation_error_->setText("姿态误差 — °");
+      roll_error_->hide();
       linear_speed_base_=angular_speed_base_=-1.;
       speed_limits_->setToolTip("TCP 线速度与角速度上限，非实时速度；关节软件上限等待状态反馈");
       updateSpeedLimits(slider_->value()/100.);
@@ -279,6 +283,8 @@ void Panel::selectVisualTarget(bool aruco,int id){
 void Panel::updateControls(bool fresh){
   actions_->setCurrentIndex(point_mode_ ? 1 : 0);
   flow_hint_->setText(board_visit_ ? (preview_ ? "预览相机、TCP 和碰撞场景。" : "开始后，机械臂先到示教观察位。") :
+    paired_display_ && !visual_mode_ ? "黄色预览最新拖动目标，验证通过后才跟踪。" :
+    paired_display_ ? "黄色为当前目标，原色为同刻仿真反馈。" :
     visual_mode_ ? "点击开启跟踪，棋盘进入画面后自动跟随。" : point_mode_ ? "设置三维目标，先规划，再执行。" : "拖动三维目标，验证后点击开启跟踪。");
   const bool available=fresh && !active_ && !busy_ && !switching_mode_ && !visual_switching_;
   start_->setEnabled(available && !point_mode_ && !preview_);
@@ -291,7 +297,7 @@ void Panel::updateControls(bool fresh){
   visual_target_->setEnabled(available && visual_selectable_);
   visual_id_box_->setEnabled(available && visual_selectable_);
   reset_->setEnabled(fresh && !board_visit_);stop_->setEnabled(fresh);
-  slider_->setEnabled(!board_visit_);
+  slider_->setEnabled(!board_visit_ || (available && !preview_));
   show_->setEnabled(!board_visit_);
   home_->setEnabled(fresh && !visual_mode_ && !busy_ && !switching_mode_);
 }
@@ -324,6 +330,14 @@ void Panel::receive(const std::string &json){
   board_visit_=object["board_visit"].toBool();
   preview_=board_visit_ && object["preview"].toBool();
   visual_mode_=board_visit_ || object.contains("visual_branch");
+  paired_display_=object["mode"].toString()=="sim" && object["sim_tracking_display"].toBool();
+  if(paired_display_ && !display_result_){
+    display_result_=node_->create_subscription<msg::SimTrackingResult>("/piper_servo/sim/displayed_tracking",1,
+      [this](msg::SimTrackingResult::ConstSharedPtr frame){display_frame_=frame;});
+  }else if(!paired_display_ && display_result_){
+    display_result_.reset();
+    display_frame_.reset();
+  }
   start_->setText(board_visit_ ? "开始任务" : "开启跟踪");
   received_.restart();active_=object["active"].toBool();busy_=object["busy"].toBool();
   point_mode_=object["control_mode"].toString()=="point";plan_ready_=object["plan_ready"].toBool();
@@ -349,8 +363,9 @@ void Panel::receive(const std::string &json){
   }
   updateControls(true);
   // A constant button label avoids changing size hints when tracking starts.
+  const bool normal=object["position_normal"].toBool() && !point_mode_ && !visual_mode_ && !board_visit_;
   mode_->setText((object["mode"].toString()=="real" ? "实机 · " : "纯仿真 · ")+QString(
-    board_visit_ ? "四板模拟采摘" : visual_mode_ ? "视觉伺服" : point_mode_ ? "单点运动" : "六轴伺服"));
+    board_visit_ ? "四板模拟采摘" : visual_mode_ ? "视觉伺服" : point_mode_ ? "单点运动" : normal ? "五维伺服" : "六轴伺服"));
   execute_->setToolTip("执行已检查的单点计划；修改目标或速度后需要重新规划");
   const auto state_text=object["state"].toString();
   const auto feedback_error=object["feedback_error"].toString();
@@ -383,14 +398,44 @@ void Panel::receive(const std::string &json){
       return QString("<%1").arg(threshold,0,'f',decimals);
     return QString::number(error,'f',decimals);
   };
-  position_error_->setText(QString("位置误差 %1 mm").arg(format_error(object["position_error_mm"],.1,1)));
-  orientation_error_->setText(QString("姿态误差 %1 °").arg(format_error(object["orientation_error_deg"],.01,2)));
+  QJsonObject errors=object;
+  if(paired_display_){
+    errors=QJsonObject();
+    if((active_ || normal) && display_frame_ && display_frame_->has_target &&
+        (node_->now()-rclcpp::Time(display_frame_->header.stamp)).seconds()<.18){
+      errors["position_error_mm"]=display_frame_->position_error_mm;
+      errors["orientation_error_deg"]=display_frame_->normal_error_deg;
+      if(!display_frame_->solved && !normal)reach_->setText("黄模无可用逆解 · 请看目标环");
+    }
+  }
+  position_error_->setText(QString(paired_display_ ? "同帧位置误差 %1 mm" : "位置误差 %1 mm")
+    .arg(format_error(errors["position_error_mm"],paired_display_ ? .01 : .1,paired_display_ ? 2 : 1)));
+  position_error_->setToolTip(paired_display_ && normal ?
+    "最新目标球与本帧反馈 TCP 的距离。黄模仅预览，运动仍需独立验证。" : paired_display_ ?
+    "仿真板工作点与同刻反馈 TCP 的距离。黄模无可用逆解时仍按目标环计算。"
+    : "目标虚影 TCP 与实际 TCP 的直线距离");
+  roll_error_->setVisible(normal);
+  if(normal){
+    const auto roll=object["roll_error_deg"];
+    roll_error_->setText(roll.isDouble() ? QString("滚转偏差 %1° / ±15°").arg(roll.toDouble(),0,'f',2) : QString("滚转偏差 — °"));
+    roll_error_->setStyleSheet(roll.isDouble() && std::abs(roll.toDouble())>15. ? "color:#bd3030" : "");
+  }
+  orientation_error_->setToolTip(paired_display_ && normal ? "最新目标与本帧反馈 TCP 的 +Z 夹角" :
+    paired_display_ ? "仿真板法向与同刻反馈 TCP +Z 的夹角" :
+    normal ? "目标与实际 TCP 的 +Z 夹角，黄色模型为含参考滚转的逆解预览" : "目标与实际 TCP 的三维最短旋转角");
+  orientation_error_->setText(QString(paired_display_ ? "同帧法向误差 %1 °" : normal ? "法向误差 %1 °" : "姿态误差 %1 °")
+    .arg(format_error(errors["orientation_error_deg"],.01,2)));
   const auto level=object["singularity_level"].toString();
   posture_->setVisible(level!="disabled");
   posture_->setText(level=="halt" ? "姿态：奇异区域" : level=="warning" ? "姿态：接近奇异" : level=="normal" ? "姿态：正常" : "姿态：等待反馈");
   posture_->setStyleSheet(level=="halt" ? "color:#bd3030" : level=="warning" ? "color:#b47800" : "");
   posture_->setToolTip(object["singularity_condition"].isDouble() ? QString("雅可比条件数 %1").arg(object["singularity_condition"].toDouble(),0,'f',1) : "雅可比条件数不可用或趋于无穷");
   const auto status_scale=object["speed_scale"];
+  {
+    const QSignalBlocker blocker(slider_);
+    slider_->setMaximum(board_visit_ ? static_cast<int>(std::floor(object["speed_scale_limit"].toDouble(status_scale.toDouble(.2))*100.+1e-8)) : 100);
+  }
+  slider_->setToolTip(board_visit_ ? "任务停止时可调整下一轮速度，上限由 speed_scale_limit 设置" : "调整速度比例");
   const auto base_limit=[&status_scale](const QJsonValue &value){
     if(!status_scale.isDouble() || !std::isfinite(status_scale.toDouble()) || status_scale.toDouble()<=0. ||
        !value.isDouble() || !std::isfinite(value.toDouble()) || value.toDouble()<0.)return -1.;

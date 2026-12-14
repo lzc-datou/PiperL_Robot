@@ -100,9 +100,8 @@ class JointMotion:
         self.validated_identity = self.validated_trajectory = None
         # Dense polynomial checks must not compete with Guard's input, measured
         # feedback and heartbeat callbacks for the Python interpreter.
-        self.validator = validator if validator is not None else ProcessPoolExecutor(
-            max_workers=1, mp_context=multiprocessing.get_context('spawn'),
-            initializer=signal.signal, initargs=(signal.SIGINT, signal.SIG_IGN))
+        self._external_validator = validator is not None
+        self.validator = validator if validator is not None else self._make_validator()
         self.goal_handle = self.result_future = None
         self.owned_uuid = None
         # Keep actions across stop until an actual terminal result/status arrives.
@@ -189,8 +188,34 @@ class JointMotion:
         self.execution_epoch = -1
         self.settle_since, self.settle_q = 0., None
 
+    @staticmethod
+    def _make_validator():
+        return ProcessPoolExecutor(
+            max_workers=1, mp_context=multiprocessing.get_context('spawn'),
+            initializer=signal.signal, initargs=(signal.SIGINT, signal.SIG_IGN))
+
+    def _terminate_validator(self):
+        pool = getattr(self, 'validator', None)
+        if pool is None or getattr(self, '_external_validator', False):
+            return
+        for proc in list(getattr(pool, '_processes', {}).values()):
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    def _recreate_validator(self):
+        if getattr(self, '_external_validator', False):
+            return
+        self._terminate_validator()
+        self.validator = self._make_validator()
+
     def shutdown(self):
-        self.validator.shutdown(wait=False, cancel_futures=True)
+        if getattr(self, '_external_validator', False):
+            self.validator.shutdown(wait=False, cancel_futures=True)
+        else:
+            self._terminate_validator()
 
     def current(self, epoch, plan_id, *states):
         return (epoch == self.guard.epoch and plan_id == self.plan_id
@@ -248,6 +273,8 @@ class JointMotion:
             if g.real and (not g.gate.service_is_ready() or not g.hold.service_is_ready()):
                 raise ValueError('实机停止/控制服务不可用')
             self.invalidate()
+            g.stop_has_been_requested = g.stop_settled = g.stop_confirmed = False
+            g.stop_observer.reset()
             g.epoch += 1
             self.plan_id, self.purpose = uuid.uuid4().hex, request.purpose
             self.target_revision = int(request.target_revision)
@@ -310,10 +337,12 @@ class JointMotion:
             response.success, response.message = False, str(exc)
             return response
         self.invalidate()
+        g.stop_has_been_requested = g.stop_settled = g.stop_confirmed = False
+        g.stop_observer.reset()
         g.epoch += 1
         self.plan_id, self.purpose = uuid.uuid4().hex, 'visit'
         self.scale, self.auto_execute, self.replans = scale, True, 2
-        self.start_q, self.goal_q = start.copy(), goal.copy()
+        self.start_q, self.goal_q = actual.copy(), goal.copy()
         self.trajectory = deepcopy(request.trajectory)
         self.prepared_scene_id = request.scene_fingerprint
         self.plan_deadline = time.monotonic()+5.
@@ -515,11 +544,12 @@ class JointMotion:
         g = self.guard
         if not self.current(epoch, plan_id, 'joint_opening'):
             # An old service may physically have opened the gate after stop.
-            if g.state in JOINT_STATES or g.state in ('pausing', 'syncing', 'resetting', 'opening', 'running'):
+            if g.state in JOINT_STATES or g.state in ('pausing', 'syncing', 'resetting', 'prepared', 'opening', 'running'):
                 g.stop('关节控制门响应已过期，请重新启动', fault=True)
             elif g.real:
                 g.closed = False
-                g.closing = g.gate.call_async(SetBool.Request(data=False))
+                if g.gate.service_is_ready():
+                    g.closing = g.gate.call_async(SetBool.Request(data=False))
             return
         try:
             if not future.result().success:
@@ -617,6 +647,7 @@ class JointMotion:
             raise ValueError('关节路径规划超时')
         if g.state == 'joint_validating':
             if elapsed > float(g.config.get('plan_validation_timeout', 5.)):
+                self._recreate_validator()
                 raise ValueError('关节路径连续限制检查超时')
             self.validated()
         elif g.state == 'joint_ready':

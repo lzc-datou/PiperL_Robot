@@ -199,9 +199,11 @@ class GamepadStopChainTests(unittest.TestCase):
         bridge.real_hold.call_async.assert_called_once()
 
     def test_workpoint_rejects_delayed_source_on_fresh_status(self):
-        bridge = NS(status_received=time.monotonic(), status=dict(selection_ready=True,active_tcp={},
+        bridge = NS(status_received=time.monotonic(), guard_received=time.monotonic(),
+                    status=dict(state='ARMED',selection_ready=True,active_tcp={'name':'test'},
                     feedback=dict(age_s=.01, source_stamp=time.time()-1,xyz_m=[0.,0.,0.])))
-        window = NS(bridge=bridge,_fresh_feedback=GamepadWindow._fresh_feedback,_input_released=lambda neutral: True)
+        window = NS(bridge=bridge, close_requested_at=None, selection_request_pending=False,
+                    _fresh_feedback=GamepadWindow._fresh_feedback, _input_released=lambda neutral: True)
         with self.assertRaises(ValueError):
             GamepadWindow._capture_workpoint(window)
 
@@ -217,7 +219,7 @@ class GamepadStopChainTests(unittest.TestCase):
         state.health.return_value = q
         state.controller_hold(q)
         hold = state.output.publish.call_args.args[0].points[0]
-        self.assertEqual(hold.positions[1], 0.)
+        self.assertEqual(hold.positions[1], max(state.model.lower[1], q[1]))
         self.assertLess(q[1], 0.)
         state.commanded = FreshJoints()
         frame = JointState(name=JOINTS, position=list(hold.positions))
@@ -251,6 +253,10 @@ class GamepadStopChainTests(unittest.TestCase):
         q = np.deg2rad([0., 50., -70., 0., 0., -169.076])
         outward = np.array([0., 0., 0., 0., 0., -.1])
         stopped, scale, joint = state._limit_jog(q, outward, time.monotonic())
+        if q[5] > state.model.lower[5] + .1:
+            self.assertLess(stopped[5], 0.)  # historical boundary is now interior
+            q[5] = state.model.lower[5]
+            stopped, scale, joint = state._limit_jog(q, outward, time.monotonic())
         self.assertEqual((stopped, scale, joint), ((0.,)*6, 0., -6))
         retreat, scale, _ = state._limit_jog(q, -outward, time.monotonic())
         self.assertGreater(retreat[5], 0.)

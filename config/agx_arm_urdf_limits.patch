@@ -1,0 +1,57 @@
+diff --git a/piper_l/urdf/piper_l_description.urdf b/piper_l/urdf/piper_l_description.urdf
+index f1a7041f5881d90e09b08e092460d0e4ec2b35e1..0922719f07514b25c4ce000cb42e64382c492a38 100755
+--- a/piper_l/urdf/piper_l_description.urdf
++++ b/piper_l/urdf/piper_l_description.urdf
+@@ -52,7 +52,7 @@
+         <parent link="base_link"/>
+         <child link="link1"/>
+         <axis xyz="0 0 1"/>
+-        <limit lower="-2.6179938" upper="2.6179938" effort="100" velocity="5"/>
++        <limit lower="-2.71184023187123" upper="2.702747066468339" effort="100" velocity="5"/>
+     </joint>
+     <link name="link2">
+         <inertial>
+@@ -78,7 +78,7 @@
+         <parent link="link1"/>
+         <child link="link2"/>
+         <axis xyz="0 0 1"/>
+-        <limit lower="0" upper="3.1415926" effort="100" velocity="5"/>
++        <limit lower="-0.05351179486614614" upper="3.3933214916049352" effort="100" velocity="5"/>
+     </joint>
+     <link name="link3">
+         <inertial>
+@@ -104,7 +104,7 @@
+         <parent link="link2"/>
+         <child link="link3"/>
+         <axis xyz="0 0 1"/>
+-        <limit lower="-2.9670597" upper="0" effort="100" velocity="5"/>
++        <limit lower="-3.028076439040082" upper="0.04836307357276287" effort="100" velocity="5"/>
+     </joint>
+     <link name="link4">
+         <inertial>
+@@ -130,7 +130,7 @@
+         <parent link="link3"/>
+         <child link="link4"/>
+         <axis xyz="0 0 1"/>
+-        <limit lower="-2.2165681" upper="2.2165681" effort="100" velocity="5"/>
++        <limit lower="-2.2205649540198653" upper="2.2457151485411035" effort="100" velocity="5"/>
+     </joint>
+     <link name="link5">
+         <inertial>
+@@ -156,7 +156,7 @@
+         <parent link="link4"/>
+         <child link="link5"/>
+         <axis xyz="0 0 1"/>
+-        <limit lower="-1.5620696" upper="1.5620696" effort="100" velocity="5"/>
++        <limit lower="-1.5688066514476229" upper="1.567340574875948" effort="100" velocity="5"/>
+     </joint>
+     <link name="link6">
+         <inertial>
+@@ -182,6 +182,6 @@
+         <parent link="link5"/>
+         <child link="link6"/>
+         <axis xyz="0 0 1"/>
+-        <limit lower="-2.9670597" upper="2.9670597" effort="100" velocity="5"/>
++        <limit lower="-3.141592653589793" upper="3.141592653589793" effort="100" velocity="5"/>
+     </joint>
+ </robot>

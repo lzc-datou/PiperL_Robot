@@ -1,4 +1,5 @@
 """Pure-math Cartesian control contract; no ROS imports, nodes, or hardware."""
+from collections import deque
 from copy import deepcopy
 from dataclasses import replace
 import math
@@ -11,7 +12,7 @@ from scipy.spatial.transform import Rotation
 import yaml
 
 from scripts.task.servo_tracking.cartesian_control import (
-    ALGORITHMS, CartesianController, ExecutionFeedback, load_control_config, validate_control_config)
+    ALGORITHMS, CartesianController, DirectPBVS, ExecutionFeedback, load_control_config, validate_control_config)
 
 
 CONFIG = Path(__file__).resolve().parents[1]/'scripts/task/servo_tracking/config/control.yaml'
@@ -35,6 +36,179 @@ class CartesianControlTests(unittest.TestCase):
         config = load_control_config(CONFIG)
         config.update(algorithm=algorithm, **updates)
         return CartesianController(config)
+
+    def test_camera_transport_preserves_steady_feedforward_then_expires(self):
+        controller = self.controller(joint_command_mode='mit_tracking', joint_jerk_limit=45., feedforward_hold_time=.06)
+        velocity = np.array([0., .08, 0.])
+        # Each exposure arrives 65 ms later. Control executes another 25 ms later.
+        for frame in range(15):
+            stamp = 1. + frame/30
+            target = pose(velocity*(stamp-1.))
+            actual = pose(velocity*(stamp-1.+.09))
+            controller.update(target, actual, stamp+.09, stamp, .5, received_time=stamp+.065)
+        np.testing.assert_allclose(controller.tracking_feedforward[:3], velocity, atol=1e-6)
+        predicted = target[:3]+velocity*(.09+controller.config['target_lead_s'])
+        np.testing.assert_allclose(controller.tracking_goal[:3], predicted, atol=1e-6)
+        # Reusing the same approval cannot renew a frame, even if IK ran late.
+        controller.update(target, actual, stamp+.161, stamp, .5, received_time=stamp+.065)
+        np.testing.assert_array_equal(controller.tracking_feedforward, np.zeros(6))
+
+    def test_measured_workpoint_velocity_replaces_coalesced_target_derivative(self):
+        controller = self.controller(joint_command_mode='mit_tracking', joint_jerk_limit=45.)
+        velocity = np.array([0., .04, 0.])
+        for frame in range(10):
+            stamp = 1. + frame/30.
+            # IK may approve stair steps even when the camera sees steady motion.
+            target = pose((0., .004*(frame//3), 0.))
+            controller.update(target, target, stamp+.05, stamp, .5,
+                              received_time=stamp+.045, measured_target_velocity=velocity)
+            np.testing.assert_allclose(controller.tracking_feedforward[:3], velocity)
+        controller.update(target, target, stamp+.06, stamp, .5, feedforward_active=False,
+                          received_time=stamp+.045, measured_target_velocity=velocity)
+        np.testing.assert_array_equal(controller.tracking_feedforward, np.zeros(6))
+
+    def test_mit_predicts_position_at_control_and_velocity_at_execution(self):
+        controller = self.controller(joint_command_mode='mit_tracking', joint_jerk_limit=45.,
+                                     tracking_response_s=.045, target_lead_s=0.)
+        for t in (0., .03, .07, .10):
+            target = pose((0., .04*t+.1*t*t, 0.))
+            controller.update(target, pose(), t+.02, t, .5)
+        self.assertAlmostEqual(controller.tracking_goal[1], .04*.12+.1*.12**2)
+        self.assertAlmostEqual(controller.tracking_feedforward[1], .04+.2*(.12+.045))
+        controller.update(target, pose(), .13, .10, .5, feedforward_active=False)
+        np.testing.assert_array_equal(controller.tracking_feedforward, np.zeros(6))
+        controller.update(pose((0., .03, 0.)), pose(), .16, .15, .5)
+        np.testing.assert_array_equal(controller.tracking_feedforward, np.zeros(6))
+
+    def test_camera_acceleration_uses_distinct_position_and_velocity_horizons(self):
+        controller = self.controller(joint_command_mode='mit_tracking', joint_jerk_limit=45.,
+                                     tracking_response_s=.045, target_lead_s=0., feedforward_hold_time=.06)
+        kwargs = dict(received_time=1.04, measured_target_velocity=[0., .04, 0.],
+                      measured_target_acceleration=[0., -.1, 0.])
+        controller.update(pose(), pose(), 1.06, 1., .5, **kwargs)
+        self.assertAlmostEqual(controller.tracking_goal[1], .04*.06-.05*.06**2)
+        self.assertAlmostEqual(controller.tracking_feedforward[1], .04-.1*(.06+.045))
+        controller.update(pose(), pose(), 1.15, 1., .5, **kwargs)
+        np.testing.assert_array_equal(controller.tracking_feedforward, np.zeros(6))
+        np.testing.assert_array_equal(controller.tracking_goal, pose())
+
+    def test_camera_trim_and_pursuit_change_only_fresh_dynamic_targets(self):
+        def update(acceleration, limit, trim=0.):
+            ctrl = self.controller(joint_command_mode='mit_tracking', joint_jerk_limit=45.,
+                                   tracking_response_s=.045, target_lead_s=0., linear_acceleration=.55)
+            ctrl.update(pose((.01, 0., 0.)), pose(), 1.05, 1., .5, received_time=1.04,
+                        measured_target_velocity=[0., .04, 0.], measured_target_acceleration=[0., acceleration, 0.],
+                        prediction_trim_s=trim, limit_pursuit=limit)
+            return ctrl
+        gentle, normal = update(.05, True), update(.05, False)
+        np.testing.assert_allclose(gentle.desired_twist, normal.desired_twist)
+        limited, full = update(.25, True), update(.25, False)
+        np.testing.assert_allclose(limited.tracking_feedforward, full.tracking_feedforward)
+        self.assertLess(limited.desired_twist[0], full.desired_twist[0])
+        self.assertAlmostEqual(update(0., True, .01).tracking_goal[1], .06*.04)
+        for invalid in (-.016, .016, float('nan')):
+            with self.assertRaises(ValueError):
+                update(0., True, invalid)
+
+    def test_camera_prediction_cannot_exceed_its_feedforward_limit(self):
+        controller = self.controller(joint_command_mode='mit_tracking', joint_jerk_limit=45.,
+                                     tracking_response_s=.045, target_lead_s=0.)
+        controller.update(pose(), pose(), 1.05, 1., .5, received_time=1.04,
+                          measured_target_velocity=[0., .119, 0.], measured_target_acceleration=[0., .2, 0.],
+                          measured_target_speed_limit=.12)
+        self.assertAlmostEqual(controller.tracking_feedforward[1], .12)
+        self.assertAlmostEqual(controller.tracking_goal[1], .05*.12)
+
+    def test_marker_detects_braking_despite_shared_timestamp_jitter(self):
+        controller = self.controller(joint_command_mode='mit_tracking', joint_jerk_limit=45.,
+                                     tracking_response_s=.039, target_lead_s=0.)
+        # The final interval includes both a real slowdown and a shared
+        # timestamp error of 60 microseconds in the preceding sample.
+        for i in range(8):
+            t = i/30.
+            displacement = .07*t - (.000013 if i == 7 else 0.)
+            stamp = t-(.00006 if i == 6 else 0.)
+            controller.update(pose((0., displacement, 0.)), pose(), stamp+.015, stamp, .5)
+        self.assertLess(controller.tracking_feedforward[1], .065)
+        self.assertGreater(controller.tracking_feedforward[1], 0.)
+
+    def test_first_marker_ramp_needs_stationary_feedback_and_valid_press(self):
+        for press, displacement, expected in [(None, .000017, False), (1., .000017, True), (1., .01, False)]:
+            c = self.controller(joint_command_mode='mit_tracking', joint_jerk_limit=45.,
+                                tracking_response_s=.039, target_lead_s=0.)
+            c.pressed_at = press
+            c.update(pose(), pose(), 1.01, 1., .5, actual_time=1.)
+            target = pose((0., displacement, 0.))
+            c.update(target, pose(), 1.05, 1.034, .5, actual_time=1.04)
+            self.assertEqual(bool(c.tracking_feedforward[1]), expected)
+            self.assertLessEqual(c.tracking_feedforward[1], .012)
+            c.update(target, pose(), 1.099, 1.034, .5, actual_time=1.09)
+            np.testing.assert_array_equal(c.tracking_feedforward, np.zeros(6))
+
+    def test_mit_prediction_rejects_isolated_steps_and_stale_motion(self):
+        controller = self.controller(joint_command_mode='mit_tracking', joint_jerk_limit=45.,
+                                     tracking_response_s=.045)
+        for i, y in enumerate((0., .02, .02, .021, .022)):
+            t = i*.03
+            target = pose((0., y, 0.))
+            controller.update(target, pose(), t, t, .5)
+            if i < 4:
+                np.testing.assert_array_equal(controller.tracking_feedforward, np.zeros(6))
+        self.assertGreater(controller.tracking_feedforward[1], 0.)
+        for age in (.05, .101):
+            controller.update(target, pose(), t+age, t, .5)
+        np.testing.assert_array_equal(controller.tracking_feedforward, np.zeros(6))
+        np.testing.assert_array_equal(controller.tracking_goal, target)
+
+    def test_mit_feedback_age_corrects_position_without_moving_braking_goal(self):
+        controller = self.controller(joint_command_mode='mit_tracking', joint_jerk_limit=45.,
+                                     tracking_response_s=.04, relative_velocity_gain=.08,
+                                     measured_velocity_filter_time_constant=0., position_tolerance=0.)
+        speed = np.array([0., .06, 0.])
+        for i in range(8):
+            t = 1.+.03*i
+            target = pose(t*speed)
+            actual = pose((t-.01)*speed)
+            command = controller.update(target, actual, t, t, .5, actual_time=t-.01, feedback_age_s=.01)
+        np.testing.assert_allclose(command[:3], speed, atol=1e-9)
+        np.testing.assert_allclose(controller.tracking_goal, target)
+
+    def test_legacy_snapshot_preserves_disabled_mode_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'control.yaml'
+            old = dict(position_mpc=False, paper_pose_ik=False, mpc_steps=24,
+                       mpc_response_s=.035, attitude_backstepping=True)
+            path.write_text(yaml.safe_dump(old))
+            loaded = load_control_config(path)
+            self.assertTrue(loaded['attitude_backstepping'])
+            self.assertEqual(loaded['attitude_response_s'], .035)
+            self.assertNotIn('position_mpc', loaded)
+            path.write_text(yaml.safe_dump(dict(old, position_mpc=True)))
+            with self.assertRaisesRegex(ValueError, 'position_mpc'):
+                load_control_config(path)
+
+    def test_pbvs_delayed_tcp_brakes_before_crossing_fixed_goal(self):
+        config = load_control_config(CONFIG)
+        config.update(linear_acceleration=.45, angular_acceleration=.7)
+        target = pose((0., -.15, 0.))
+
+        def approach(horizon):
+            controller = DirectPBVS(config, linear_braking_delay_s=horizon)
+            delayed = deque([0.] * 16)
+            position = 0.
+            overshoot = 0.
+            for tick in range(400):
+                now = 1. + tick * .01
+                position += delayed.popleft() * .01
+                command = controller.update(target, pose((0., position, 0.)), now, now,
+                                            .5, actual_time=now)
+                delayed.append(command[1])
+                overshoot = max(overshoot, target[1] - position)
+            self.assertLess(abs(position - target[1]), config['position_tolerance'])
+            return overshoot
+
+        self.assertGreater(approach(0.), .008)
+        self.assertLess(approach(.16), .001)
 
     def test_p_baseline_units_base_axes_and_shortest_orientation(self):
         controller = self.controller('p')
@@ -126,7 +300,7 @@ class CartesianControlTests(unittest.TestCase):
         self.assertGreater(integral[0], 0.)
         output = controller.update(target, actual, 1.2, 1., 1., feedforward_active=False,
                                    execution_feedback=execution_feedback(controller, 1.2))
-        self.assertGreater(output[0], .02)
+        self.assertGreater(output[0], controller.config['gains']['pi']['position_gain']*.01)
         np.testing.assert_allclose(controller._integral, integral + previous*.01)
         np.testing.assert_allclose(controller._derivative, derivative)
         np.testing.assert_array_equal(controller._previous_error, previous)
@@ -270,7 +444,7 @@ class CartesianControlTests(unittest.TestCase):
         feedback = execution_feedback(controller, 1.01, limited=(True, False))
         output = controller.update(target, actual, 1.01, 1., .5, execution_feedback=feedback)
         self.assertEqual(controller._integral[0], 0.)
-        self.assertAlmostEqual(output[0], .04)
+        self.assertAlmostEqual(output[0], controller.config['gains']['pi']['position_gain']*.02)
         self.assertEqual(controller.antiwindup_state, 'limited_freeze')
 
     def test_variable_execution_delay_matches_history_and_rejects_late_older_commands(self):

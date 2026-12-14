@@ -204,6 +204,15 @@ class ServoGuardRecoveryTests(unittest.TestCase):
                 state.on_servo(NS(code=code, message='fault'))
                 self.assertEqual(state.state, 'fault')
 
+    def test_stop_keeps_warning_only_as_diagnostic_evidence(self):
+        state = self.guard()
+        state.state, state.visual_mode, state.servo_code = 'running', True, 4
+        state.stop('Servo 4', fault=True)
+        self.assertIsNone(state.servo_code)
+        self.assertEqual(state.stop_servo_code, 4)
+        state.on_servo(NS(code=0, message='clear'))
+        self.assertEqual(state.stop_servo_code, 4)
+
     def test_resume_waits_for_gate_close_and_official_hold_acknowledgement(self):
         state = self.guard()
         state.state = 'running'

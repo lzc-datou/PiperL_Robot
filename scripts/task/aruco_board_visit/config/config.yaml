@@ -13,7 +13,6 @@ global_camera:
   aligned_depth_topic: null
   depth_scale_m: 0.001
   depth_range_m: [0.070, 2.000]
-  max_reprojection_error_px: 2.0
 # Translation (m) and fixed-axis roll, pitch, yaw (rad) in base_link.
 # Null fixes the virtual global camera just beside the wrist at the observation pose.
 sim_global_pose: null
@@ -27,13 +26,18 @@ handeye_file: null
 tcp_file: null
 servo_config: null
 observation_file: null
+tabletop_z_m: 0.0
+table_clearance_m: 0.020
 scene_file: null
 camera_topic: /handeye/handeye_d405
 camera_frame: handeye_d405_color_optical_frame
 depth_scale_m: 0.001
 depth_range_m: [0.070, 0.500]
 rgbd_slop_s: 0.012
-vision_timeout_s: 0.25
+vision_timeout_s: 0.33
+vision_hold_s: 0.80
+local_angular_speed_deg_s: 60.0
+local_linear_speed_mps: 0.18
 max_feedback_gap_s: 0.05
 min_depth_points: 40
 plane_residual_m: 0.003
@@ -43,20 +47,33 @@ confirm_min_frames: 3
 confirm_max_span_s: 0.30
 confirm_position_m: 0.020
 confirm_angle_deg: 14.0
-filter_s: 0.12
 refine_position_m: 0.030
 refine_normal_deg: 14.0
 local_position_deadband_m: 0.0015
 local_angle_deadband_deg: 0.7
-local_reference_acceleration_mps2: 0.12
-local_reference_angular_acceleration_deg_s2: 90.0
+local_linear_acceleration_mps2: 0.40
+local_angular_acceleration_deg_s2: 90.0
+visual_handoff_m: null  # null uses visual servo all the way to target_distance_m
+reacquire_timeout_s: 3.0
+no_progress_s: 6.0
+printed_table_stands: false  # 70×80 竖直桌面打印支架
+board_dimensions_m: null  # width, height, thickness; centre of print coincides with face centre
+stand_templates: {}  # marker ID -> box in printed board coordinates
 target_distance_m: 0.200
 approach_distance_m: 0.270
 distance_tolerance_m: 0.005
 lateral_tolerance_m: 0.005
 angle_tolerance_deg: 5.0
+transfer_velocity_factor: 0.90
+transfer_acceleration_factor: 0.55
+stroke_scale_limit: 0.40
+stroke_velocity_factor: 0.80
+stroke_acceleration_factor: 0.45
 speed_scale: 0.20
+speed_scale_limit: null  # 缺省时沿用启动比例
 settle_s: 0.30
 observation_wait_s: 1.0
 local_timeout_s: 12.0
 view_margin_px: 14.0
+
+local_refine_normal: false  # 中心和法向均由 RGB-D 采样求得

@@ -124,13 +124,18 @@ def _run_stack(args,parser):
     # ROS 2 rejects an explicitly empty CLI argument such as gamepad_device:=.
     if args.device:
         command.append(f'gamepad_device:={args.device}')
+    # Resolve the same file for the launcher lock and the ROS launch process.
+    from scripts.task.servo_tracking.core import load_config
+    servo_config = Path(__file__).resolve().parents[2]/'task/servo_tracking/config/config.yaml'
+    port = load_config(servo_config)['can_port']
+    command.append(f'config:={servo_config}')
     with ExitStack() as lifetime:
-        for handle in _acquire(args.mode,'can0'):
+        for handle in _acquire(args.mode,port):
             lifetime.callback(handle.close)
         # Qt and ROS initialization can fail. Finish all UI setup before any
         # independent ROS processes exist, and register every cleanup at once.
         app=QtWidgets.QApplication(sys.argv[:1])
-        rclpy_module=_preflight_ros(args.mode,'can0')
+        rclpy_module=_preflight_ros(args.mode,port)
         lifetime.callback(lambda: rclpy_module.shutdown() if rclpy_module.ok() else None)
         from scripts.tools.gamepad_control.ros_bridge import init_bridge
         bridge=init_bridge()

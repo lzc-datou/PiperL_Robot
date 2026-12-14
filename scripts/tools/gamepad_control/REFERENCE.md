@@ -1,183 +1,101 @@
 # 手柄控制参考
 
-操作步骤见 [连接与仿真](README.md)或 [首次实机操作](REAL_MACHINE.md)。本页说明运行环境、控制模式、软件参数和状态。
+操作步骤见 [连接与仿真](README.md) 与 [首次实机操作](REAL_MACHINE.md)，验证进度见 [VALIDATION.md](VALIDATION.md)。
 
 ## 运行环境与控制模式
 
-| 运行环境 `--mode` | 连接范围 |
+运行环境（`--mode`）与窗口内控制模式彼此独立：
+
+| `--mode` | 说明 |
 | --- | --- |
-| `demo` | 示例界面，不连接手柄、ROS 或机械臂 |
-| `input` | 只读实体手柄，不创建运动栈 |
-| `sim` | MoveIt Servo、guard、JTC、FakeSystem；不创建 SDK/CAN 实机驱动 |
-| `real` | 官方实机驱动、Servo、guard 与手柄；不自动使能或回零 |
+| `demo` | 纯静态界面预览，不连手柄/ROS/机械臂 |
+| `input` | 只读实体手柄诊断，不启动运动栈 |
+| `sim` | FakeSystem + MoveIt Servo + Guard + JTC，不连 CAN |
+| `real` | 官方实机驱动 + Servo + Guard + 手柄（不自动使能或回零） |
 
-控制模式在同一窗口内选择，和 `--mode` 独立：
-
-| 控制模式 | 输入与含义 |
+| 窗口控制模式 | 映射 |
 | --- | --- |
-| `single_axis` 单轴控制，默认 J1 | 左摇杆向上/下请求选定关节正/负速度；其他关节请求为零 |
-| `cartesian` 笛卡尔控制 | 按所选基座轴、工具轴或工件轴请求 TCP 平移和转动，短步逆解输出关节速度 |
-| `cartesian_axis` 笛卡尔单轴，默认 X | 十字键选择 X、Y、Z、Roll、Pitch、Yaw 中的一项。左摇杆向上或向下请求所选自由度的正向或负向 TCP 速度 |
+| `single_axis`（默认 J1） | 十字键在 J1–J3 / J4–J6 选轴；左摇杆上下控制选中关节 |
+| `cartesian_axis`（默认 X） | 十字键在 X/Y/Z 与 Roll/Pitch/Yaw 选自由度；左摇杆上下点动 |
+| `cartesian` | 左摇杆前后/左右=`vx`/`-vy`，右摇杆上下/左右=`vz`/`-wz`，方向键上下/左右=`±wy`/`±wx` |
 
-两个单轴页面各有两行三列卡片。关节页上排为 J1–J3、下排为 J4–J6，笛卡尔单轴页上排为 X/Y/Z、下排为 Roll/Pitch/Yaw。释放 LB/B/Y、摇杆回中且停稳后，手柄十字键左右选择同行相邻卡片，上下选择同列相邻卡片。每次按一个方向，松开后可再选。长按只移动一格，斜按或越过边缘时保留原选择。两个选轴页分别记住自己的选中卡片。
-
-“笛卡尔控制”模式下，左摇杆前推为 `vx>0`，右推为 `vy<0`。右摇杆上推为 `vz>0`，右推为 `wz<0`。方向键上/下为 `wy` 正/负，左/右为 `wx` 正/负。“笛卡尔单轴”模式下，六个卡片依次对应 `vx, vy, vz, wx, wy, wz`，只有选中的分量接收速度指令。需用当前实体设备核对轴符号。
-
-TCP 决定受控点，点动参考轴独立决定方向。基座轴默认启用。工具轴将线速度和角速度同时按当前工具姿态换算到基座。记工具姿态为 $R$，则绕基座轴转动的目标姿态为 $\Delta R_B R$，绕工具轴为 $R\Delta R_T$。工件轴按三点标定的固定旋转矩阵变换线速度与角速度。纯旋转请求沿所选轴的角速度和零 TCP 线速度。位置用 m、姿态运算用 rad，主面板显示相对基座的 mm、°。单轴绕转时，多个绝对欧拉角读数可能同时变化。
-
-## 主界面读数与按钮
-
-| 显示项 | 含义 |
-| --- | --- |
-| 单轴模式 J1–J6 角度 | 六轴当前反馈角度，单位为度，保留三位小数；关节选择只决定左摇杆控制哪一轴，无实测速率列 |
-| 笛卡尔模式 X/Y/Z | `base_link` 下当前选用 TCP 的位置，显示单位为 mm，保留一位小数。反馈和解算使用 m |
-| 笛卡尔模式 Roll/Pitch/Yaw | TCP 相对 `base_link` 的当前绝对姿态，单位为度，保留一位小数；不是累计点动量或目标角度 |
-| 速度百分比 | 三种点动与示教点回位共用底栏比例。回零与标定点回位为 10% |
-| 状态 | 固定底栏第一行显示控制阶段，第二行显示回中条件、错误或恢复操作。点击状态可阅读完整原因 |
-| 输入诊断 | 页头右侧展开后查看“字段 / 当前值”，包括轴值、LB/B/Y、设备身份和控制链诊断。固定行按需更新，最高 5 Hz，保留滚动位置与选中行。`input` 模式默认展开 |
-
-读取不到有效反馈时，未知读数不表示零角或零位置，过期 TCP 数值也不是正常反馈。示例窗口的数字只用于布局预览。
-
-| 按钮或按键 | 会话含义 |
-| --- | --- |
-| 开始控制 | 请求建立会话，仍需输入中立与新的 LB 按下 |
-| 结束控制 | 撤销本次会话与运动许可 |
-| 恢复控制 | 故障或 B 锁定后的明确恢复请求，不继续旧运动 |
-| 停止 · B 或实体 B | 停止并锁定 |
-| LB | 持续运动许可，松开撤销 |
-| Y + LB | 持续保持的规划回零请求，确认、规划和运动阶段均不能松开 |
-
-静态按键约定和故障处理集中在本文与 [操作指南](README.md)。窗口初始最大为 1280 × 820，并适配屏幕可用区域；左侧为角度选轴卡片或只读末端位姿，右侧为当前模式的手柄映射。底栏为速度和会话操作。控制窗口的“输入诊断”默认折叠，`input` 模式默认展开。“停止 · B”固定在窗口底部；它是本程序的软件停止，不替代物理急停。
-
-## 模式切换与许可
-
-模式切换、单轴选轴和恢复要求 LB/B/Y 释放、摇杆中立且机械臂停稳。切换清空输入、滤波和旧运动历史；重新观察中立、重新按下 LB 后才允许运动。B 锁定、反馈异常或断线不能靠切模式解除。
-
-开始/恢复只建立会话。LB 提供持续许可，松开 LB 停止；B 停止并锁定，恢复需要明确点击。重连、旧服务完成、状态变绿都不自动恢复旧运动。
+**参考轴与 TCP**：TCP 定义受控点（[tcp_profiles.yaml](config/tcp_profiles.yaml)）；参考轴独立决定平移和旋转方向——基座轴（$\Delta R_B R$）、工具轴（$R\Delta R_T$）、三点标定工件轴（[workframes.yaml](config/workframes.yaml)）。主面板始终显示相对 `base_link` 的位置（mm）和绝对姿态 RPY（°）。
 
 ## 手柄回零
 
-从停稳、输入中立的状态按住实体 Y + LB 满 1 秒，进入规划回零。确认、规划和运动期间持续保持两键，所有摇杆和方向键保持回中。松开任一键或偏转输入会取消；B、连接、反馈、guard 或界面心跳异常会停止锁定。取消、完成或故障后，旧规划均不续跑。
+停稳且输入中立时持续按住 `Y + LB` 满 1 秒进入规划回零，全过程经历 `HOME_ARMING` → `HOME_PLANNING`（MoveIt 碰撞检查）→ `HOMING`（固定 10% 速度），松开任一键或偏转输入立即取消，按 `B` 或心跳/反馈异常立即锁定。
 
-| 后端状态 | 界面与许可 |
-| --- | --- |
-| `HOME_ARMING` | 显示 `home_hold_progress`，从 0% 到 100%，持续按住 Y + LB 确认 1 秒 |
-| `HOME_PLANNING` | MoveIt 规划并检查碰撞，仍需保持 Y + LB |
-| `HOMING` | 沿已批准的关节轨迹回零或回到选中点 |
-
-关节靠近点动软边界时可以发起回零。Guard 在独立计算进程中检查 MoveIt 路径的连续位置、速度和加速度，在主进程持续处理关节反馈、手柄输入、停止请求和心跳。开始执行前再次核对当前许可、关节起点和控制门。关节运动故障日志记录出错阶段与最近反馈、输入和后端心跳的时间间隔。
-
-回零使用独立的速度比例。回零不写零点、不校准、不自动使能，也不将当前姿态标为零；规划失败或碰撞拒绝时停止，没有直接 SDK/CAN 运动的自动回退。结束控制、红色停止、关闭窗口和 Ctrl+C 同样撤销本次回零，需等待停稳确认后重新操作。
-
-`GamepadInput.home` 表示映射后的 Y 输入。USB 默认配置中 LB、B、Y 分别读取 `BTN_TL`、`BTN_EAST`、`BTN_WEST`。蓝牙 `045e:02e0`、版本 `0903` 且按键位连续的布局中，这三键分别读取 `BTN_WEST`、`BTN_EAST`、`BTN_NORTH`。输入端按总线、设备标识、版本及实际支持的按键选择配置。换连接方式后，先在 `input` 窗口逐个核对实体 LB、B、Y。
+- 映射：`GamepadInput.home` 对应实体 `Y`（USB 默认 `LB/B/Y = BTN_TL / BTN_EAST / BTN_WEST`；蓝牙 `045e:02e0` 为 `BTN_WEST / BTN_EAST / BTN_NORTH`），换连接方式后须先在 `--mode input` 核对。
+- 复用 `/piper_servo/guard/plan_joint_target`（`purpose=home`），附带 `guard_epoch` 防止停止后迟到请求被执行。
 
 ## 速度与响应
 
-[config/config.yaml](config/config.yaml) 保存软件限速与响应参数，[设备 profile](config/flydigi_direwolf2.yaml) 保存 evdev 映射。修改后重启，不在活动会话中更改映射。
+配置文件：[config/config.yaml](config/config.yaml)（限速与响应）、[config/flydigi_direwolf2.yaml](config/flydigi_direwolf2.yaml)（evdev 映射）。修改后重启生效。
 
 | 项目 | 软件上限 | 默认 20% |
 | --- | ---: | ---: |
-| 单轴关节速度 | 1.50 rad/s，约 85.9°/s | 0.30 rad/s，约 17.2°/s |
-| 笛卡尔平移向量 | 0.30 m/s | 60 mm/s |
-| 笛卡尔摇杆角速度（单轴用左摇杆，组合控制用右摇杆） | 1.50 rad/s，约 85.9°/s | 0.30 rad/s，约 17.2°/s |
-| “笛卡尔控制”的方向键旋转 | 1.50 rad/s，约 85.9°/s | 0.30 rad/s，约 17.2°/s |
-| 关节加速度 | 1.50 rad/s² | 下游独立约束 |
+| 单轴关节速度 | `1.50 rad/s`（85.9°/s） | `0.30 rad/s`（17.2°/s） |
+| 笛卡尔平移速度 | `0.30 m/s` | `60 mm/s` |
+| 笛卡尔角速度（摇杆/方向键） | `1.50 rad/s`（85.9°/s） | `0.30 rad/s`（17.2°/s） |
+| 关节加速度 | `1.50 rad/s²` | 下游独立约束 |
 
-三种控制模式共用 5% 至 100% 的点动比例，默认 20%。松开 LB/B/Y 后可调节比例。单轴关节上限参考多点任务默认规划速度，TCP 上限参考现有 Servo。关节点动倍率作用于选中关节的速度请求。笛卡尔倍率作用于 TCP 线速度和角速度，求解器可使用各关节完整的软件速度范围。组合 TCP 输入分别按平移与旋转向量的范数限制。
-
-摇杆先做死区和连续曲线映射，再使用 **40 ms 时间常数**的输入低通。下游 Servo 继续应用关节加速度平滑。停止、故障、模式切换或选轴时清除旧滤波历史。方向回中立即清除操作意图。松开 LB 立即发出零速并撤销许可。
-
-关节边界同时考虑关节反馈和 Guard 已校验的轨迹尾点。后端以尾点速度估计排队指令的剩余制动行程，并依据软限余量限制向外的速度。六轴使用共同的速度比例，以保留笛卡尔请求的解算方向。保持 LB 可以在同一个会话中反向退回。真实超限仍触发 Guard 停止，日志可区分 Servo 轨迹目标、控制器插值指令和实测反馈。
-
-随附配置的固定点动余量为 0.015 rad，约 0.86°。运动时还要为当前速度和排队指令预留制动距离，开始减速的位置会随速度变化。笛卡尔方向在当前关节组合上不可达时，可以停稳后改用单轴控制向内退回。
+- 三种点动与示教点回位共用底栏速度比例（5%–100%，默认 20%）；摇杆经死区、曲线映射与 **40 ms 低通滤波**，松开 `LB` 立即清零并撤销许可。
+- **边界制动**：结合实测反馈与 Guard 已校验轨迹尾点，留出 `0.015 rad`（0.86°）软余量与动态制动距离，贴边减速但允许保持 `LB` 直接反向退回。
 
 ### 点动可达性
 
-“基座轴 Z+”给出当前 TCP 向上的速度。每个 10 ms 周期，后端在下一条点动指令预计生效的关节位置计算 TCP 雅可比，优先求出沿所选方向平移所需的关节速度，再用保持 TCP 线速度不变的关节运动跟踪姿态。接近腕部奇异位形时，阻尼抑制过大的腕部关节速度。每帧都重新计算平移方向是否可行。
+- **严格模式纯平移**：每 10 ms 按当前关节计算 TCP 雅可比，优先跟踪目标直线并在容差 `0.01 rad`（0.57°）内保持锁存姿态；遇腕部奇异自动加阻尼，方向不可达时在状态栏提示“方向受限”。
+- **自由旋转**：先保持 TCP 线速度为零，再求指定旋转方向。弱方向使用自适应阻尼，方向不符时复核精确解。无解时显示“奇异方向受限”。通过中点雅可比和带符号的路径速度约束处理直接换向。反向操作仍有制动行程。
+- **混合手势**同时缩放平移和转动，避免队列中已覆盖平移位移时继续单独转腕。纯平移和纯转动的入口仍保留手柄串扰过滤。
+- **连续点动**以原方向进度及允许的零空间速度为变量，按实测角、参考角、已发轨迹、制动距离及速度和加速度约束求解。加加速度限制优先级低于制动和主约束。不可行或计算超过一个手柄周期时降速制动。原有最终限幅和独立 Guard 继续工作。局部求解器不检查整段路径的环境碰撞。
 
-控制器检查沿目标方向的进展、横向偏移、关节速度、加速度与制动余量。纯平移开始时锁存工具朝向，利用 FK 检查短步的中点和终点。随附配置的姿态跟踪容差为 0.01 rad（约 0.57°）。剩余姿态余量会随跟踪偏差和已排队的制动行程变化。若预计会耗尽余量，控制器降低速度。界面“方向受限”可显示“方向不可达”“平移姿态容差”或关节限制。上一周期受限后，新的平移请求仍依据当前反馈和轨迹尾点求解。
+[手柄配置](config/config.yaml) 修改后重启。辅助只作用于连续纯平移。步进、人工转动和混合操作不使用姿态让位。参考轴选“工具轴”时，使用辅助起始姿态解释推杆方向。释放再按不能逐次放宽预算。切换选择或人工转动后重新建立参考。
 
-手柄连续点动走局部速度求解和 Servo 的 `JointJog` 接口。回零、示教点和标定点回位走 MoveIt 的 `plan_kinematic_path` 服务，指定 OMPL 规划管线，由规划器配置选择具体算法。这两类操作触发的检查及诊断信息不同。
+| 参数 | 默认值 | 含义 |
+| --- | --- | --- |
+| `cartesian_policy` | `strict` | 保持完整姿态。可选 `tool_axis` 保持工具 Z 方向，或 `position` 优先保持位置路径 |
+| `roll_budget_deg` | 10 | 相对参考姿态的累计滚转上限，可设 1–15° |
+| `tilt_budget_deg` | 3 | `position` 的累计倾斜上限，可设 0.5–5° |
+| `joint_jerk` | 75 | 连续笛卡尔点动的加加速度目标上限，可设 10–300 rad/s³ |
 
-### 自由旋转
+诊断中的受限轴、剩余角度、预测用时及距离以当前运动趋势外推。姿态、指令或队列改变后估计值会变化。没有可用方向时，辅助也不能保证继续前进。启动时端口锁与后端使用同一个 Servo 配置文件。界面等待 Guard 和后端新状态，普通操作同时要求关节反馈有效。超时服务的旧回复不得确认后续选择。
 
-在两个笛卡尔面板中，后端对纯旋转输入使用阻尼最小二乘速度逆解。单独旋转时请求的 TCP 线速度为零，允许的近似误差可逐渐形成针尖位移。长工具的位移更容易观察到。倍率作用于输入的 TCP 速度，关节速度、加速度、边界制动和独立 Guard 继续生效。
+## 常用命令行参数
 
-### TCP 配置
-
-两种笛卡尔模式共用当前 TCP。工具点由法兰 `link6` 到 TCP 的固定变换定义。位姿回显和速度逆解共同使用选中的变换。“工具轴”使用该变换的完整朝向，包括自定义 TCP 的旋转偏置。RViz 的 `tcp_link` 来自启动时的模型配置。
-
-每条 TCP 记录包含 `name`、`position_m`（m）和 `rpy_deg`（°）。打开位姿卡上的 TCP 菜单可选择工具点，也可进入“查看 TCP 参数…”或“新建 TCP…”。两个弹窗都以 mm 显示 XYZ。“定义工件坐标系…”位于旁边的参考轴菜单。[config/tcp_profiles.yaml](config/tcp_profiles.yaml)
-
-## 主要命令参数
-
-| 参数 | 含义 |
+| 参数 | 作用 |
 | --- | --- |
-| `--mode demo/input/sim/real` | 运行环境，控制模式由窗口选择 |
-| `--list-devices` | 列出兼容设备并退出，不启动窗口或 ROS |
-| `--device usb` / `--device bluetooth` / `--device 路径` | 按 USB 或蓝牙总线自动查找，也可指定 evdev 路径或稳定链接。按总线查找支持启动后接入 |
-| `--input-source evdev/fixture` | 实体或模拟输入。sim 默认使用 `fixture`，指定设备时使用 `evdev`；real 默认使用 `evdev` |
-| `--rviz/--no-rviz` | sim 默认显示三维窗口，real 默认关闭 |
-| `--verified-link/--verified-mapping` | 仅在当前连接方式与映射实际确认后用于 real |
-| `--trace-can-timing` | 实机诊断选项。使用 can-utils 的 candump，在本次运行目录保存三组关节反馈的原始报文与内核接收时间 `joint_feedback_can.log` |
+| `--mode demo\|input\|sim\|real` | 选择运行环境 |
+| `--list-devices` | 列出兼容 evdev 手柄并退出 |
+| `--device usb\|bluetooth\|<路径>` | 指定连接方式或设备路径（按总线查找支持热插拔） |
+| `--input-source evdev\|fixture` | 实体输入或模拟输入（`sim` 默认 `fixture`，指定 `--device` 自动切 `evdev`） |
+| `--rviz` / `--no-rviz` | 是否显示 RViz（`sim` 默认开，`real` 默认关） |
+| `--effector-type none\|d405_connector` | 选择末端模型 |
+| `--verified-link` / `--verified-mapping` | 实机模式确认项 |
+| `--trace-can-timing` | 实机诊断：用 `candump` 记录三组关节 CAN 帧时间戳 |
 
-未指定 Domain 时，项目入口使用 43；操作指南使用 64。Domain 不隔离 CAN。程序对同一 Domain 的已有专用控制栈拒绝重复启动。
+## 故障速查
 
-## 状态与排查
-
-| 情况 | 操作 |
+| 现象 | 处理 |
 | --- | --- |
-| 等待中立或 LB | 释放 LB/B/Y，所有摇杆回中，停稳后重新按 LB |
-| 回零确认、规划或运动 | 持续保持 Y + LB；释放任一键或偏转输入取消，B 停止锁定 |
-| 方向受限 | 保持 LB，直接反向或改推可行方向。提示中的关节编号和正负号说明哪个关节限制了这次动作 |
-| B、断线或异常锁定 | 处理原因，等待有效反馈确认停稳，再明确恢复 |
-| 停稳未知 | 不继续操作，现场确认机械臂与停止手段 |
-| 设备未发现/权限不足 | 分别检查数据连接与该手柄读取权限 |
-| 只见输入图，无机械臂 | 确认运行 sim，并查看本次 RViz 启动日志 |
-| 轻微抖动 | 用 [只读监控](../monitoring/README.md) 对照输入、请求与实测反馈，不能仅看动画断定来源 |
-
-恢复前等待本次停止确认。关节或 TCP 读数、停止与方向限制信息在主界面；原始输入、设备信息和诊断在页头可展开的“输入诊断”中。
-
-### 关闭、取消与重新启动
-
-结束控制、窗口红色停止、关闭窗口和启动终端的 `Ctrl+C` 都会撤销当前运动许可及本次规划回零。正常退出完成后，启动终端返回提示符。`Ctrl+Z` 只挂起进程，不是退出；挂起后在原终端用 `fg` 恢复，再正常结束。
-
-启动器拒绝同一 Domain 中的重复 `/piper_servo` 控制栈。Domain 不隔离 CAN，换 Domain 不会解决同一机械臂被多个程序控制的问题。实机发生阻尼急停后，先结束旧手柄会话与驱动，再按 [实机操作](REAL_MACHINE.md) 使用控制面板恢复并重启；不在旧控制会话中回零、重置或重复使能。
+| 等待中立 / 等待 LB | 松开 `LB/B/Y`、摇杆回中，停稳后重按 `LB` |
+| 方向受限 | 保持 `LB` 向反方向推，或切单轴把受限关节退回安全区 |
+| 机械臂模式未就绪（`teach_status`） | 仅允许 `ctrl_mode=0\|1`、`arm_status=0`、`teach_status=0\|2\|6`（退出拖动示教后固件常驻 `2` 已放行）；各枚举值见 [实机操作](REAL_MACHINE.md#拖动示教切换与-teach_status-状态说明) |
+| B / 断线 / 异常锁定 | 排除原因并确认停稳后，点 **恢复控制** |
+| 轻微抖动 | 用 [监控工具 gamepad_trace.py](../monitoring/README.md) 同域只读采样定位 |
 
 ## 文件与输出
 
-| 文件 | 职责 |
+- **主要模块**：`run.py` / `stack_supervisor.py`（启动与进程组清理）、`app.py` / `ros_bridge.py`（界面与桥接）、`input_adapter.py` / `ros_input.py`（evdev 读取）、`core.py` / `settings.py` / `motion.py` / `jog_constraints.py`（速度映射与边界限速）、`workframes.py`（工件坐标系）、[gamepad_backend.py](../../task/servo_tracking/gamepad_backend.py)（三模式后端）。
+- **ROS 服务**：切换模式/选轴走 `/piper_servo/gamepad/select_control`（[SelectGamepadControl.srv](../../task/servo_tracking/srv/SelectGamepadControl.srv)）；示教点回位走 `/piper_servo/gamepad/teach_return`。
+- **运行日志**：保存在 `outputs/gamepad_control/<时间>_<环境>_d<Domain>_<PID>/`（含 `stack.log`、`cleanup.json`、`joint_feedback_can.log`）。停机、首次受限或故障时保存事件前 2 s、后 1 s 的 `jog_event_*.json`：
+
+| `jog_event_*.json` 字段 | 含义 |
 | --- | --- |
-| `run.py`、`stack_supervisor.py` | 环境预检、窗口、后台栈与进程所有权 |
-| `app.py`、`gamepad_widget.py`、`ros_bridge.py` | 界面、手柄示意、心跳和会话请求 |
-| `input_adapter.py`、`ros_input.py` | 设备发现、evdev 读取和 ROS 输入 |
-| `core.py`、`settings.py` | 纯输入逻辑、速度映射、响应和配置 |
-| `motion.py` | 含制动距离的关节方向限速，整组速度共同缩放 |
-| [gamepad_backend.py](../../task/servo_tracking/gamepad_backend.py) | 三种模式的选择请求、选择条件、笛卡尔短步求解与 JointJog |
-| `cartesian_jog.py`、`jog_increment.py`（Servo 任务） | 笛卡尔点动求解、FK 路径检查和单步完成判定 |
-| `workframes.py`、`workframe_dialog.py` | 三点采样、工件坐标预览和保存 |
-| `preview.py` | 示例数据界面预览，不连接设备或机械臂 |
+| `tcp` / `frame` / `work_rotation` / `axes` / `dpad` | 当前 TCP、参考轴、工件朝向与原始手柄输入 |
+| `intent` / `filtered_intent` / `jog_rad_s` | 参考轴 TCP 请求、滤波结果与最终发出的六轴关节速度 |
+| `measured` / `interpolated` / `forwarded` / `tail` | 实测反馈、控制器插值、实机转发与 Guard 放行的轨迹尾点（均含源时间与到达时间） |
+| `speed_scale` / `path_speed_fraction` / `constraint` / `braking_s` | 共享倍率、求解器允许速度比例、限速原因与排队制动时间 |
+| `planner` | 本帧策略、队列比例、剩余速度请求、预估受限关节及余量、求解时间、辅助量和回退原因，具体字段随分支变化 |
+| `control_cycle_s` / `tick_interval_s` / `expired_sources` | 单步耗时、控制周期与按到期排序的超时链路 |
 
-启动日志和进程清理记录位于本机 `outputs/gamepad_control/<时间>_<环境>_d<Domain>_<PID>/`。`stack.log` 记录后台，`stack_process.json` 记录进程身份，`stack_cleanup.json`、`cleanup.json` 记录回收；`remaining_pids: []` 只表示检查时该进程组没有存活成员，不是物理停稳证明。
-
-运动停止、方向首次受限或故障时，这一目录下的 `jog_event_*.json` 保存事件前 2 秒、后 1 秒的数据。退出时保存已采集的部分。每个文件包含 `events` 和 `samples`。
-
-| 记录项 | 用法 |
-| --- | --- |
-| `tcp`、`frame`、`work_rotation`、`axes`、`dpad` | 当前工具、参考轴、工件朝向和手柄输入 |
-| `intent`、`filtered_intent`、`jog_rad_s` | 按顺序对照参考轴下的 TCP 请求、滤波结果和已发的六轴关节请求 |
-| `measured`、`interpolated`、`forwarded`、`tail` | 分别对应关节反馈、控制器插值、实机转发和最近获准的轨迹尾点。各自记录关节值、源时间和本机到达时间。模拟栈的 `forwarded` 为空 |
-| `speed_scale`、`path_speed_fraction`、`constraint`、`braking_s` | 操作者选择的共享倍率、求解器允许的速度分数、限速原因及排队轨迹的制动时间 |
-| `control_cycle_s`、`tick_interval_s`、`expired_sources` | 分别查看单次计算耗时、两次控制回调的间隔以及按到期顺序排列的超时链路。实体手柄源时间反映 evdev 快照采样时刻。源时间使用 ROS 时钟，到达时间使用本机单调时钟 |
-
-界面示例可通过 `bash scripts/piperl/run.sh --python-only python scripts/tools/gamepad_control/preview.py` 生成，默认输出在 `outputs/generated_images/gamepad_control/`，可通过 `--output-dir <目录>` 指定。截图使用示例数据，只用于界面检查。后台监督进程的 `--lifeline-fd` 和 `--logs` 由 `run.py` 传入，分别用于跟随窗口生命周期和指定日志目录。
-
-## 开发接口
-
-窗口通过 `/piper_servo/gamepad/select_control` 请求选择。请求包含 `control_mode` 和 `joint_index`，响应包含 `success`、`message` 和 `revision`。模式为 `cartesian_axis` 时，沿用 `joint_index` 传递 1–6，依次对应 X/Y/Z/Roll/Pitch/Yaw。后端校验停稳、中立、LB/B/Y 和锁定状态。见 [SelectGamepadControl.srv](../../task/servo_tracking/srv/SelectGamepadControl.srv)。
-
-后端状态区分运行环境 `mode` 与控制模式 `control_mode`。通过 `selected_joint` 和 `selected_cartesian_axis` 分别返回两个选轴索引，`selection_revision` 标识选择版本，`speed_scale` 返回三个模式共用的速度比例。回零确认进度使用 `home_hold_progress`，输入包含 `home`。普通 JointJog 和规划回零均由 guard 独立持有执行许可。
-
-回零复用 `/piper_servo/guard/plan_joint_target`，固定 `purpose=home`、六轴零角目标与 10% 规划比例。手柄请求还携带本次闭门状态的 `guard_epoch`，guard 在入口比对自己的 `epoch`；停止后才到达的旧请求会被拒绝。普通 Servo 任务不使用这一手柄专用字段。回零完成后再走一次停止屏障，确认停稳与旧 Action 终态后返回等待许可，不保留可执行的旧计划。
-
-示教点窗口使用 `/piper_servo/gamepad/teach_return` 提交六轴目标、请求 ID 与底栏速度比例。后端只在单轴模式下接受该请求。Guard 按请求 ID 检查窗口许可，并为本次规划固定速度比例。MoveIt 的规划余量、关节限速和轨迹校验仍然作用于实际运动速度。
+- **离线预览参数**：`preview.py` 支持 `--output-dir <目录>`（默认 `outputs/generated_images/gamepad_control/`）；`stack_supervisor.py` 由 `run.py` 内部传入 `--lifeline-fd` 与 `--logs`。

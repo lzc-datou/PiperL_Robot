@@ -1,0 +1,65 @@
+# 修改 active 后重启仿真。可复制下方任意轨迹，改名并填到 active。
+# 任务配置显式指定 sim_scenario 时优先；未开启 sim_dynamic_board 的旧演示用 legacy。
+active: combined
+start_delay_s: 0.6  # 仅 sim_start_after_ready 开启时生效
+
+# 相对初始 TCP 的轴。x/y/z 用 mm，rx/ry/rz 用度，默认内旋 XYZ。
+# sine 各轴为 [振幅, 频率 Hz, 初相位 °, 固定偏移]，后两项可省略，未写的轴为零。
+# ramp_s 让相位速度从零线性升至设定值，不改变振幅。初相位和偏移决定起点。
+profiles:
+  combined:
+    ramp_s: 1
+    sine:
+      x:  [36, 0.125]
+      y:  [28, 0.25]
+      z:  [12, 0.125]
+      rx: [12, 0.125]
+      ry: [7, 0.25]
+      rz: [25, 0.125]
+
+  # 半径 20 mm，4 秒一圈，从原点出发，圆心在 Y = -20 mm。
+  circle:
+    ramp_s: 1
+    sine:
+      x: [20, 0.25]
+      y: [20, 0.25, 90, -20]
+
+  # 关键帧每行 [时间 s, x, y, z, rx, ry, rz]，逐列线性插值。
+  # 时间从 0 递增。loop 为 true 时首尾位姿需相同，否则到终点后保持。
+  translate:
+    loop: true
+    keyframes:
+      - [0,   0,   0, 0, 0, 0, 0]
+      - [1,   0,   0, 0, 0, 0, 0]
+      - [2,   0,  24, 0, 0, 0, 0]
+      - [3,   0,  24, 0, 0, 0, 0]
+      - [5,   0, -24, 0, 0, 0, 0]
+      - [6,   0, -24, 0, 0, 0, 0]
+      - [7,   0,   0, 0, 0, 0, 0]
+      - [8,   0,   0, 0, 0, 0, 0]
+
+  still:
+    sine: {}
+  micro:
+    ramp_s: 1
+    sine: {y: [4, 0.125]}
+  tilt:
+    ramp_s: 1
+    sine: {rx: [9, 0.125]}
+  reversal:
+    ramp_s: 1
+    sine: {y: [18, 0.375]}
+
+  legacy:
+    rotation_order: xyz  # 外旋，保留普通演示的原始姿态
+    sine:
+      x: [18, 0.05729577951308232]
+      y: [12, 0.06366197723675814]
+      z: [8, 0.03501408748021698]
+      rx: [5, 0.05570423008216337, 0, 3]
+      rz: [22, 0.0477464829275686]
+
+# 专供 sim/continuous_wave 外部试验，频率、倾角和起停平滑由消息指定。
+continuous_wave:
+  amplitude_mm: 25
+  cycles: 4

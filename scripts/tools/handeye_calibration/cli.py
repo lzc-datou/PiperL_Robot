@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 import subprocess
 import sys
+import shutil
 import signal
 import threading
 import time
@@ -23,7 +24,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.task.common.process_cleanup import stop_process_group
-from scripts.tools.handeye_calibration.paths import PREVIEW_ROOT, RESULT_ROOT
+from scripts.tools.handeye_calibration.paths import PREVIEW_ROOT, RESULT_ROOT, result_directory
 
 
 def config():
@@ -262,7 +263,10 @@ def main():
     parser.add_argument('--camera-options', type=Path, help='传给 D405 驱动的 ROS 参数 YAML（camera）')
     parser.add_argument('--with-depth', action='store_true', help='preview 同时开启深度流')
     parser.add_argument('--tracking', action='store_true', help='跟踪模式使用相机硬件时钟和快速棋盘检测')
+    parser.add_argument('--resume', type=Path, help='从旧采样会话创建可编辑副本（calibrate）')
     args = parser.parse_args()
+    if args.resume and args.command != 'calibrate':
+        parser.error('--resume 仅适用于 calibrate')
     if args.color_only and args.command != 'camera':
         parser.error('--color-only 仅适用于 camera')
     if args.camera_options and args.command != 'camera':
@@ -271,7 +275,7 @@ def main():
         parser.error('--with-depth 仅适用于 preview')
     cfg = config()
     kind, pose_topic, preview_topic = target_settings(cfg)
-    if args.tracking and (args.command not in ('preview', 'camera', 'marker') or kind != 'chessboard'):
+    if args.tracking and (args.command not in ('preview', 'camera', 'marker') or (args.command != 'camera' and kind != 'chessboard')):
         parser.error('--tracking 适用于棋盘格 preview、camera 或 marker')
     name = cfg['camera_name']
     camera_frame = f'{name}_color_optical_frame'
@@ -363,6 +367,36 @@ def main():
                                            for file in ('cli.py', 'collector.py', 'chessboard.py', 'quality.py', 'feedback.py',
                                                         'config/config.yaml', 'config/aruco_camera_info.patch')},
                     'dependencies': json.loads((TOOL / 'config/dependencies.json').read_text())}
+        if args.resume:
+            source = result_directory(args.resume)
+            try:
+                old = json.loads((source / 'session.json').read_text())
+                fields = ['mode', 'target', 'base_frame', 'end_frame', 'camera_frame']
+                fields += ['marker_id', 'marker_size_m'] if kind == 'aruco' else ['chessboard']
+                for key in fields:
+                    if old.get(key) != metadata[key]:
+                        raise ValueError(f'{key} 与旧会话不一致')
+                from quality import checked_transform
+                samples = json.loads((source / 'samples.json').read_text())
+                if not isinstance(samples, list):
+                    raise ValueError('samples.json 必须是样本列表')
+                for sample in samples:
+                    for key in ('base_T_end', 'camera_T_marker'):
+                        checked_transform(sample[key])
+                    if sample.get('image_path'):
+                        image = (source / sample['image_path']).resolve()
+                        relative = image.relative_to(source)
+                        if relative.parts[0] != 'images' or str(relative) != sample['image_path']:
+                            raise ValueError(f'原图路径无效：{image}')
+                        (output / relative.parent).mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(image, output / relative)
+                shutil.copy2(source / 'samples.json', output / 'samples.json')
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                shutil.rmtree(output)
+                parser.error(f'无法续采旧会话：{error}')
+            metadata['resumed_from'] = str(source)
+            metadata['robot_pose_topic'] = old.get('robot_pose_topic', cfg['robot_pose_topic'])
+            print(f'已载入 {len(samples)} 组。追加前请确认标定板相对基座、相机装夹和反馈 TCP 均与原采样一致。')
         (output / 'session.json').write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + '\n')
         print('结果目录:', output, flush=True)
         run(cfg, output, camera_frame)

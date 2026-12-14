@@ -237,6 +237,9 @@ class CheckedCalibration(AgxArmCalibrationNode):
         return marker, robot
 
     def subscribe_message(self):
+        if getattr(self, 'pending_feedback_config', None):
+            self.configure_feedback(self.pending_feedback_config)
+            self.pending_feedback_config = None
         self.robots.clear()
         self.robot_stamp_revisions.clear()
         self.markers.clear()
@@ -301,6 +304,26 @@ class CheckedCalibration(AgxArmCalibrationNode):
                              'latest_age_s': now - stamp(latest) if latest is not None else None}
         return {'ros_domain_id': os.environ.get('ROS_DOMAIN_ID'), 'now_s': now, 'streams': streams}
 
+    def configure_feedback(self, configured):
+        topic = resolve_robot_pose_topic(self, configured)
+        path = self.output / 'session.json'
+        if path.exists():
+            session = json.loads(path.read_text())
+            session.update(robot_pose_topic_requested=configured, robot_pose_topic=topic)
+            atomic_json(path, session)
+        self.agx_arm_topic = topic
+
+    def restore_samples(self, samples):
+        for sample in samples:
+            for key, poses in (('base_T_end', self.agx_arm_poses), ('camera_T_marker', self.marker_poses)):
+                value = np.asarray(sample[key])
+                pose = create_pose_from_martix(value[:3, 3:4], value[:3, :3])
+                poses.append(PoseMartix(pose))
+            self.accepted_samples.append(sample)
+            header = sample.get('source', {}).get('marker')
+            if header:
+                self.used_frame_stamps.add(header['sec'] * 10**9 + header['nanosec'])
+
     def _write_samples(self):
         accepted = getattr(self, 'accepted_samples', [])
         samples = []
@@ -314,7 +337,7 @@ class CheckedCalibration(AgxArmCalibrationNode):
         while rclpy.ok():
             count = len(self.agx_arm_poses)
             print(f'\n已保存 {count} 组；至少 {self.min_num} 组才能求解。', flush=True)
-            command = input('请输入(Enter-静止采样, d-删除上一组, q-计算并退出, c-仅保存退出): ').strip()
+            command = input('请输入(Enter-静止采样, l-当前残差, d 编号-删除指定组, d-删除末组, q-计算并退出, c-仅保存退出): ').strip()
             if command == '':
                 try:
                     marker, robot = self.subscribe_message()
@@ -327,13 +350,33 @@ class CheckedCalibration(AgxArmCalibrationNode):
                 self.used_frame_stamps.add(stamp_ns(marker))
                 self._write_samples()
                 print(f'已采入第 {len(self.agx_arm_poses)} 组，原图和时间配对信息已保存。', flush=True)
-            elif command == 'd':
+            elif command == 'l':
+                if count >= self.min_num:
+                    try:
+                        _, diagnostics = self._fit()
+                        for item in diagnostics['per_sample']:
+                            print(f"{item['index']:3d}  {item['translation_err_mm']:6.2f} mm  "
+                                  f"{item['rotation_err_deg']:5.2f}°  "
+                                  f"{'参与拟合' if item['used'] else '自动剔除'}")
+                        continue
+                    except (ValueError, cv2.error) as error:
+                        print(f'当前无法计算残差：{error}')
+                print(f'当前样本编号：{list(range(count))}')
+            elif command.split()[:1] == ['d']:
+                parts = command.split()
+                try:
+                    index = int(parts[1]) if len(parts) == 2 else count - 1
+                except ValueError:
+                    index = -1
+                if len(parts) > 2 or (len(parts) == 2 and not 0 <= index < count):
+                    print('编号无效，请用 l 查看当前编号。')
+                    continue
                 if count:
-                    self.agx_arm_poses.pop()
-                    self.marker_poses.pop()
-                    self.accepted_samples.pop()
+                    self.agx_arm_poses.pop(index)
+                    self.marker_poses.pop(index)
+                    self.accepted_samples.pop(index)
                     self._write_samples()
-                    print('已删除上一组；原图保留用于复查。', flush=True)
+                    print(f'已删除编号 {index}；后续编号前移，原图保留用于复查。', flush=True)
                 else:
                     print('当前没有样本。', flush=True)
             elif command == 'c':
@@ -359,20 +402,24 @@ class CheckedCalibration(AgxArmCalibrationNode):
                                    min_span_deg=settings['min_span_deg'],
                                    min_axis_ratio=settings['min_axis_ratio'])
 
-    def process_handeye(self):
-        samples = self._write_samples()
-        observability = self._observability()
+    def _fit(self):
+        self._observability()
         settings = getattr(self, 'capture', DEFAULT_CAPTURE)
-        transform, diag = solve_handeye_robust(
+        return solve_handeye_robust(
             [matrix(p) for p in self.agx_arm_poses],
             [matrix(p) for p in self.marker_poses],
             method=self.handeye_method,
             outlier_reject=getattr(self, 'outlier_reject', True),
             nonlinear_refine=getattr(self, 'nonlinear_refine', True),
-            min_inliers=max(6, min(len(samples), getattr(self, 'min_num', 6))),
+            min_inliers=max(6, min(len(self.agx_arm_poses), getattr(self, 'min_num', 6))),
             min_span_deg=settings['min_span_deg'],
             min_axis_ratio=settings['min_axis_ratio'],
         )
+
+    def process_handeye(self):
+        self._write_samples()
+        transform, diag = self._fit()
+        observability = self._observability()
         result = PoseMartix(create_pose_from_martix(transform[:3, 3].reshape(3, 1), transform[:3, :3]))
         report = {
             **diag,
@@ -412,13 +459,13 @@ def run(cfg, output, camera_frame):
                                   handeye_method=configured_method(cfg),
                                   outlier_reject=cfg.get('outlier_reject', True),
                                   nonlinear_refine=cfg.get('nonlinear_refine', True))
-        node.agx_arm_topic = resolve_robot_pose_topic(node, cfg['robot_pose_topic'])
-        session_path = output / 'session.json'
-        if session_path.exists():
-            session = json.loads(session_path.read_text())
-            session['robot_pose_topic_requested'] = cfg['robot_pose_topic']
-            session['robot_pose_topic'] = node.agx_arm_topic
-            atomic_json(session_path, session)
+        saved = output / 'samples.json'
+        if saved.is_file():
+            node.restore_samples(json.loads(saved.read_text()))
+            node.pending_feedback_config = cfg['robot_pose_topic']
+        else:
+            node._write_samples()
+            node.configure_feedback(cfg['robot_pose_topic'])
         node.run()
     except SystemExit as error:
         if error.code not in (0, None):
@@ -428,6 +475,5 @@ def run(cfg, output, camera_frame):
         print('已取消等待或采样，已接受的样本会保留。', flush=True)
     finally:
         if node is not None:
-            node._write_samples()
             node.destroy_node()
         rclpy.try_shutdown()

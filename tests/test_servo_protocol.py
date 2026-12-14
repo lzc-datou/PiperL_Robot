@@ -105,6 +105,17 @@ class ServoProtocolTests(unittest.TestCase):
         self.assertGreaterEqual(sphere.markers[0].scale.x,.035)
         self.assertEqual(len(marker.controls),7)
 
+    def test_d405_marker_is_centred_on_tcp_and_fits_inside_rim(self):
+        state = NS(server=Mock(), on_marker=Mock(), config={'simulation_joint_coordinates': 'driver'})
+        Backend.marker(state, np.array([.1, .2, .3, 0., 0., 0., 1.]))
+        marker = state.server.insert.call_args.args[0]
+        p = marker.pose.position
+        np.testing.assert_allclose([p.x, p.y, p.z], [.1, .2, .3])
+        sphere = marker.controls[0].markers[0]
+        offset = sphere.pose.position
+        self.assertEqual((offset.x, offset.y, offset.z), (0., 0., 0.))
+        self.assertAlmostEqual(sphere.scale.x, .014)
+
     def test_mouse_release_preserves_session_and_verifies_final_pose(self):
         state=NS(drag_client='rviz',active=True,dragging=True,update_target=Mock(),stop_tracking=Mock())
         msg=Feedback();msg.marker_name='tcp_target';msg.header.frame_id='base_link'

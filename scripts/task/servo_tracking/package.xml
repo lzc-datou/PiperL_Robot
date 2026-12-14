@@ -10,6 +10,8 @@
   <depend>rclcpp</depend><depend>rviz_common</depend><depend>pluginlib</depend>
   <depend>rviz_default_plugins</depend>
   <depend>moveit_ros_visualization</depend>
+  <depend>moveit_core</depend>
+  <build_depend>pybind11-dev</build_depend>
   <depend>std_msgs</depend><depend>std_srvs</depend><depend>sensor_msgs</depend>
   <exec_depend>rclpy</exec_depend><exec_depend>moveit_servo</exec_depend>
   <exec_depend>moveit_msgs</exec_depend><exec_depend>interactive_markers</exec_depend>
@@ -17,7 +19,7 @@
   <exec_depend>python3-numpy</exec_depend><exec_depend>python3-scipy</exec_depend>
   <exec_depend>python3-skimage</exec_depend>
   <exec_depend>python3-yaml</exec_depend><exec_depend>diagnostic_msgs</exec_depend>
-  <exec_depend>visualization_msgs</exec_depend><depend>trajectory_msgs</depend>
+  <depend>geometry_msgs</depend><depend>visualization_msgs</depend><depend>trajectory_msgs</depend>
   <exec_depend>action_msgs</exec_depend>
   <exec_depend>control_msgs</exec_depend><exec_depend>unique_identifier_msgs</exec_depend>
   <export><build_type>ament_cmake</build_type></export>

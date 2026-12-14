@@ -56,7 +56,7 @@ class GamepadRosBridgeTests(unittest.TestCase):
     def test_spin_drains_multiple_callbacks_without_an_unbounded_loop(self):
         with patch('scripts.tools.gamepad_control.ros_bridge.time.monotonic', return_value=1.), \
                 patch('scripts.tools.gamepad_control.ros_bridge.rclpy.spin_once') as spin:
-            marker = object()
+            marker = SimpleNamespace(_expire_pending=Mock())
             GamepadBridge.spin(marker)
         self.assertEqual(spin.call_count, 16)
         self.assertTrue(all(call.args == (marker,) and call.kwargs == {'timeout_sec': 0.}
@@ -66,7 +66,7 @@ class GamepadRosBridgeTests(unittest.TestCase):
         with patch('scripts.tools.gamepad_control.ros_bridge.time.monotonic',
                    side_effect=[1., 1.001, 1.003, 1.0041]), \
                 patch('scripts.tools.gamepad_control.ros_bridge.rclpy.spin_once') as spin:
-            GamepadBridge.spin(object())
+            GamepadBridge.spin(SimpleNamespace(_expire_pending=Mock()))
         self.assertEqual(spin.call_count, 2)
 
     def test_actual_ros_node_can_construct_and_destroy_the_ui_bridge(self):

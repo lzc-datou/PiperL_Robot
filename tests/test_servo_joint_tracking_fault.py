@@ -45,15 +45,27 @@ class JointTrackingErrorRemovedTests(unittest.TestCase):
         for axis in range(6):
             for sign in (-1., 1.):
                 with self.subTest(axis=axis, sign=sign):
-                    self.now.return_value += .01
-                    self.wall.return_value += .01
+                    # Start at feedback, then accumulate tracking error without
+                    # violating the independent first-command or slew guards.
                     self.g.state, self.g.last_forwarded = 'running', None
-                    candidate = self.actual.copy(); candidate[axis] += sign*.25
-                    self.g.on_commanded(self.command(candidate))
-                    self.assertEqual(self.g.state, 'running')
+                    for index in range(251):
+                        self.now.return_value += .01
+                        self.wall.return_value += .01
+                        candidate = self.actual.copy()
+                        candidate[axis] += sign*index*.001
+                        self.g.on_commanded(self.command(candidate))
+                        self.assertEqual(self.g.state, 'running')
                     np.testing.assert_allclose(self.g.driver_output.publish.call_args.args[0].position, candidate)
         self.g.get_logger.return_value.error.assert_not_called()
         self.assertEqual(self.g.gate.calls, [])
+
+    def test_large_first_command_still_rejected(self):
+        candidate = self.actual.copy()
+        candidate[3] += .25
+        self.g.on_commanded(self.command(candidate))
+        self.assertEqual(self.g.state, 'fault')
+        self.assertIn('首帧控制器关节指令偏离实测位置', self.g.reason)
+        self.g.driver_output.publish.assert_not_called()
 
     def test_persistent_error_has_no_delayed_replacement_stop(self):
         # A slow, legal reference can move >.1rad while feedback remains fixed;

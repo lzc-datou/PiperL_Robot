@@ -7,6 +7,10 @@ import subprocess
 import time
 
 CAN_FRAME = struct.Struct('=IB3x8s')
+# Match pyAgxArm v188/v189 move_mit and its duplicate-frame throttle.
+# 0x32 is the SDK's default mode field. MIT velocity is in the six axis frames.
+MIT_MODE_FRAME = (0x151, bytes.fromhex('010632AD00000000'))
+MIT_MODE_INTERVAL = .100
 COMMANDS = {
     'enable': (0x471, bytes.fromhex('0702000000000000')),
     'stop': (0x150, bytes.fromhex('0100000000000000')),
@@ -20,8 +24,8 @@ def command_frame(command):
 
 
 def home_frames(speed=10):
-    """Ordinary MOVE J to controller zero angles, not zero calibration."""
-    if not isinstance(speed, int) or not 1 <= speed <= 100:
+    """MoveJ to zero angles, without modifying joint calibration."""
+    if type(speed) is not int or not 1 <= speed <= 100:
         raise ValueError('回零速度比例必须为 1–100 的整数')
     return [(0x151, bytes([1, 1, speed, 0, 0, 0, 0, 0])),
             *[(identifier, bytes(8)) for identifier in (0x155, 0x156, 0x157)]]
@@ -133,7 +137,11 @@ class CanTransport:
 
 class CanFeedback:
     """Temporary, filtered receiver for a single enable/home operation."""
-    IDS = (0x2A1, *range(0x261, 0x267))
+    # Observe competing control traffic during the preflight window. Once
+    # sending starts, the separate TX socket also loops our own frames back.
+    CONTROL_IDS = (*range(0x151, 0x158), *range(0x15A, 0x160))
+    IDS = (0x2A1, 0x2A5, 0x2A6, 0x2A7, *range(0x251, 0x257),
+           *range(0x261, 0x267), *CONTROL_IDS)
 
     def __init__(self, channel, socket_factory=None):
         factory = socket.socket if socket_factory is None else socket_factory

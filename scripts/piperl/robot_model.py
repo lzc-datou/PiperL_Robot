@@ -10,6 +10,18 @@ D405_COLLISION_LINKS = (
 )
 
 
+def d405_front_tcp():
+    """Front aperture centre in driver link6 axes, using the same mount as Xacro."""
+    import math
+    from pathlib import Path
+    import yaml
+
+    mount = yaml.safe_load((Path(__file__).resolve().parents[2]/'config/terminal_connector/mount.yaml').read_text())
+    yaw = math.radians(mount['flange_yaw_deg']+mount['real_joint6_zero_offset_deg'])
+    # connector.stl front rim centre (0, 82, -60) mm after Rx(pi/2), then Rz(yaw).
+    return [round(-.060*math.sin(yaw), 12), round(.060*math.cos(yaw), 12), .082, 0., 0., 0.]
+
+
 def driver_effector_type(arm_type, effector_type):
     if effector_type == D405_CONNECTOR:
         if arm_type != 'piper_l':

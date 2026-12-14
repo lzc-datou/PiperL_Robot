@@ -1,0 +1,39 @@
+# metres, seconds, degrees; workspace is expressed in base_link.
+tracking_mode: normal_align  # center_only 或 normal_align
+distance_m: 0.15
+normal_tolerance_deg: 2.5
+correction_target_deg: 0.8
+linear_speed_mps: 0.30
+angular_speed_deg_s: 86.0
+default_speed_scale: 0.50
+linear_braking_delay_s: 0.16  # 实测 TCP 接近速度的平动制动前瞻，0 关闭
+linear_acceleration_mps2: 0.45
+angular_acceleration_deg_s2: 100.0
+normal_goal_rate_deg_s: 68.0  # 法向更新引起的目标朝向变化上限
+normal_filter_s: 0.14
+center_filter_s: 0.025
+motion_lead_s: 0.26
+aruco_refine_normal: false
+workpoint_feedforward: true
+feedforward_filter_s: 0.065
+feedforward_gain: 1.0
+feedforward_max_mps: 0.12
+feedforward_deadband_mps: 0.005
+feedforward_position_band_m: 0.010
+max_age_s: 0.22
+brake_window_s: 0.10
+tracking_loss_timeout_s: 0.80
+max_feedback_gap_s: 0.05
+retreat_frames: 3
+stationary_position_m: 0.002
+stationary_angle_deg: 0.6
+frozen_progress_window_s: 1.5
+view_margin_px: 14.0
+view_prediction_s: 0.20
+workspace_min_m: [-0.7, -0.7, -0.2]
+workspace_max_m: [0.7, 0.7, 0.85]
+tcp_file: null  # 标定 profile.yaml；相对路径以本配置所在目录为基准
+board_config: board_config.yaml
+camera_name: handeye_d405
+camera_namespace: handeye
+servo_config: ../../servo_tracking/config/config.yaml

@@ -3,4 +3,5 @@
   <class name="piper_servo_tracking/TimeCompatibleGroup" type="piper_servo_tracking::TimeCompatibleGroup" base_class_type="rviz_common::Display"><description>RViz frame time compatibility</description></class>
   <class name="piper_servo_tracking/WorkspaceDisplay" type="piper_servo_tracking::WorkspaceDisplay" base_class_type="rviz_common::Display"><description>可达范围曲面，不遮挡鼠标拾取</description></class>
   <class name="piper_servo_tracking/TargetGhostDisplay" type="piper_servo_tracking::TargetGhostDisplay" base_class_type="rviz_common::Display"><description>黄色目标机械臂虚影，不遮挡目标交互</description></class>
+  <class name="piper_servo_tracking/SimTrackingDisplay" type="piper_servo_tracking::SimTrackingDisplay" base_class_type="rviz_common::Display"><description>按同一反馈时间绘制仿真板、黄色目标和实际机械臂</description></class>
 </library>

@@ -14,7 +14,7 @@ for repo in manifest['repositories']:
     actual = subprocess.check_output(command + ['rev-parse', 'HEAD'], text=True).strip()
     if actual != repo['commit']:
         raise SystemExit(f"Commit mismatch: {repo['name']}")
-    diff = command + ['diff', '--no-color', '--no-ext-diff', '--no-renames', '--full-index', 'HEAD']
+    diff = command + ['diff', '--no-color', '--no-ext-diff', '--no-renames', '--full-index', '--ignore-submodules=dirty', 'HEAD']
     changes = subprocess.check_output(diff)
     patch = root / repo['patch'] if 'patch' in repo else None
     expected = patch.read_bytes() if patch else b''
