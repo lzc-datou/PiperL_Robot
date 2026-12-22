@@ -240,6 +240,7 @@ class GeometryTests(unittest.TestCase):
         actual = np.array([.689, .1, .3, 0., 0., 0., 1.])
         outside = actual.copy()
         outside[0] = .80
+        self.cfg.update(workspace_min_m=[-.7, -.7, -.2], workspace_max_m=[.7, .7, .85])
         reason = lambda pose: workspace_reason(pose[:3], self.cfg, 2.)
         steps = list(nearby_poses(outside, actual, .5, .001, .01, boundary=reason))
         self.assertTrue(steps)
@@ -338,7 +339,9 @@ class GeometryTests(unittest.TestCase):
         self.assertFalse(joint_boundary(q, lo, hi, .015, [-.1, .1, 0], .2))
         self.assertEqual(joint_boundary(q, lo, hi, .015, [-.1, -.1, 0], .2), 'J2 下限')
         self.assertFalse(joint_boundary(q, lo, hi, .015, [0., 0., .1], .2))
-        self.assertIn('X上限', workspace_reason([3., .0, .0], self.cfg, 1))
+        self.assertIn('几何可达半径', workspace_reason([3., .0, .0], self.cfg, 1))
+        self.assertFalse(workspace_reason([.728, 0., .1], self.cfg, 1))
+        self.assertTrue(workspace_reason([np.nan, 0., 0.], self.cfg, 1))
 
 
 class BoundaryTests(unittest.TestCase):
@@ -434,6 +437,163 @@ class BoundaryTests(unittest.TestCase):
         s.config = dict(rate=100., joint_acceleration=1.5, joint_margin=.015, command_timeout=.2)
         s.model = NS(lower=np.full(6, -3.), upper=np.full(6, 3.))
         s.approved_revision = s.revision = 28
+
+    def movej_bad_pose(self, ids, stamp):
+        s = self.s
+        s.visual.update(movej_candidate=True, prediction=dict(camera_hz=30), pose_source='rgb_pnp')
+        s.mode, s.target_type, s.start_after = 'real', 'aruco', 0.
+        s.aruco_options = ('test', 1024, .060, {})
+        s.aruco_selection.locked = 300
+        s.aruco_selection.choose.return_value = None
+        s.deadlines.setdefault(28, time.monotonic()+.12)
+        header = NS(frame_id='camera', stamp=Time(seconds=stamp).to_msg())
+        s.on_aruco_frame(NS(header=header, dictionary='test', detected_ids=ids, markers=[]))
+
+    def test_single_pnp_dropout_withdraws_authority_before_retry(self):
+        s = self.s
+        self.movej_bad_pose([300], 100.033)
+        self.assertIsNone(s.approved_target)
+        self.assertIsNone(s.target)
+        self.assertFalse(s.deadlines)
+        self.assertFalse(s.observation_ready())
+        self.assertFalse(s.request_motion.called)
+        np.testing.assert_array_equal(s.publish_twist.call_args.args[0], np.zeros(6))
+        self.assertFalse(VisualBackend.fresh(s))
+        deadline = s.pose_retry_until
+        self.movej_bad_pose([300], 100.066)
+        self.assertEqual(s.pose_retry_until, deadline)
+        self.assertFalse(s.request_motion.called)
+        self.movej_bad_pose([300, 300], 100.099)
+        self.assertEqual(s.boundary, DELAY_HOLD)
+        s.request_motion.assert_called_once_with(False)
+
+    def moving_movej(self):
+        s = self.s
+        s.visual.update(movej_candidate=True, max_feedback_gap_s=.05)
+        s.config.update(rate=200., joint_acceleration=3., control=dict(joint_jerk_limit=45.))
+        s.guard_info.update(servo_code=0)
+        now = time.monotonic()
+        s.queued_joint_motion = np.zeros(6), np.full(6, .45), 100.16, now
+        s.measured_joint_motion = np.full(6, .4), 100.16, now
+        return s
+
+    def test_movej_retry_expiry_brakes_before_closing_guard(self):
+        s = self.moving_movej()
+        self.movej_bad_pose([300], 100.033)
+        s.pose_retry_until = time.monotonic()-.001
+        self.assertFalse(s.observation_ready())
+        self.assertIsNotNone(s.pending_visual_hold)
+        self.assertIsNone(s.approved_target)
+        self.assertIsNone(s.target)
+        self.assertFalse(s.request_motion.called)
+        np.testing.assert_array_equal(s.publish_twist.call_args.args[0], np.zeros(6))
+        s.queued_joint_motion[1][:] = .005
+        self.assertFalse(s.observation_ready())
+        self.assertFalse(s.request_motion.called)
+        s.measured_joint_motion[0][:] = .015
+        self.assertFalse(s.observation_ready())
+        self.assertEqual(s.boundary, DELAY_HOLD)
+        self.assertIsNone(s.pending_visual_hold)
+        s.request_motion.assert_called_once_with(False)
+
+    def test_movej_hold_timeout_cannot_be_renewed(self):
+        s = self.moving_movej()
+        s.request_visual_hold(IK_HOLD)
+        deadline = s.pending_visual_hold[2]
+        s.request_visual_hold(IK_HOLD)
+        self.assertEqual(deadline, s.pending_visual_hold[2])
+        with patch.object(s, 'movej_stop_speeds', return_value=(.2,.3)), \
+                patch('scripts.task.visual_servo.backend.time.monotonic', return_value=deadline+.001):
+            self.assertFalse(s.observation_ready())
+        s.request_motion.assert_called_once_with(False)
+
+    def test_joint_limit_preempts_movej_braking(self):
+        s = self.moving_movej()
+        s.request_visual_hold(IK_HOLD)
+        s.enter_boundary('J3 上限')
+        self.assertEqual(s.boundary, 'J3 上限')
+        self.assertIsNone(s.pending_visual_hold)
+        s.request_motion.assert_called_once_with(False)
+
+    def test_connector_clearance_still_applies_during_stop(self):
+        from scripts.task.common.servo.clearance import Clearance
+        s = self.moving_movej()
+        s.connector = Mock()
+        s.connector.sample.return_value = Clearance(.012, -np.eye(6)[0])
+        s.request_visual_hold(IK_HOLD)
+        with self.assertRaisesRegex(ValueError, '制动余量'):
+            s.check_movej_braking(np.zeros(6))
+
+    def test_movej_repeated_bad_poses_publish_only_zero_while_waiting(self):
+        s = self.moving_movej()
+        s.heartbeat, s.ensure_switched = Mock(), lambda: True
+        s.panel_seen = time.monotonic()
+        self.movej_bad_pose([300], 100.033)
+        self.movej_bad_pose([300], 100.066)
+        s.tick()
+        s.stop_tracking.assert_not_called()
+        s.request_motion.assert_not_called()
+        self.assertGreaterEqual(s.publish_twist.call_count, 2)
+        for call in s.publish_twist.call_args_list:
+            np.testing.assert_array_equal(call.args[0], np.zeros(6))
+            self.assertNotIn('joint_step', call.kwargs)
+
+    def test_no_tcp_box_retains_hardware_joint_limit(self):
+        s = self.s
+        s.blocked = VisualBackend.blocked.__get__(s)
+        self.assertIsNone(s.visual['workspace_min_m'])
+        q, v = np.zeros(6), np.ones(6)
+        q[0] = .74
+        self.assertEqual(s.workspace_speed_scale(q, v), 1.)
+        self.assertFalse(s.blocked(q, v))
+        q[2] = s.model.upper[2]
+        self.assertIn('J3 上限', s.blocked(q, v))
+
+    def test_stale_feedback_never_delays_guard_close(self):
+        s = self.moving_movej()
+        s.measured_joint_motion = np.zeros(6), 100.16, time.monotonic()-.06
+        s.request_visual_hold(IK_HOLD)
+        self.assertIsNone(s.pending_visual_hold)
+        s.request_motion.assert_called_once_with(False)
+
+    def test_valid_observation_after_dropout_requires_new_ik(self):
+        s = self.s
+        old = s.approved_target.copy()
+        s.visual_mode = True
+        s.pending = s.verification_gap_since = None
+        s.validation_tick = Mock()
+        s.candidate_boundary = lambda pose: ''
+        self.movej_bad_pose([300], 100.033)
+        goal = Goal(old, np.array([0., 0., .15]), np.zeros(3), np.array([0., 0., 1.]),
+                    0., True, False, 1.)
+        s.accept_observation(100.066, time.monotonic(), np.eye(4), .005, goal, goal)
+        self.assertIsNone(s.pose_retry_until)
+        self.assertIsNone(s.approved_target)
+        self.assertEqual(s.revision, 29)
+        self.assertEqual(s.valid_revision, -1)
+        s.validation_tick.assert_called_once()
+        s.request_motion.assert_not_called()
+
+    def test_pose_retry_timeout_keeps_hold(self):
+        s = self.s
+        deadline = s.deadlines[28] = time.monotonic()+.012
+        self.movej_bad_pose([300], 100.033)
+        self.assertEqual(s.pose_retry_until, deadline)
+        with patch('scripts.task.visual_servo.backend.time.monotonic', return_value=s.pose_retry_until+.001):
+            self.assertFalse(s.observation_ready())
+        self.assertEqual(s.boundary, DELAY_HOLD)
+        s.request_motion.assert_called_once_with(False)
+
+    def test_partial_target_has_no_pose_retry(self):
+        self.s.nearby_revision = self.s.approved_revision
+        self.movej_bad_pose([300], 100.033)
+        self.assertEqual(self.s.boundary, DELAY_HOLD)
+        self.s.request_motion.assert_called_once_with(False)
+
+    def test_repeated_locked_id_has_no_retry(self):
+        self.movej_bad_pose([300, 300], 100.033)
+        self.assertEqual(self.s.boundary, DELAY_HOLD)
+        self.s.request_motion.assert_called_once_with(False)
 
     @patch('scripts.task.visual_servo.backend.tracking_step')
     def test_roll_relief_falls_back_when_predicted_view_is_limited(self, step):
@@ -1086,6 +1246,7 @@ class BoundaryTests(unittest.TestCase):
 
     def test_visible_board_outside_workspace_can_enter_nearby_validation_after_loss(self):
         s = self.s
+        s.visual.update(workspace_min_m=[-.7, -.7, -.2], workspace_max_m=[.7, .7, .85])
         s.target = np.r_[.75, 0., .25, 0., 0., 0., 1.]
         s.goal.pose = s.target
         s.model.radius = 1.
@@ -1688,6 +1849,7 @@ class BoundaryTests(unittest.TestCase):
 
     def test_workspace_braking_uses_available_room_and_leaves_retreat_available(self):
         s = self.s
+        s.visual.update(workspace_min_m=[-.7, -.7, -.2], workspace_max_m=[.7, .7, .85])
         s.scale = .3
         s.model.pose = lambda q: np.r_[q[:3], 0., 0., 0., 1.]
         s.model.jacobian = lambda q: np.eye(6)
@@ -1706,6 +1868,7 @@ class BoundaryTests(unittest.TestCase):
     def test_approach_requires_feedback_to_reach_a_boundary_before_naming_it(self):
         from servo_tracking.core import load_config
         s = self.s
+        s.visual.update(workspace_min_m=[-.7, -.7, -.2], workspace_max_m=[.7, .7, .85])
         s.scale = .3
         s.config = load_config(s.visual['servo_config'])
         s.config['control'].update(linear_acceleration=.20, angular_acceleration=np.deg2rad(40.))

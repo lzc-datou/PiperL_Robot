@@ -159,7 +159,7 @@ def run(scale, abrupt, directory):
             msg = Marker()
             msg.header.frame_id = 'base_link'
             msg.header.stamp = p.get_clock().now().to_msg()
-            msg.client_id, msg.marker_name, msg.control_name = 'marker_trial', 'tcp_target', 'move_free'
+            msg.client_id, msg.marker_name, msg.control_name = 'marker_trial', 'tcp_target', ''  # programmatic XYZ + normal
             msg.event_type, msg.pose = kind, pose_message(pose)
             inputs.append([stamp(msg), *pose])
             markers.publish(msg)

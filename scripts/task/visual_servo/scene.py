@@ -20,7 +20,7 @@ from servo_tracking.core import JOINTS, RobotModel
 from servo_tracking.node import pose_message
 from scripts.task.common.aruco import Camera, aruco_dictionary, square_corners, transform_points
 from scripts.tools.handeye_calibration.chessboard import PROJECTION_QOS
-from .aruco import FRAME_TOPIC, PREVIEW_TOPIC, aruco_settings
+from .aruco import PREVIEW_TOPIC, aruco_settings, frame_topic
 from .geometry import calibration, matrix, pose7, settings, SIM_FRAME, SIM_TOPIC, uses_joint_qp
 from .observation import read_pose
 from . import sim_trajectory
@@ -134,17 +134,32 @@ def render_aruco(markers, textures, *, crop=False):
 
 
 class Fixture(Node):
+    single = False
+    renderer = None
+    camera = Camera(640, 480, K, np.zeros(5))
+
     def __init__(self):
         super().__init__('sim_board')
         self.cfg = settings(self.declare_parameter('visual_config', '').value)
         name = sim_trajectory.scenario_name(self.cfg)
         self.get_logger().info(f'模拟板自动轨迹 {name}')
-        self.model = RobotModel(self.declare_parameter('robot_description', '').value)
+        urdf = self.declare_parameter('robot_description', '').value
+        self.model = RobotModel(urdf)
         self.ec, _, _ = calibration(self.cfg, self.declare_parameter('handeye_dir', '').value, sim=True,
-            work_offset=self.declare_parameter('work_tcp_offset', [0.]*6).value)
+            work_offset=self.declare_parameter('work_tcp_offset', [0.]*6).value, urdf=urdf)
         self.images = self.declare_parameter('sim_input', 'pose').value == 'image'
         self.dictionary, self.dictionary_count, self.marker_size, self.marker_sizes = aruco_settings(self.cfg, sim=True)
         self.aruco_ids = [100, 200] if self.dictionary_count > 200 else [0, 1]
+        self.single = self.cfg.get('pose_source') in ('rgb_pnp', 'sim_current')
+        if self.single:
+            from .sim_rgb import ColorRenderer, d405
+            self.camera = d405(hd=self.cfg.get('sim_pnp_hd', False))
+            self.aruco_ids = [100]
+            if self.images != (self.cfg['pose_source'] == 'rgb_pnp'):
+                raise ValueError('单码仿真的观测来源不符')
+            if self.images:
+                cv2.setNumThreads(1)
+                self.renderer = ColorRenderer(self.camera)
         self.slots = {(marker_id, 0): i for i, marker_id in enumerate(self.aruco_ids)}
         self.textures = {}
         self.texture_dictionary = aruco_dictionary(self.dictionary) if self.images else None
@@ -171,9 +186,9 @@ class Fixture(Node):
         self.last_display_ns = None
         self.processors = {}
         self.replay = None
-        if 'sim_replay' in self.cfg:
+        if 'sim_replay' in self.cfg and self.images:
             from .sim_replay import SensorReplay
-            self.replay = SensorReplay(self.cfg['sim_replay'])
+            self.replay = SensorReplay(self.cfg['sim_replay'], rgb_noise=self.cfg.get('sim_rgb_noise'))
             self.create_timer(.002, self.deliver)
         self.locked = None
         if self.images:
@@ -182,23 +197,24 @@ class Fixture(Node):
                 # Same registered RGB and depth as the published camera. Run
                 # only the active detector and keep large images off the servo executor.
                 self.reference_display = self.create_publisher(SimTrackingFrame, 'sim/tracking_reference', 1)
-                self.camera = Camera(640, 480, K, np.zeros(5))
                 self.extrinsic = np.eye(4)
                 display = self.create_publisher(Image, PREVIEW_TOPIC, qos_profile_sensor_data)
-                for kind in ('chessboard', 'aruco'):
+                for kind in (('aruco',) if self.single else ('chessboard', 'aruco')):
                     self.processors[kind] = RGBDProcessor(self, self.cfg, sim=True,
                                                          chess=kind == 'chessboard', display=display)
             self.bridge = CvBridge()
             self.image = self.create_publisher(Image, COLOR+'/image_raw', qos_profile_sensor_data)
-            self.depth = self.create_publisher(Image, COLOR.rsplit('/', 1)[0]+'/depth/image_rect_raw', qos_profile_sensor_data)
+            self.depth = None if self.single else self.create_publisher(
+                Image, COLOR.rsplit('/', 1)[0]+'/depth/image_rect_raw', qos_profile_sensor_data)
             self.info = self.create_publisher(CameraInfo, COLOR+'/camera_info', qos_profile_sensor_data)
         else:
             self.pose = self.create_publisher(PoseStamped, SIM_TOPIC, 1)
             self.misses = self.create_publisher(Header, SIM_TOPIC + "/not_visible", 1)
             self.projection = self.create_publisher(CameraInfo, SIM_TOPIC + '/camera_info', PROJECTION_QOS)
-            self.aruco_frames = self.create_publisher(ArucoFrame, FRAME_TOPIC, 1)
-            self.aruco_projection = self.create_publisher(CameraInfo, FRAME_TOPIC+'/camera_info', PROJECTION_QOS)
-            info = CameraInfo(height=480, width=640, distortion_model='plumb_bob', d=[0.]*5, k=K.ravel().tolist())
+            topic = frame_topic(self.cfg)
+            self.aruco_frames = self.create_publisher(ArucoFrame, topic, 1)
+            self.aruco_projection = self.create_publisher(CameraInfo, topic+'/camera_info', PROJECTION_QOS)
+            info = self.camera_info()
             info.header.frame_id = SIM_FRAME
             self.projection.publish(info)
             self.aruco_projection.publish(info)
@@ -206,10 +222,15 @@ class Fixture(Node):
         default_hz = 30 if self.images and self.cfg.get('joint_solver') == 'unified' else 25
         self.create_timer(1./self.cfg.get('sim_camera_hz', default_hz), self.expose)
 
+    def camera_info(self):
+        return CameraInfo(height=self.camera.height, width=self.camera.width, distortion_model='plumb_bob',
+                          d=self.camera.distortion.tolist(), k=self.camera.matrix.ravel().tolist())
+
     def joints(self, msg):
         try:
             q = [msg.position[msg.name.index(name)] for name in JOINTS]
-            self.feedback = (msg.header.stamp, matrix(self.model.pose(q)))
+            # Single-marker fixtures need FK only for the 30 Hz exposures.
+            self.feedback = (msg.header.stamp, q if self.single else matrix(self.model.pose(q)))
         except (ValueError, IndexError):
             return
         if self.reference_display is not None and self.reference_display.get_subscription_count():
@@ -217,6 +238,8 @@ class Fixture(Node):
 
     def status(self, msg):
         state = json.loads(msg.data)
+        if self.renderer and self.locked != state.get('visual_locked_id'):
+            self.processors['aruco'].detector.pnp.reset()
         self.target_type = state.get('visual_target_type', self.cfg['target'])
         self.locked = state.get('visual_locked_id')
         self.display_active = (state['active'] and state.get('guard_state') == 'running'
@@ -253,6 +276,8 @@ class Fixture(Node):
         self.visible = msg.data
 
     def set_aruco_ids(self, msg):
+        if self.single and len(msg.data) > 1:
+            return
         if len(msg.data) <= len(MARKER_OFFSETS_M) and all(0 <= i < self.dictionary_count for i in msg.data):
             self.aruco_ids = list(msg.data)
 
@@ -280,8 +305,7 @@ class Fixture(Node):
             corners = transform_points(pose, square_corners(size if size is not None else .060))
             if np.any(corners[:, 2] <= 0.) or pose[:3, 3] @ pose[:3, 2] >= 0.:
                 continue
-            projected = corners @ K.T
-            pixels = projected[:, :2]/projected[:, 2, None]
+            pixels = self.camera.project(corners)
             if self.images and marker_id not in self.textures:
                 self.textures[marker_id] = marker_texture(self.texture_dictionary, marker_id)
             yield marker_id, pose, pixels, corners, size
@@ -345,7 +369,8 @@ class Fixture(Node):
             offset[:3, :3] = Rotation.from_euler('x', wave*tilt, degrees=True).as_matrix()
         elif offset is None:
             name = sim_trajectory.scenario_name(self.cfg)
-            offset = sim_trajectory.offset_at(t, sim_trajectory.load()['profiles'][name])
+            offset = sim_trajectory.offset_at(t*self.cfg.get('sim_target_rate', 1.),
+                                               sim_trajectory.load()['profiles'][name])
         return offset
 
     def deliver(self):
@@ -365,6 +390,8 @@ class Fixture(Node):
         # Keep the camera topics available for independent recording.
         self.info.publish(info)
         for publisher, pixels, encoding in ((self.depth, metres, '32FC1'), (self.image, bgr, 'bgr8')):
+            if publisher is None:
+                continue
             if not self.processors or publisher.get_subscription_count():
                 msg = self.bridge.cv2_to_imgmsg(pixels, encoding=encoding)
                 msg.header = header
@@ -374,6 +401,8 @@ class Fixture(Node):
         if self.feedback is None or self.feedback[0] == self.last_stamp:
             return
         stamp, be = self.feedback
+        if self.single:
+            be = matrix(self.model.pose(be))
         self.last_stamp = stamp
         offset = self.board_offset(stamp.sec+1e-9*stamp.nanosec)
         cg = self.scene.camera_board(be, offset)
@@ -391,13 +420,21 @@ class Fixture(Node):
         if not self.visible:
             projected = []
         if self.images:
-            if aruco:
+            if self.renderer:
+                bgr = self.renderer.render(projected, self.textures)
+            elif aruco:
                 bgr = render_aruco(projected, self.textures, crop=bool(self.processors))
             else:
                 bgr = render_board(cg, self.cfg) if self.visible else np.full((480, 640, 3), 255, np.uint8)
             header = Header(stamp=stamp, frame_id=SIM_FRAME)
-            info = CameraInfo(header=header, height=480, width=640,
-                              distortion_model='plumb_bob', d=[0.]*5, k=K.ravel().tolist())
+            info = self.camera_info()
+            info.header = header
+            if self.renderer:
+                if self.replay is not None:
+                    self.replay.pending.append((ready, (header, info, bgr, None)))
+                else:
+                    self.publish_images(header, info, bgr, None)
+                return
             depth_markers = projected
             if self.replay is not None and aruco and self.visible:
                 depth_markers = list(self.projected_markers(depth_pose))

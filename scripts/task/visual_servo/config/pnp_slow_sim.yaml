@@ -1,0 +1,26 @@
+# 仅仿真。控制倍率 10%，目标用原速的 15% 走完相同路径。其余与 pnp_sim.yaml 一致。
+qp_common: true
+sim_servo: unified
+joint_filter: bounded
+pose_source: rgb_pnp
+pnp_solver: ippe_lm
+sim_normal_gain: 4.0
+metric_prediction_gain: 10.0
+mit_feedforward_gain: 1.0
+tracking_response_s: 0.055
+default_speed_scale: 0.10
+sim_target_rate: 0.15
+sim_local_rgbd: true
+sim_rgb_noise: pnp_static
+sim_camera_hz: 30
+sim_start_after_ready: true
+sim_dynamic_board: true
+sim_replay:
+  seed: 1213
+  noise_scale: 1.0
+  processing_ms: 18.0
+  joint_extra_ms: [10, 20, 5, 10, 5, 15]
+  drop_probability: 0.0
+  rgb_depth_skew_ms: 0.0
+  depth_step_mm: 0.0
+  depth_holes: 0.0

@@ -1,0 +1,9 @@
+# 低延迟对照，尚未实机验收。
+# D405 实机预测跟踪。由命令行传入实测 TCP 和手眼标定。
+joint_solver: unified
+joint_filter: bounded
+normal_gain: 2.5
+# Logged jog → encoder delays 55–85 ms. Separate from exposure age.
+tracking_response_s: 0.065
+qp_common: true
+default_speed_scale: 0.10

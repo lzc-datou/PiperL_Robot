@@ -14,13 +14,15 @@ def aruco_dictionary(name):
     return aruco.getPredefinedDictionary(getattr(aruco, name))
 
 
-def corner_detector(dictionary):
+def corner_detector(dictionary, *, threshold_windows=None):
     import cv2
 
     aruco = cv2.aruco
     modern = hasattr(aruco, 'ArucoDetector')
     params = aruco.DetectorParameters() if modern else aruco.DetectorParameters_create()
     params.cornerRefinementMethod = aruco.CORNER_REFINE_SUBPIX
+    if threshold_windows is not None:
+        params.adaptiveThreshWinSizeMin, params.adaptiveThreshWinSizeMax, params.adaptiveThreshWinSizeStep = threshold_windows
     detect = (aruco.ArucoDetector(dictionary, params).detectMarkers if modern else
               lambda image: aruco.detectMarkers(image, dictionary, parameters=params))
 

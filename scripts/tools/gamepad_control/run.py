@@ -53,7 +53,7 @@ def _acquire(mode,can_port):
     handles=[]
     try:
         for name in names:
-            handle=(Path('/tmp')/name).open('a')
+            handle=open(Path('/tmp')/name, 'a', opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600))
             handles.append(handle)
             try: fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError: raise RuntimeError('已有伺服任务或该 CAN 的控制任务运行')
@@ -130,8 +130,14 @@ def _run_stack(args,parser):
     port = load_config(servo_config)['can_port']
     command.append(f'config:={servo_config}')
     with ExitStack() as lifetime:
-        for handle in _acquire(args.mode,port):
+        leases = _acquire(args.mode, port)
+        for handle in leases:
             lifetime.callback(handle.close)
+        if args.mode == 'real':
+            from scripts.tools.gamepad_control.panel_link import advertise, SESSION
+            os.environ[SESSION] = advertise(leases[-1])
+            lifetime.callback(leases[-1].truncate, 0)
+            lifetime.callback(os.environ.pop, SESSION, None)
         # Qt and ROS initialization can fail. Finish all UI setup before any
         # independent ROS processes exist, and register every cleanup at once.
         app=QtWidgets.QApplication(sys.argv[:1])

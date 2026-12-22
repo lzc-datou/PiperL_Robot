@@ -453,10 +453,75 @@ def read_pose(pose):
     return matrix([p.x, p.y, p.z, q.x, q.y, q.z, q.w])
 
 
+class ExposureJoints:
+    """Read-only dense joint samples, never a source of execution feedback."""
+    def __init__(self, model):
+        from servo_tracking.core import FreshJoints
+        self.latest = FreshJoints()
+        self.model = model
+        self.samples = deque(maxlen=64)
+
+    def record(self, msg):
+        stamp = stamp_seconds(msg)
+        previous = self.latest.stamp
+        self.latest.update(msg.name, msg.position, stamp)
+        if self.latest.error:
+            self.samples.clear()
+        elif stamp > previous:
+            self.samples.append((stamp, self.latest.q))
+
+    def narrow(self, bracket, stamp):
+        # Fill holes only inside the trusted feedback bracket. No future
+        # extrapolation or extension of the control feedback deadline.
+        if len(bracket) != 2 or bracket[1][0] == stamp:
+            return bracket
+        before, after = bracket
+        for ts, q in reversed(self.samples):
+            if ts <= before[0]:
+                break
+            if ts >= after[0]:
+                continue
+            if ts == stamp:
+                return [(ts, matrix(self.model.pose(q)))]
+            if ts < stamp:
+                before = ts, matrix(self.model.pose(q))
+                break
+            after = ts, matrix(self.model.pose(q))
+        return [before, after]
+
+
+class ExposureReader(ExposureJoints):
+    """Take a bounded, nonblocking batch only when a bracket needs it."""
+    def __init__(self, owner, topic, model):
+        from rclpy.node import Node
+        from sensor_msgs.msg import JointState
+        super().__init__(model)
+        self.node = Node('visual_exposure_history', context=owner.context,
+                         namespace=owner.get_namespace(), use_global_arguments=False,
+                         enable_rosout=False, start_parameter_services=False)
+        self.sub = self.node.create_subscription(JointState, owner.resolve_topic_name(topic), self.record, 32)
+
+    def narrow(self, bracket, stamp):
+        if len(bracket) == 2 and bracket[1][0] != stamp:
+            # As in rclpy.wait_for_message, but never wait. The dedicated
+            # subscription is owned only by this reader and is not spun.
+            with self.sub.handle:
+                for _ in range(32):
+                    item = self.sub.handle.take_message(self.sub.msg_type, self.sub.raw)
+                    if item is None:
+                        break
+                    self.record(item[0])
+        return super().narrow(bracket, stamp)
+
+    def close(self):
+        self.node.destroy_node()
+
+
 class Observations:
     def __init__(self, frame, cfg):
         self.frame, self.cfg = frame, cfg
         self.feedback = deque(maxlen=256)
+        self.exposure_joints = None
         self.last_input = 0.
         self.last_delayed = None
         self.pending = None
@@ -507,5 +572,7 @@ class Observations:
         while i > 0 and history[i-1][0] >= stamp:
             i -= 1
         bracket = [history[i]] if i == 0 else [history[i-1], history[i]]
+        if self.exposure_joints is not None:
+            bracket = self.exposure_joints.narrow(bracket, stamp)
         be, info = interpolate_transform(bracket, stamp, self.cfg['max_feedback_gap_s'])
         return stamp, received, be, target, info['bracket_gap_s']

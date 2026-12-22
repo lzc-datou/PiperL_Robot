@@ -93,8 +93,26 @@ class CurrentCommandTrackingTests(unittest.TestCase):
         msg.name = JOINTS.copy()
         msg.position = (self.actual + [displacement, 0., 0., 0., 0., 0.]).tolist()
         msg.header.stamp.sec = 1000
-        msg.header.stamp.nanosec = 10_000_000
+        self.wall.return_value = 1000.01+(self.now.return_value-100.)
+        msg.header.stamp.nanosec = round((self.wall.return_value-1000.)*1e9)
         return msg
+
+    def advance_to(self, displacement):
+        # The first command must match feedback. Exercise an existing stream
+        # at 1 rad/s, keeping the stationary feedback as the test reference.
+        self.g.on_commanded(self.commanded(0.))
+        for offset in np.arange(.01, displacement-.00001, .01):
+            self.now.return_value += .01
+            self.g.on_commanded(self.commanded(offset))
+        self.now.return_value += .01
+        self.g.driver_output.publish.reset_mock()
+        self.g.on_commanded(self.commanded(displacement))
+
+    def test_initial_lead_is_not_a_continuous_stream(self):
+        self.g.on_commanded(self.commanded(.05))
+        self.assertEqual(self.g.state, 'fault')
+        self.assertIn('首帧', self.g.reason)
+        self.g.driver_output.publish.assert_not_called()
 
     def test_valid_future_and_sampled_reference_can_both_lead_feedback(self):
         self.g.on_trajectory(self.trajectory)
@@ -102,7 +120,7 @@ class CurrentCommandTrackingTests(unittest.TestCase):
         self.g.output.publish.assert_called_once_with(self.trajectory)
         self.g.driver_output.publish.assert_not_called()
         # A legal current sampled command is not rejected merely for leading feedback.
-        self.g.on_commanded(self.commanded(.2))
+        self.advance_to(.2)
         self.assertEqual(self.g.state, 'running')
         self.g.driver_output.publish.assert_called_once()
 
@@ -134,12 +152,12 @@ class CurrentCommandTrackingTests(unittest.TestCase):
         np.testing.assert_array_equal(hold.points[0].velocities, np.zeros(6))
 
     def test_old_point_one_threshold_does_not_interrupt_tracking(self):
-        self.g.on_commanded(self.commanded(.100001))
+        self.advance_to(.100001)
         self.assertEqual(self.g.state, 'running')
         self.g.driver_output.publish.assert_called_once()
 
     def test_current_command_with_small_reference_lead_can_pass(self):
-        self.g.on_commanded(self.commanded(.05))
+        self.advance_to(.05)
         self.assertEqual(self.g.state, 'running')
         self.g.driver_output.publish.assert_called_once()
         np.testing.assert_allclose(self.g.driver_output.publish.call_args.args[0].position,

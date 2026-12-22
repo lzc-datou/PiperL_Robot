@@ -80,24 +80,26 @@ def test_verified_marker_swing_uses_irregular_interval_midpoints_and_resets():
     assert controller._marker_rotation_motion() is None
 
 
-def test_five_d_coupled_braking_honours_acceleration_and_remaining_roll():
+def test_five_d_coupled_braking_honours_acceleration_beyond_old_roll_limit():
     from scipy.spatial.transform import Rotation
-    from scripts.task.servo_tracking.task_priority import TaskPriority, ROLL_LIMIT
+    from scripts.task.servo_tracking.task_priority import TaskPriority
 
     cfg = dict(control=dict(independent_braking=False, position_normal=True, adaptive_estimator=True),
                joint_acceleration=1.5, command_timeout=.2, trajectory_horizon=.3,
                rate=100., dls_damping=.02, dls_rotation_weight=.25)
-    actual = np.r_[np.zeros(3), Rotation.from_euler('z', 14., degrees=True).as_quat()]
+    actual = np.r_[np.zeros(3), Rotation.from_euler('z', 45., degrees=True).as_quat()]
     target = np.r_[np.zeros(6), 1.]
     priority = TaskPriority()
-    priority.previous = np.array([.12, -.1, 0., .21, 0., .055])
+    # Even after one deceleration step, axial speed exceeds the .04 rad/s
+    # coupled-ramp threshold. The accumulated angle cannot trigger this branch.
+    priority.previous = np.array([.12, -.1, 0., .21, 0., .08])
     jog, lo, hi = priority.solve(np.eye(6), np.zeros(6), Rotation.from_quat(actual[3:]).as_matrix(),
                                  -np.ones(6), np.ones(6), cfg, 1., True,
                                  (target, target, np.zeros(6)), actual)
     assert priority.metrics['coupled_ramp'] and priority.metrics['state'] == 'solved'
     assert np.all(jog >= lo-1e-10) and np.all(jog <= hi+1e-10)
     assert np.max(abs(jog-priority.previous)) <= .015+1e-10
-    assert np.deg2rad(14.)+.3*jog[5] <= ROLL_LIMIT
+    assert jog[5] > 0.  # decelerate within the box, never clip to a roll budget
     np.testing.assert_allclose(jog[:2], [.105, -.085], atol=1e-10)
 
 
@@ -143,3 +145,26 @@ def test_rviz_audit_rejects_stale_targets_and_unpaired_feedback():
     bad = audit(wrong)
     assert bad['feedback_mismatches'] == bad['unmatched_inputs'] == bad['input_order_errors'] == 1
     assert audit(wrong+1.)['sample_age_median_ms'] is None
+
+
+def test_hold_uses_position_and_normal_only_in_five_axis_mode():
+    from scipy.spatial.transform import Rotation
+    target = np.r_[np.zeros(6), 1.]
+    state = SimpleNamespace(dragging=False, valid=True, valid_revision=1, revision=1,
+                            approved_target=target, hold_future=None, settle_since=0.,
+                            settle_q=np.zeros(6), hold_gate=Mock(), joint_epoch=1,
+                            config=dict(control=dict(position_normal=True),
+                                        hold_position_tolerance=.001, hold_orientation_tolerance=.01,
+                                        hold_joint_stability=.003, hold_settle_time=.3))
+    def hold(axis, normal_mode):
+        state.config['control']['position_normal'] = normal_mode
+        state.settle_q = np.zeros(6)
+        state.settle_since = 0.
+        measured = np.r_[np.zeros(3), Rotation.from_euler(axis, 75., degrees=True).as_quat()]
+        Backend.maybe_hold(state, np.zeros(6), measured)
+
+    hold('z', False)
+    hold('x', True)
+    state.hold_gate.call_async.assert_not_called()
+    hold('z', True)
+    state.hold_gate.call_async.assert_called_once()

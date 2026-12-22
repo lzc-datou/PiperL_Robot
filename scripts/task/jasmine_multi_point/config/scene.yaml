@@ -1,0 +1,9 @@
+# 默认只含基座安装平面上方 20 mm 的桌面包络。按现场另加障碍物。
+enabled: true
+objects:
+  - id: tabletop
+    shape: box
+    frame_id: base_link
+    dimensions_m: [4.0, 4.0, 2.0]
+    position_m: [0.0, 0.0, -0.98]
+    orientation_xyzw: [0.0, 0.0, 0.0, 1.0]

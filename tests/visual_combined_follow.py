@@ -138,8 +138,7 @@ def run(args):
         raise ValueError('仿真频率范围 0.05–0.8 Hz')
     child = subprocess.Popen([sys.executable, 'scripts/task/visual_servo/run.py', '--mode', 'sim',
         '--no-rviz', '--record-trial', *(['--predictive'] if args.predictive else []), '--config', str(args.config.resolve()), '--sim-input', args.input,
-        '--effector-type', 'd405_connector', '--handeye-dir', str(args.handeye_dir.resolve()),
-        *(['--tcp-file', str(args.tcp_file.resolve())] if args.tcp_file else []),
+        '--effector-type', 'd405_connector',
         *(['--velocity-servo'] if args.velocity_servo else [])], cwd=ROOT, start_new_session=True)
     probe = Probe(child)
     model = None
@@ -236,9 +235,6 @@ if __name__ == '__main__':
     parser.add_argument('--smooth-start', action='store_true')
     parser.add_argument('--frequency', type=float, default=.25)
     parser.add_argument('--input', choices=('image', 'pose'), default='image')
-    parser.add_argument('--handeye-dir', type=Path,
-                        default=ROOT/'scripts/tools/handeye_calibration/results/20261206_210625_540379')
-    parser.add_argument('--tcp-file', type=Path, help='显式覆盖 D405 模型前端圆孔 TCP')
     args = parser.parse_args()
     rclpy.init(args=[])
     try:

@@ -7,7 +7,7 @@ start_delay_s: 0.6  # 仅 sim_start_after_ready 开启时生效
 # sine 各轴为 [振幅, 频率 Hz, 初相位 °, 固定偏移]，后两项可省略，未写的轴为零。
 # ramp_s 让相位速度从零线性升至设定值，不改变振幅。初相位和偏移决定起点。
 profiles:
-  combined:
+  combined: &combined
     ramp_s: 1
     sine:
       x:  [36, 0.125]
@@ -16,6 +16,18 @@ profiles:
       rx: [12, 0.125]
       ry: [7, 0.25]
       rz: [25, 0.125]
+
+  # 宽幅往返，用同一峰速区分高速平移与小半径换向。含深度和三轴转动。
+  sweep:
+    ramp_s: 2.4
+    ramp_shape: cosine
+    sine:
+      x:  [32, 0.125]
+      y:  [86, 0.25]
+      z:  [16, 0.125]
+      rx: [3, 0.125]
+      ry: [4, 0.25]
+      rz: [12, 0.125]
 
   # 半径 20 mm，4 秒一圈，从原点出发，圆心在 Y = -20 mm。
   circle:
@@ -26,7 +38,7 @@ profiles:
 
   # 关键帧每行 [时间 s, x, y, z, rx, ry, rz]，逐列线性插值。
   # 时间从 0 递增。loop 为 true 时首尾位姿需相同，否则到终点后保持。
-  translate:
+  translate: &translate
     loop: true
     keyframes:
       - [0,   0,   0, 0, 0, 0, 0]
@@ -38,6 +50,11 @@ profiles:
       - [7,   0,   0, 0, 0, 0, 0]
       - [8,   0,   0, 0, 0, 0, 0]
 
+  # 额外对照。相同折点、周期和峰速，每个速度突变前后各 0.4 s 用半余弦平滑。
+  smooth_translate:
+    <<: *translate
+    blend_s: 0.8
+
   still:
     sine: {}
   micro:
@@ -46,9 +63,19 @@ profiles:
   tilt:
     ramp_s: 1
     sine: {rx: [9, 0.125]}
-  reversal:
+  reversal: &reversal
     ramp_s: 1
     sine: {y: [18, 0.375]}
+
+  # 独立对照。振幅和频率保持不变，相位加速度在起步与过渡结束时连续。
+  smooth_combined:
+    <<: *combined
+    ramp_s: 1.6
+    ramp_shape: cosine
+  smooth_reversal:
+    <<: *reversal
+    ramp_s: 1.6
+    ramp_shape: cosine
 
   legacy:
     rotation_order: xyz  # 外旋，保留普通演示的原始姿态

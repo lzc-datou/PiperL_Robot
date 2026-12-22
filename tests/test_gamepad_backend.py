@@ -79,7 +79,7 @@ def message(sequence=3, *, axes=(0.,)*4, dpad=(0,)*4, lb=False, b=False, home=Fa
 
 
 class GamepadCalibrationReturnTests(unittest.TestCase):
-    def test_teach_return_pins_slider_speed_and_b_locks(self):
+    def test_teach_return_pins_slider_speed_and_b_stops(self):
         for speed in (.05, .36, 1.):
             state = backend()
             state.model = RobotModel(URDF.read_text(), tip='link6')
@@ -95,7 +95,7 @@ class GamepadCalibrationReturnTests(unittest.TestCase):
             plan = state.home_client.call_async.call_args.args[0]
             self.assertEqual((plan.purpose, plan.speed_scale, plan.target_revision), ('teach_return', speed, 42))
             state.on_input(message(b=True))
-            self.assertEqual((state.after_stop, state.calibration_return.state), ('LOCKED', 'stopped'))
+            self.assertEqual((state.after_stop, state.calibration_return.state), ('ARMED', 'stopped'))
 
     def test_saved_goal_launches_from_the_click_with_neutral_gamepad(self):
         state = backend()
@@ -625,7 +625,7 @@ class GamepadBackendStopTests(unittest.TestCase):
         state._request_guard.assert_called_once_with(False)
 
     def test_lb_b_disconnect_each_revoke_without_waiting_for_the_filter(self):
-        for msg, destination in ((message(), 'ARMED'), (message(b=True, lb=True), 'LOCKED'),
+        for msg, destination in ((message(), 'ARMED'), (message(b=True, lb=True), 'ARMED'),
                                  (message(connected=False), 'LOCKED')):
             state = backend('ACTIVE'); state._begin_stop = Mock()
             state.on_input(msg)

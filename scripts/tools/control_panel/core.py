@@ -7,10 +7,7 @@ import subprocess
 import time
 
 CAN_FRAME = struct.Struct('=IB3x8s')
-# Match pyAgxArm v188/v189 move_mit and its duplicate-frame throttle.
-# 0x32 is the SDK's default mode field. MIT velocity is in the six axis frames.
-MIT_MODE_FRAME = (0x151, bytes.fromhex('010632AD00000000'))
-MIT_MODE_INTERVAL = .100
+DEFAULT_HOME_SPEED = 10
 COMMANDS = {
     'enable': (0x471, bytes.fromhex('0702000000000000')),
     'stop': (0x150, bytes.fromhex('0100000000000000')),
@@ -23,7 +20,7 @@ def command_frame(command):
     return CAN_FRAME.pack(identifier, 8, payload)
 
 
-def home_frames(speed=10):
+def home_frames(speed=DEFAULT_HOME_SPEED):
     """MoveJ to zero angles, without modifying joint calibration."""
     if type(speed) is not int or not 1 <= speed <= 100:
         raise ValueError('回零速度比例必须为 1–100 的整数')
@@ -133,44 +130,3 @@ class CanTransport:
 
     def close(self):
         self.tx.close()
-
-
-class CanFeedback:
-    """Temporary, filtered receiver for a single enable/home operation."""
-    # Observe competing control traffic during the preflight window. Once
-    # sending starts, the separate TX socket also loops our own frames back.
-    CONTROL_IDS = (*range(0x151, 0x158), *range(0x15A, 0x160))
-    IDS = (0x2A1, 0x2A5, 0x2A6, 0x2A7, *range(0x251, 0x257),
-           *range(0x261, 0x267), *CONTROL_IDS)
-
-    def __init__(self, channel, socket_factory=None):
-        factory = socket.socket if socket_factory is None else socket_factory
-        self.rx = factory(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
-        try:
-            # Match standard data frames. CAN_ERR_FLAG must NOT be in this
-            # mask: SocketCAN routes such filters to the error receive list.
-            # Error reception is disabled by default, independently of this.
-            mask = socket.CAN_EFF_FLAG | socket.CAN_RTR_FLAG | socket.CAN_SFF_MASK
-            filters = b''.join(struct.pack('=II', identifier, mask)
-                               for identifier in self.IDS)
-            self.rx.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER, filters)
-            self.rx.settimeout(0.02)
-            self.rx.bind((channel,))
-        except Exception:
-            self.rx.close()
-            raise
-
-    def receive(self):
-        try:
-            frame = self.rx.recv(CAN_FRAME.size)
-        except socket.timeout:
-            return None
-        if len(frame) != CAN_FRAME.size:
-            return None
-        identifier, length, payload = CAN_FRAME.unpack(frame)
-        if identifier not in self.IDS or length != 8:
-            return None
-        return identifier, payload
-
-    def close(self):
-        self.rx.close()

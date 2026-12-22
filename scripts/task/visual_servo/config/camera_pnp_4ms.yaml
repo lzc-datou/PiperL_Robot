@@ -1,0 +1,6 @@
+# D405 定曝光对照。与 8 ms 档保持相同增益和时钟设置。
+enable_sync: false
+depth_module.global_time_enabled: false
+depth_module.enable_auto_exposure: false
+depth_module.exposure: 4000
+depth_module.gain: 64

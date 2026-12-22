@@ -21,8 +21,12 @@ class ServoHomeTests(unittest.TestCase):
         self.now = patch('scripts.task.servo_tracking.node.time.monotonic', return_value=100.).start()
         self.addCleanup(patch.stopall)
 
-    def state(self, **changes):
+    def state(self, *, j2_zero_edge=False, **changes):
         state, raw = raw_reset.ServoRawResetTests.state(self, [0., 1.4, -1.2, .3, 1., 0.])
+        if j2_zero_edge:
+            # Exercise the zero-at-hard-limit case even with a URDF that lets
+            # J2 travel below zero. Only the per-test model uses this boundary.
+            state.model.lower[1] = 0.
         state.active = True
         state.target = state.model.pose(raw)
         state.approved_target = state.target.copy()
@@ -50,7 +54,7 @@ class ServoHomeTests(unittest.TestCase):
     def test_home_revokes_tracking_and_waits_for_closed_barrier_then_requests_hard_bound_zero(self):
         for mode in ('servo', 'point'):
             with self.subTest(mode=mode):
-                state = self.state(control_mode=mode)
+                state = self.state(control_mode=mode, j2_zero_edge=True)
                 self.assertEqual(state.model.condition_number(np.zeros(6)), float('inf'))
                 with self.assertRaises(ValueError):
                     state.model.check_joints(np.zeros(6), state.config['joint_margin'])
@@ -94,7 +98,7 @@ class ServoHomeTests(unittest.TestCase):
                 if failure == 'stale':
                     state.feedback.get.side_effect = ValueError('关节反馈缺失或超时')
                 elif failure == 'outside':
-                    state.feedback.get.return_value = np.array([0., -.004, 0., 0., 0., 0.])
+                    state.feedback.get.return_value = np.array([0., state.model.lower[1] - .01, 0., 0., 0., 0.])
                 elif failure == 'nonfinite':
                     state.feedback.get.return_value = np.array([float('nan')] * 6)
                 else:
@@ -132,7 +136,7 @@ class ServoHomeTests(unittest.TestCase):
         state.begin_tracking.assert_not_called()
 
     def test_other_joint_goals_keep_margin_and_mode_switch_cancels_queued_home(self):
-        state = self.state()
+        state = self.state(j2_zero_edge=True)
         with self.assertRaises(ValueError):
             Backend.queue_joint_plan(state, np.zeros(6), 'point')
         Backend.home_service(state, None, NS())

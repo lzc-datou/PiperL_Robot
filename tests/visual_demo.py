@@ -26,8 +26,24 @@ from tests.visual_acceptance import evaluate, peak_roll
 
 def reference_offset(meta, t):
     if 'profile' in meta:
-        return sim_trajectory.offset_at(t, meta['profile'])
+        return sim_trajectory.offset_at(t*meta.get('target_rate', 1.), meta['profile'])
     return sim_trajectory.demo_offset(t, dynamic=True, scenario=meta.get('scenario', 'combined'))
+
+
+def verify_tool(links, poses, profile):
+    """Cross-check URDF tcp_link with the selected physical point and axes."""
+    if profile is not None:
+        flange_tcp = np.eye(4)
+        flange_tcp[:3, :3] = Rotation.from_quat(profile['orientation_xyzw']).as_matrix()
+        flange_tcp[:3, 3] = profile['position_m']
+        if not np.allclose(links @ flange_tcp, poses, atol=1e-7, rtol=0.):
+            raise ValueError('工作 TCP 与法兰和标定档案不符')
+    else:
+        # The legacy connector's local +Y runs through the front rim.
+        rim = (links @ np.array([0., .082, -.060, 1.]))[:, :3]
+        if (not np.allclose(poses[:, :3, 3], rim, atol=1e-7, rtol=0.) or
+                not np.allclose(poses[:, :3, 2], links[:, :3, 1], atol=1e-7, rtol=0.)):
+            raise ValueError('工作 TCP 或 Z 轴与连接件前端圆孔不符')
 
 
 def score(directory):
@@ -137,12 +153,12 @@ def run(args):
     if (domain not in ('92', '94') or not cfg.get('sim_dynamic_board') or cfg['target'] != 'aruco'
             or cfg['tracking_mode'] != 'normal_align' or not 1 <= args.cycles <= 12):
         raise ValueError('请使用独立 Domain 92/94，动态 ArUco 仿真，1–12 周期')
+    profile = None
     child = subprocess.Popen([sys.executable, 'scripts/task/visual_servo/run.py', '--mode', 'sim',
         *([] if args.rviz else ['--no-rviz']), '--record-trial', *([] if args.legacy else ['--predictive']), '--config', str(args.config.resolve()),
-        '--sim-input', args.input, '--effector-type', 'd405_connector', '--handeye-dir',
-        'scripts/tools/handeye_calibration/results/20261206_210625_540379',
-        '--velocity-servo'], cwd=ROOT, start_new_session=True)
-    probe = Probe(child)
+        '--sim-input', args.input, '--effector-type', 'd405_connector',
+        '--velocity-servo', '--executor', cfg.get('tracking_executor', 'mit')], cwd=ROOT, start_new_session=True)
+    probe = Probe(child, record_joints=args.record_joints)
     model, mount, epoch = None, None, []
     displayed = []
     paired = args.rviz and args.input == 'image' and cfg.get('sim_local_rgbd')
@@ -167,7 +183,7 @@ def run(args):
                    probe.guard.get('visual_mode'), 40, '仿真反馈与 Guard')
         base = matrix(model.pose(probe.q.copy()))
         probe.owns = True
-        probe.marker_list = [100, 200]
+        probe.marker_list = [100] if cfg.get('pose_source') in ('rgb_pnp', 'sim_current') else [100, 200]
         probe.wait(lambda: probe.status.get('servo_ready') and probe.start.service_is_ready()
                    and probe.count_subscribers('/piper_servo/arm_controller/joint_trajectory') == 1
                    and probe.status.get('source_ok') and 100 in probe.status.get('visual_detected_ids', []),
@@ -193,6 +209,10 @@ def run(args):
             probe.set_pose([0., 0., .092], 0.)
         ready_at = time.monotonic()+1.5
         probe.wait(lambda: time.monotonic() >= ready_at, 3, '仿真连接稳定')
+        if cfg.get('pose_source') in ('rgb_pnp', 'sim_current'):
+            # The switch service can reply before MoveIt's state monitor has
+            # received its first post-start update. Never arm a stalled mock.
+            probe.wait(lambda: probe.servo_status is not None, 5, '等待仿真 Servo 首个状态')
         reply = probe.call(probe.start, Trigger.Request())
         if not reply.success:
             raise RuntimeError(reply.message)
@@ -223,9 +243,10 @@ def run(args):
             meta = dict(epoch=epoch[0], cycles=args.cycles, scenario=name,
                         profile=sim_trajectory.load()['profiles'][name], base=base.tolist(), distance=cfg['distance_m'],
                         config=str(args.config), legacy=args.legacy, source=args.input, rviz=args.rviz,
+                        target_rate=cfg.get('sim_target_rate', 1.),
                         speed_scale=args.speed_scale if args.speed_scale is not None else cfg['default_speed_scale'])
-            # Never truncate a custom keyframe path to the old 8 s window.
-            duration = sim_trajectory.trial_duration(meta['profile'], args.cycles)
+            # Cover the same path and phase at every target rate, with no time shift.
+            duration = sim_trajectory.trial_duration(meta['profile'], args.cycles)/meta['target_rate']
             meta['duration_s'] = duration
             (directory/'demo_reference.json').write_text(json.dumps(meta, indent=2))
             probe.wait(lambda: probe.get_clock().now().nanoseconds*1e-9 >= epoch[0]+duration+.3,
@@ -243,12 +264,27 @@ def run(args):
             probe.destroy_node()
     if args.stop_start:
         return stop_start_score(directory, stages, base)
+    if probe.joint_history:
+        # Retain each original sample received by the external test probe.
+        # Compute its FK after shutdown, outside the controller and ROS loop.
+        stamps, joints = zip(*probe.joint_history)
+        transforms = model.transforms(np.asarray(joints))
+        upstream = {}
+        if probe.mock_history:
+            times, raw = zip(*probe.mock_history)
+            raw = np.asarray(raw)
+            upstream = dict(mock_stamp_ns=np.asarray(times, np.int64), mock_q_rad=raw,
+                            mock_tcp_m=model.transforms(raw)[:, :3, 3])
+        np.savez_compressed(directory/'demo_joints.npz', stamp_ns=np.asarray(stamps, np.int64),
+                            q_rad=np.asarray(joints), tcp_m=transforms[:, :3, 3], axis=transforms[:, :3, 2],
+                            **upstream)
+        verify_tool(mount.transforms(np.asarray(joints)), transforms, profile)
     score(directory)
     if paired:
-        check_display(directory, model, mount, displayed, meta)
+        check_display(directory, model, mount, displayed, meta, profile)
 
 
-def check_display(directory, model, mount, displayed, meta):
+def check_display(directory, model, mount, displayed, meta, profile=None):
     start, base, duration = meta['epoch'], np.array(meta['base']), meta.get('duration_s', 8.*meta['cycles'])
     rows = [(t-start, age, msg) for t, age, msg in displayed if 0 <= t-start < duration]
     if len(rows) < 2:
@@ -263,13 +299,9 @@ def check_display(directory, model, mount, displayed, meta):
     actual = model.transforms(np.array([m.feedback for m in frames]))
     ghost = model.transforms(np.array([m.target for m in frames]))
     valid = np.array([m.has_target and m.solved for m in frames])
-    # Independent CAD reference. The connector's local +Y runs through the mouth.
     for keys, poses in [('feedback', actual), ('target', ghost)]:
         links = mount.transforms(np.array([getattr(m, keys) for m in frames]))
-        rim = (links @ np.array([0., .082, -.060, 1.]))[:, :3]
-        if (not np.allclose(poses[:, :3, 3], rim, atol=1e-7, rtol=0.) or
-                not np.allclose(poses[:, :3, 2], links[:, :3, 1], atol=1e-7, rtol=0.)):
-            raise ValueError('工作 TCP 或 Z 轴与连接件前端圆孔不符')
+        verify_tool(links, poses, profile)
     centers = truth+meta['distance']*n
     axis_mm = 1000.*np.linalg.norm(np.cross(centers-actual[:, :3, 3], actual[:, :3, 2]), axis=1)
 
@@ -295,7 +327,7 @@ def check_display(directory, model, mount, displayed, meta):
                if round(1e6*t) in feedback]
     if not checked or max(checked) > 1e-7:
         raise ValueError('原色机械臂与同时间戳的反馈正解不符')
-    print(f'工具口轴线距板中心 P95 {np.percentile(axis_mm,95):.3f} mm，最大绘制间隔 {1000*max(gaps):.1f} ms')
+    print(f'工作 TCP 轴线距板中心 P95 {np.percentile(axis_mm,95):.3f} mm，最大绘制间隔 {1000*max(gaps):.1f} ms')
     if max(gaps) > .25:
         raise ValueError('黄模采样中断超过 250 ms')
     print(f'RViz 同帧 {len(frames)} 帧，黄模偏差峰值 {max(target_mm):.6f} mm / {max(target_deg):.6f}°，'
@@ -311,6 +343,7 @@ if __name__ == '__main__':
     parser.add_argument('--speed-scale', type=float, help='模拟面板速度倍率，范围 0.1–1')
     parser.add_argument('--cycles', type=int, default=2)
     parser.add_argument('--input', choices=('image', 'pose'), default='image')
+    parser.add_argument('--record-joints', action='store_true', help='独立记录每条收到的模拟关节反馈并在退出后复算 FK')
     args = parser.parse_args()
     if args.speed_scale is not None and not .1 <= args.speed_scale <= 1.:
         parser.error('速度倍率须在 0.1–1 内')

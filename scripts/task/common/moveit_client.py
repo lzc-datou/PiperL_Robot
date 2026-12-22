@@ -349,6 +349,12 @@ class MoveItClient(RosContext):
         if max(abs(a-b) for a,b in zip(start,sample.q))>self.settings['start_tolerance_rad']:
             raise RuntimeError('Real arm moved after planning; replan required')
         if not self.execution.wait_for_server(timeout_sec=3): raise RuntimeError('ExecuteTrajectory action unavailable')
+        # Optional single-use observation check after discovery, before the
+        # standard cancellation, controller and start-position checks.
+        verify = getattr(self, 'before_send', None)
+        if verify is not None:
+            self.before_send = None
+            verify()
         # Discovery can block: recheck cancellation, feedback and external goals
         # after it, immediately before submitting any trajectory.
         self.tick(True)

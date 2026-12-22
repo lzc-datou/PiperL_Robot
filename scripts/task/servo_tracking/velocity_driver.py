@@ -1,4 +1,5 @@
 """Single CAN owner for position plans and guarded MIT tracking."""
+import json
 import time
 from functools import wraps
 import threading
@@ -68,7 +69,15 @@ class VelocityDriver(AgxArmRosNode):
 
     def _setup_subscribers(self):
         self.independent_hold = self.declare_parameter('mit_static_hold_monitor', False).value
-        self.create_subscription(JointState, 'control/joint_states', self._joint_states_callback, 1)
+        self.mit_only = self.declare_parameter('mit_only', False).value
+        if self.mit_only:
+            # Mode is an entry condition, never select a new mode on a loaded arm.
+            self.agx_arm.set_auto_set_motion_mode_enabled(False)
+            if self.agx_arm.get_auto_set_motion_mode_enabled():
+                raise RuntimeError('无法禁止 SDK 自动切换模式')
+            self.get_logger().info('MIT 独占：不订阅位置命令，不自动切换模式')
+        else:
+            self.create_subscription(JointState, 'control/joint_states', self._joint_states_callback, 1)
         if not callable(getattr(self.agx_arm, 'move_mit', None)):
             raise RuntimeError('当前固件 SDK 未提供 move_mit')
         self.fault_pub = self.create_publisher(String, 'control/mit_reference_fault', 1)
@@ -108,7 +117,7 @@ class VelocityDriver(AgxArmRosNode):
 
     @_serialized
     def _emergency_stop_callback(self, request, response):
-        if self.reference is not None:
+        if self.reference is not None or getattr(self, 'mit_only', False):
             self.velocity_fault('收到紧急停止请求')
         else:
             super()._emergency_stop_callback(request, response)
@@ -120,7 +129,22 @@ class VelocityDriver(AgxArmRosNode):
             raise ValueError('MIT 六轴角度反馈过期')
         return vector(sample.msg, 6)
 
+    def require_mit(self):
+        status = self.agx_arm.get_arm_status()
+        if status is None or not 0 <= time.time()-status.timestamp < self.timeout:
+            raise ValueError('MIT 模式反馈缺失或过期')
+        state = status.msg
+        if (state.ctrl_mode != 1 or state.mode_feedback != self.agx_arm.ARM_STATUS.ModeFeedback.MOVE_MIT
+                or state.arm_status != 0 or state.err_code):
+            raise ValueError(f'要求已处于正常 CAN MIT，当前 ctrl_mode={state.ctrl_mode}，'
+                             f'mode_feedback={state.mode_feedback}，arm_status={state.arm_status}，'
+                             f'err_code={state.err_code}，禁止带载切换')
+        if self.agx_arm.get_auto_set_motion_mode_enabled():
+            raise ValueError('SDK 自动切换模式未关闭')
+
     def write_reference(self, q, v):
+        if getattr(self, 'mit_only', False):
+            self.require_mit()
         if np.any(q < self.lower) or np.any(q > self.upper):
             raise ValueError('MIT 位置参考超出关节限位')
         if np.max(abs(q-self.measured_position())) > self.following_error:
@@ -135,7 +159,8 @@ class VelocityDriver(AgxArmRosNode):
         self.brake_start = time.monotonic()
         self.last_brake_tick = self.last_write_duration = 0.
         self.velocity_seen = None
-        self.get_logger().info('MIT 同模式制动，停稳后锁存位置参考')
+        goal, _ = self.brake.sample(self.brake.duration)
+        self.get_logger().info(f'MIT 同模式制动，停稳后锁存位置参考，预计终点(rad)={goal.tolist()}')
 
     def _abort_callback(self, request, response):
         self.velocity_fault('Guard 请求故障中止')
@@ -269,6 +294,13 @@ class VelocityDriver(AgxArmRosNode):
                         delta[1] = 0.
                     if 0. < measured[2] <= MIT_ZERO_START_TOLERANCE and position[2] == self.upper[2] == 0.:
                         delta[2] = 0.
+                if getattr(self, 'mit_only', False) and self.brake is not None:
+                    # The held PD error provides static load torque. Re-seeding
+                    # from the sagged measurement would remove it at every resume.
+                    if (np.any(self.reference[1]) or not np.array_equal(position, self.reference[0])
+                            or np.max(abs(measured-self.resume_measurement)) > .01):
+                        raise ValueError('MIT 恢复首帧与锁存参考不一致或实测位置已变化')
+                    delta = abs(measured-self.resume_measurement)
                 if np.any(velocity) or np.max(delta) > .01:
                     raise ValueError('MIT 首帧需要从静止反馈位置开始')
             self.write_reference(position, velocity)
@@ -280,6 +312,8 @@ class VelocityDriver(AgxArmRosNode):
 
     @_serialized
     def _joint_states_callback(self, msg):
+        if getattr(self, 'mit_only', False):
+            return
         if not self.control_enabled or getattr(self, 'mit_fault_reason', ''):
             return
         stamp = msg.header.stamp.sec + 1e-9*msg.header.stamp.nanosec
@@ -306,6 +340,19 @@ class VelocityDriver(AgxArmRosNode):
         if request.data and getattr(self, 'mit_fault_reason', ''):
             response.success, response.message = False, self.mit_fault_reason
             return response
+        if request.data and getattr(self, 'mit_only', False):
+            if self.control_enabled:
+                response.success, response.message = False, 'MIT 控制门已开启，拒绝重复接管'
+                return response
+            try:
+                self.require_mit()
+                self.resume_measurement = self.measured_position()
+                if self.brake is not None and (self.last_brake_tick <= 0. or
+                        self.last_brake_tick < self.brake.duration or np.any(self.reference[1])):
+                    raise ValueError('等待 MIT 制动末帧写入')
+            except Exception as exc:
+                response.success, response.message = False, str(exc)
+                return response
         if not request.data:
             self.begin_brake()
         elif self.brake is not None:
@@ -320,6 +367,10 @@ class VelocityDriver(AgxArmRosNode):
         response = super()._control_gate_callback(request, response)
         if request.data and response.success:
             self.permit_stamp = self.get_clock().now().nanoseconds*1e-9
+            if getattr(self, 'mit_only', False):
+                held = None if self.brake is None else self.reference[0].tolist()
+                response.message = json.dumps({'mit_hold_rad': held}, allow_nan=False)
+                self.get_logger().info(f'MIT 已确认，开门实测={self.resume_measurement.tolist()}，锁存={held}')
         return response
 
     @_serialized
@@ -334,6 +385,12 @@ class VelocityDriver(AgxArmRosNode):
             return response
         if self.brake is not None:
             response.success, response.message = True, 'MIT 制动已受理，停稳状态由反馈确认'
+            return response
+        if getattr(self, 'mit_only', False):
+            # A stop can arrive before the first accepted reference. Do not
+            # seize control from an unknown owner or invoke the position API.
+            response.success = False
+            response.message = '尚无已接管的 MIT 参考，未下发位置命令，无法确认保持'
             return response
         result = super()._hold_position_callback(request, response, close_gate=close_gate)
         if not result.success:

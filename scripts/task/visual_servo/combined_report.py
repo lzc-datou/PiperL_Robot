@@ -1,5 +1,6 @@
 """Measure observed board-to-TCP error at exposure time in a recorded session."""
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 
@@ -22,6 +23,8 @@ def score(directory):
             if a.get('generation') == b.get('generation') and a.get('target_id') == b.get('target_id')]
     result = dict(reference=('simulated observation at exposure' if info.get('mode') == 'sim'
                             else 'D405 observation at exposure'), tracking_mode=cfg['tracking_mode'],
+                  pose_source=cfg.get('pose_source', 'depth'),
+                  rejections=dict(Counter(r['cause'] for r in records if r.get('event') == 'marker_rejected')),
                   observation_gaps_over_100ms=sum(g > .1 for g in gaps),
                   expired_ticks=sum(r.get('feedforward_state') == 'expired' for r in ticks),
                   view_limited_ticks=sum(bool(r.get('view_limited')) for r in ticks),
@@ -31,6 +34,13 @@ def score(directory):
                   joint_limited_ticks=sum(min(r['joint_bound_scale'], r['joint_constraint_scale']) < .999999
                                           for r in ticks),
                   longest_valid_observation_gap_s=float(max(gaps)) if len(gaps) else None)
+    reprojection = [r['reprojection_px'] for r in valid if r.get('reprojection_px') is not None]
+    if reprojection:
+        result['reprojection_px_p50_p95'] = np.percentile(reprojection, [50, 95]).tolist()
+    brackets = [1000.*r['bracket_s'] for r in valid if r.get('bracket_s') is not None]
+    if brackets:
+        result.update(bracket_ms_p50_p95=np.percentile(brackets, [50, 95]).tolist(),
+                      exact_brackets=brackets.count(0.))
     commands = [r for r in records if r.get('event') == 'tracked_command']
     for key in ('exposure_to_command_s', 'receive_to_approval_s', 'approval_to_command_s'):
         samples = [1000.*r[key] for r in commands if r.get(key) is not None and np.isfinite(r[key])]
@@ -69,7 +79,8 @@ def score(directory):
         mm = 1000*np.linalg.norm(pose[:, :3]-target, axis=1)
         axis = Rotation.from_quat(pose[:, 3:]).apply([0, 0, 1])
         angles = np.rad2deg(np.arccos(np.clip((axis*normal).sum(axis=1), -1, 1)))
-        result.update(position_p95_mm=float(np.percentile(mm, 95)), position_max_mm=float(mm.max()),
+        result.update(position_rms_mm=float(np.sqrt(np.mean(mm**2))),
+                      position_p95_mm=float(np.percentile(mm, 95)), position_max_mm=float(mm.max()),
                       within_1mm_fraction=float(np.mean(mm < 1.)),
                       within_10mm_fraction=float(np.mean(mm <= 10)), normal_p95_deg=float(np.percentile(angles, 95)),
                       normal_max_deg=float(angles.max()))

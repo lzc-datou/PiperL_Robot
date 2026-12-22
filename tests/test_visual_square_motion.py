@@ -86,3 +86,14 @@ def test_preview_keeps_hard_interval_and_infeasible_brake():
     assert abs(step[0]-.05) <= .0150001
     step = solve(qp, [.1, 0., 0., 0., 0., 0.], lower=np.r_[.08, -np.ones(5)])
     assert qp.metrics['state'] == 'brake' and not np.any(step)
+
+
+def test_correlated_center_preserves_quiet_axes_and_resets_after_loss():
+    motion = SquareMotion(correlated=True)
+    n = np.array([0., 0., 1.])
+    for t in np.arange(100)/30:
+        sample = motion.update(t, np.array([.02*t, .1, .2]), n)
+    p, v, a, *_ = sample
+    assert .012 < v[0] < .027
+    np.testing.assert_allclose(v[1:], 0., atol=1e-10)
+    assert motion.update(4., p, n) is None

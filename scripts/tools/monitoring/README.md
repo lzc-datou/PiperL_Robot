@@ -1,6 +1,6 @@
 # 机械臂监控与点位保存工具
 
-被动监听 SocketCAN 关节反馈并计算实时 TCP 位姿，支持示教存点、手动关节范围记录和手柄链路只读采样。使用前需通过 [控制面板](../control_panel/README.md) 连接 CAN。
+被动监听 SocketCAN 关节反馈并计算实时 TCP 位姿，支持示教存点、手动关节范围记录和手柄链路只读采样。依赖关节反馈的功能需先通过 [控制面板](../control_panel/README.md) 连接 CAN。第 4 节的花苞预览只需相机。
 
 ## 1. 实时关节与 TCP 监控（示教存点）
 
@@ -20,12 +20,13 @@ PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/tools/monitori
 
 ### 选择和核对 TCP
 
-| 方式 | TCP 来源 | 手柄切换后的行为 |
-|---|---|---|
-| 默认本地 FK | [servo_tracking/config/config.yaml](../../task/servo_tracking/config/config.yaml) 的 `tcp_offset`，与手柄启动时一致 | 固定 |
-| `--tcp-profile 名称` | [手柄 TCP 档案](../gamepad_control/config/tcp_profiles.yaml) 或内置档案，`flange` 表示法兰中心 | 固定，找不到名称时退出 |
-| `--follow-gamepad` | 订阅同域 `/piper_servo/gamepad/backend_status` 的 `active_tcp` | 收到有效切换后重新计算 FK，重新累计停稳时间 |
-| `--fk-source moveit` | 运行中 MoveIt 模型的指定连杆 | 遵循模型定义 |
+
+| 方式                 | TCP 来源                                                                                                            | 手柄切换后的行为                            |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
+| 默认本地 FK          | [servo_tracking/config/config.yaml](../../task/servo_tracking/config/config.yaml) 的 `tcp_offset`，与手柄启动时一致 | 固定                                        |
+| `--tcp-profile 名称` | [手柄 TCP 档案](../gamepad_control/config/tcp_profiles.yaml) 或内置档案，`flange` 表示法兰中心                      | 固定，找不到名称时退出                      |
+| `--follow-gamepad`   | 订阅同域 `/piper_servo/gamepad/backend_status` 的 `active_tcp`                                                      | 收到有效切换后重新计算 FK，重新累计停稳时间 |
+| `--fk-source moveit` | 运行中 MoveIt 模型的指定连杆                                                                                        | 遵循模型定义                                |
 
 两个 TCP 选项互斥，仅适用于启用点位的本地 FK 和 `--tcp tcp_link`。跟随模式需加载 ROS 环境，移除 `--python-only`。只有一个发布者、模式为 `real`、CAN 端口匹配且消息在 350 ms 内时才采用手柄状态。发布者切换、消息过期或来源冲突时暂停新存点，等待下一条有效状态。此时仍可查看关节读数，工具不会改用默认 TCP。终端显示 TCP 名称、相对法兰的 XYZ（mm）和 RPY（度），便于与手柄核对。
 
@@ -66,6 +67,22 @@ PIPERL_ROS_DOMAIN_ID=64 bash scripts/piperl/run.sh python scripts/tools/monitori
 ```
 
 默认输出到 `outputs/gamepad_control/traces/<时间>/`（`trace.jsonl` + `summary.json`，`--duration` 最大 60 秒，可用 `--output-dir <目录>` 指定新目录，`--help` 查看完整参数）。
+
+## 4. D405 茉莉花实时识别与跟踪
+
+在本机图形桌面、仓库根目录运行。使用现有 D405 驱动、`outputs/jasmine/venv` 和 [茉莉花模型](../jasmine_edge_kit/README.md)。无需 CAN 或机械臂使能。两个终端的 ROS Domain 必须一致。已经在域 64 运行 D405 标定预览时沿用该彩色流，跳过第一条。
+
+```bash
+# 终端 1，仅启动 D405 彩色流
+PIPERL_ROS_DOMAIN_ID=64 bash scripts/tools/handeye_calibration/run.sh camera --color-only
+
+# 终端 2，订阅已有彩色图，默认域 64、CUDA 0
+bash scripts/tools/monitoring/jasmine_view.sh
+```
+
+`jasmine_view.sh` 加载 ROS 和推理环境。`jasmine_view.py` 按手眼配置订阅彩色话题，默认是 `/handeye/handeye_d405/color/image_raw`。绿色表示成熟花苞，橙色表示青蕾，蓝色表示开放花。框上标有 BoT-SORT 轨迹 ID、预测类别和置信度。只显示当前帧确认的轨迹。遮挡可能造成 ID 变化或误关联。窗口只做二维预览，不计算深度、不请求运动、不保存图像。若一直等待，核对相机日志和两个终端的域号。
+
+可加 `--min-confidence 0.6` 减少显示框，默认 0.25，模型和跟踪参数保持不变。没有可用 GPU 时可加 `--device cpu`。预览窗口按 Q 或 Esc 退出，终端 1 用 Ctrl+C 关闭本次启动的相机。
 
 ## 常用参数与文件
 

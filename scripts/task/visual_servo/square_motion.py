@@ -32,7 +32,7 @@ def square_axis(corners, depth_axis):
     return n if n@depth_axis > .94 else None
 
 
-def motion_fit(t, values, sigma, length, *, tilt=False):
+def motion_fit(t, values, sigma, length, *, tilt=False, correlated=False):
     """Local Gaussian-process derivatives. Suppress unresolved motion directions."""
     mean = values.mean(0)
     centered = values-mean
@@ -55,12 +55,23 @@ def motion_fit(t, values, sigma, length, *, tilt=False):
     if tilt:
         weight = np.clip((power/sigma**2-1.5)/2.5, 0., 1.)
     excitation = np.clip((power[-1]/sigma**2-15.)/35., 0., 1.)
-    weight = np.maximum(weight, .85*excitation)
+    if correlated:
+        # Preserve minor motion axes only if their variance exceeds the noise
+        # floor. A single large translation must not amplify transverse noise.
+        weight = np.maximum(weight, excitation*np.clip((power/sigma**2-1.)/3., 0., 1.))
+    else:
+        weight = np.maximum(weight, .85*excitation)
     if not np.any(weight):
         return mean, np.zeros(3), np.zeros(3)
     decay = length**-2
     kernel = np.exp(-.5*decay*(t[:, None]-t)**2)
-    kernel.flat[::len(t)+1] += .002
+    if correlated:
+        # D405 centres contain both independent scatter and bursts spanning
+        # roughly two exposures. Use elapsed time even when frames drop.
+        kernel += .0015*np.exp(-.5*((t[:, None]-t)/.066)**2)
+        kernel.flat[::len(t)+1] += .0015
+    else:
+        kernel.flat[::len(t)+1] += .002
     # Small coherent motions need stronger derivative regularization.
     coeff = np.linalg.solve(kernel, coords)
     slow = (1.-excitation)*np.clip((6.-power/sigma**2)/4., 0., 1.)
@@ -76,8 +87,9 @@ def motion_fit(t, values, sigma, length, *, tilt=False):
 
 
 class SquareMotion:
-    def __init__(self):
-        self.history = deque(maxlen=60)
+    def __init__(self, *, correlated=False):
+        self.correlated = correlated
+        self.history = deque(maxlen=90 if correlated else 60)
         self.quiet_since = None
         self.anchor = None
 
@@ -90,7 +102,8 @@ class SquareMotion:
         if len(stamps) < 2:
             return None
         t = np.asarray(stamps)-stamp
-        p, v, a = motion_fit(t, np.asarray(points), .00125, .91)
+        p, v, a = motion_fit(t, np.asarray(points), .00125, 1. if self.correlated else .91,
+                             correlated=self.correlated)
         n, w, alpha = motion_fit(t, np.asarray(normals), .004, .90, tilt=True)
         n /= np.linalg.norm(n)
         w -= n*(w@n)

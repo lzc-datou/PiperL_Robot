@@ -13,26 +13,28 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from PyQt5 import QtWidgets
+from scripts.tools.control_panel.backend import PORT_BUSY, command_message
+from scripts.tools.control_panel.core import COMMANDS, DEFAULT_HOME_SPEED, home_frames
 
 
 class PreviewBackend:
     demo = True
-    home_speed = 10
+    home_speed = DEFAULT_HOME_SPEED
 
     def __init__(self, scenario):
-        connected = scenario in ('connected', 'busy')
+        connected = scenario != 'normal'
         self.events = queue.Queue()
         self.state = dict(interfaces={'can0': (connected, 1000000, 'ERROR-ACTIVE' if connected else 'STOPPED'),
                                      'can1': (False, 1000000, 'STOPPED')},
                           channel='can0', scanned=True, can_connect=not connected,
-                          connected=connected, busy=scenario == 'busy')
+                          connected=connected, busy=scenario == 'busy', coordinated=scenario == 'coordinated')
         messages = {
-            'normal': 'can0 未启用，请点击 CAN 连接',
-            'connected': '已接入 can0',
-            'busy': '正在恢复 CAN / MOVE J 模式，等待控制器正常与六轴使能反馈。请等待本次操作完成。',
-            'error': ('使能确认失败：关节反馈超时。当前没有收到完整的控制器模式与六轴使能反馈，'
-                      '请检查适配器、线缆和机械臂供电。确认旧控制任务已经结束，再检查现场状态；'
-                      '不要通过反复点击回零或重置来确认连接。'),
+            'normal': 'can0 未启用',
+            'connected': 'can0 已连接',
+            'coordinated': '机械臂使能已确认 · 六轴反馈正常',
+            'busy': command_message('reset', [COMMANDS['reset']], demo=False),
+            'home': command_message('home', home_frames(self.home_speed), demo=False),
+            'error': PORT_BUSY,
         }
         self.events.put(messages[scenario])
 
@@ -69,8 +71,8 @@ def main():
     application = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     output = args.output_dir/args.label
     output.mkdir(parents=True, exist_ok=True)
-    for scenario in ('normal', 'connected', 'busy', 'error'):
-        for width, height in ((900, 720), (720, 640)):
+    for scenario in ('normal', 'connected', 'coordinated', 'busy', 'home', 'error'):
+        for width, height in ((900, 720), (720, 640), (520, 480)):
             panel = Panel(PreviewBackend(scenario))
             try:
                 panel.timer.stop()

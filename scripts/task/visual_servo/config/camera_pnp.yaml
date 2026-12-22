@@ -1,0 +1,4 @@
+# D405 彩色与同帧元数据。由 camera-pnp 同时指定 --color-only。
+enable_sync: false
+depth_module.global_time_enabled: false
+# 由手眼工具的 color_profile: auto 按当前 USB 连接枚举最高 RGB8 档位。

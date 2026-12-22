@@ -70,7 +70,7 @@ def audit(directory):
     age = [1000.*(r['command_stamp']-r['approved_exposure_s']) for r in motion
            if r.get('approved_exposure_s') is not None and r.get('feedforward_state') in ('active', 'expired')]
     passed = bool(summary['predictive_pass'] and covered and not invalid and
-                  mm.max() < 1. and normal.max() <= 2. and roll <= 15.)
+                  mm.max() < 1. and normal.max() <= 2. and np.isfinite(roll))
     return signature, dict(session=directory.name, motion_pass=summary['predictive_pass'],
                            position_max_mm=summary['position_max_mm'], hold_max_mm=float(mm.max()),
                            hold_final_mm=float(mm[-1]), hold_max_deg=float(normal.max()), hold_roll_deg=roll,

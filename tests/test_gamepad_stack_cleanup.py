@@ -138,7 +138,7 @@ while True: time.sleep(.1)
         self.assertEqual(len(commands), 2)
         for command, transport in zip(commands, ('usb', 'bluetooth')):
             with self.subTest(transport=transport), \
-                    patch.object(run, 'ROOT', self.logs), patch.object(run, '_acquire', return_value=[]), \
+                    patch.object(run, 'ROOT', self.logs), patch.object(run, '_acquire', side_effect=lambda *_: [(self.logs/'lease').open('a')]), \
                     patch.object(run, '_preflight_ros'), patch.object(QtWidgets, 'QApplication'), \
                     patch.object(QtCore, 'QTimer'), patch.object(run.EvdevInput, 'devices', return_value=([], '等待手柄')), \
                     patch('scripts.tools.gamepad_control.app.GamepadWindow') as window, \
@@ -173,7 +173,7 @@ while True: time.sleep(.1)
             self.read_json(logs/'ready.json')
             runs.append(logs)
             return process, lifeline
-        with patch.object(run, 'ROOT', self.logs), patch.object(run, '_acquire', return_value=[]), \
+        with patch.object(run, 'ROOT', self.logs), patch.object(run, '_acquire', side_effect=lambda *_: [(self.logs/'lease').open('a')]), \
                 patch.object(run, '_preflight_ros', return_value=fake_ros), \
                 patch.object(QtWidgets, 'QApplication'), patch.object(QtCore, 'QTimer'), \
                 patch('scripts.tools.gamepad_control.app.GamepadWindow'), \

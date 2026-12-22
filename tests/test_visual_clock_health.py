@@ -40,3 +40,55 @@ def test_idle_step_latches_until_restart(monkeypatch):
     assert '系统时间跳变' in VisualBackend.start_issue(b)
     b.mode = 'sim'
     assert '系统时间跳变' not in VisualBackend.start_issue(b)
+
+
+@pytest.fixture
+def live_clock(monkeypatch):
+    state = SimpleNamespace(t=0., shift=0., sync=['yes', 'yes'], delay=0.)
+
+    def sleep(dt):
+        state.t += dt + state.delay
+
+    def query(command, **kwargs):
+        assert command == ['timedatectl', 'show', '--property=NTPSynchronized', '--value']
+        return SimpleNamespace(returncode=0, stdout=state.sync.pop(0))
+
+    monkeypatch.setattr(clock_health, 'time', SimpleNamespace(
+        monotonic=lambda: state.t, sleep=sleep, time=lambda: state.t + 1000 + state.shift))
+    monkeypatch.setattr(clock_health, 'subprocess', SimpleNamespace(run=query))
+    return state
+
+
+@pytest.mark.parametrize('jump', [.4396, -.4655])
+def test_only_current_attempt_can_block(live_clock, monkeypatch, jump):
+    def offset():
+        return 1000 + (jump if .1 <= live_clock.t < .2 else 0)
+
+    monkeypatch.setattr(clock_health, 'clock_offset', offset)
+    with pytest.raises(ValueError, match='跳变'):
+        clock_health.preflight()
+    live_clock.t = .21
+    live_clock.sync = ['yes', 'yes']
+    assert clock_health.preflight() == ''
+    assert live_clock.t >= 3.21 and not live_clock.sync
+
+
+@pytest.mark.parametrize('sync', [['no'], ['yes', 'no'], ['']])
+def test_current_sync_required_at_both_ends(live_clock, sync):
+    live_clock.sync = sync
+    with pytest.raises(ValueError, match='同步'):
+        clock_health.preflight()
+
+
+def test_current_sample_gap(live_clock):
+    live_clock.delay = .2
+    with pytest.raises(ValueError, match='采样中断'):
+        clock_health.preflight()
+
+
+@pytest.mark.parametrize('values', [[None], [float('nan')], [100., 99.97, 100.03]])
+def test_unreliable_or_unstable_clock(live_clock, monkeypatch, values):
+    samples = iter(values)
+    monkeypatch.setattr(clock_health, 'clock_offset', lambda: next(samples, 100.))
+    with pytest.raises(ValueError, match='采样|波动'):
+        clock_health.preflight()

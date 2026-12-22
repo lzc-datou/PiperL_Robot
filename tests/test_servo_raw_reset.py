@@ -24,6 +24,9 @@ CONFIG = ROOT / 'scripts/task/servo_tracking/config/config.yaml'
 class ServoRawResetTests(unittest.TestCase):
     def state(self, joints):
         model = RobotModel(URDF.read_text(), tip='link6')
+        # These reset/home cases explicitly exercise a legacy zero-edge model.
+        # Current calibrated limits can straddle zero on both axes.
+        model.lower[1] = model.upper[2] = 0.
         config = load_config(CONFIG)
         raw = np.asarray(joints, dtype=float)
         state = NS(model=model, config=config, feedback=Mock(), mode='real',

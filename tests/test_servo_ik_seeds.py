@@ -71,6 +71,7 @@ class ServoIKSeedTests(unittest.TestCase):
 
     def test_real_zero_edge_uses_legal_reference_without_kappa_seed_switch_or_raw_change(self):
         state, raw, goal = self.state([0., -.0012, .0003, 0., 0., 0.])
+        state.model.lower[1] = state.model.upper[2] = 0.  # Legacy zero-edge fixture.
         before = raw.copy()
         Backend.validation_tick(state)
         np.testing.assert_array_equal(self.seed(state), np.zeros(6))
@@ -175,6 +176,7 @@ class ServoIKSeedTests(unittest.TestCase):
                           ([3., 0., 0., 0., 0., 0.], 'real')):
             with self.subTest(raw=raw, mode=mode):
                 state, measured, _ = self.state(raw, mode=mode)
+                state.model.lower[1] = state.model.upper[2] = 0.
                 before = measured.copy()
                 Backend.validation_tick(state)
                 state.ik.call_async.assert_not_called()

@@ -363,6 +363,17 @@ class PreviewChecks(unittest.TestCase):
             else:
                 self.assertEqual(configs, [])
 
+    def test_pnp_exposure_options_match_launch_arguments(self):
+        for profile, expected in [('camera_pnp.yaml', 'true'), ('camera_pnp_short.yaml', 'false')]:
+            path = ROOT / 'scripts/task/visual_servo/config' / profile
+            with patch.object(sys, 'argv', ['cli.py', 'camera', '--color-only', '--camera-options', str(path)]), \
+                    patch.object(cli, 'config', side_effect=fixture_config), patch.object(cli, 'ros_exec') as launch:
+                cli.main()
+            args = launch.call_args.args[0]
+            self.assertIn('depth_module.enable_auto_exposure:='+expected, args)
+            self.assertIn('config_file:='+str(path), args)
+            self.assertIn('enable_depth:=false', args)
+
     def test_target_parameters_are_checked_without_starting_processes(self):
         cfg = fixture_config()
         kind, _, topic = cli.target_settings(cfg)

@@ -116,7 +116,7 @@ class Runtime:
                 params[name]=list(item) if value.type>=5 else item
         return params
 
-    def start_rviz(self):
+    def start_rviz(self, *, customize=None, simulated=False):
         # Mirror the running model and settings rather than reconstructing a different TCP/model.
         service=self.client.node.create_client(ListParameters,'/move_group/list_parameters')
         request=ListParameters.Request()
@@ -174,10 +174,15 @@ class Runtime:
             'Class':'piper_multi_point_rviz/TimeCompatibleGroup',
             'Name':'Displays (time compatible)','Value':True,'Displays':entries,
             'Fit Window On Startup':True}]
+        if customize is not None:
+            customize(display)
         rviz_config=self.logdir/'task.rviz'
         rviz_config.write_text(yaml.safe_dump(display,sort_keys=False))
-        self.rviz_process=self.spawn('rviz',['bash','scripts/piperl/run.sh','ros2','run','rviz2','rviz2','-d',str(rviz_config),
-                          '--ros-args','--params-file',str(config),'-r','joint_states:=/feedback/joint_states'])
+        # The mock domain must retain the isolated DDS profile of its parent.
+        prefix=[] if simulated else ['bash','scripts/piperl/run.sh']
+        remap=[] if simulated else ['-r','joint_states:=/feedback/joint_states']
+        self.rviz_process=self.spawn('rviz',[*prefix,'ros2','run','rviz2','rviz2','-d',str(rviz_config),
+                          '--ros-args','--params-file',str(config),*remap])
         time.sleep(0.5)
         if self.processes[-1].poll() is not None: raise RuntimeError('RViz exited; see rviz.log')
 

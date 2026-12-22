@@ -4,9 +4,32 @@ import json
 from pathlib import Path
 
 import numpy as np
+import yaml
 from scipy.spatial.transform import Rotation
 
 TRACE = Path(__file__).with_name('config')/'d405_residuals.csv'
+
+
+def sim_joint_limits(data, path, acceleration, jerk):
+    """Materialize per-run settings without touching shared or device configuration."""
+    if acceleration is not None:
+        servo = yaml.safe_load(Path(data['servo_config']).read_text())
+        servo['joint_acceleration'] = acceleration
+        local = path.with_suffix('.servo.yaml')
+        local.write_text(yaml.safe_dump(servo))
+        data['servo_config'] = str(local)
+    if jerk is not None:
+        control = yaml.safe_load((Path(__file__).with_name('config')/'control_velocity.yaml').read_text())
+        control['joint_jerk_limit'] = jerk
+        local = path.with_suffix('.velocity.yaml')
+        local.write_text(yaml.safe_dump(control))
+        data['sim_velocity_config'] = str(local)
+
+
+def motion_preview_config(data):
+    """Shared by manual mock trials and the independent scoring harness."""
+    data.update(sim_motion_preview=True, tracking_executor='movej',
+                sim_normal_gain=8., tracking_response_s=.060)
 
 
 def extract(still, moving, start, seconds):
@@ -54,12 +77,23 @@ def validate(opts):
 
 class SensorReplay:
     """Replay correlated observations before detection, never on the control reference."""
-    def __init__(self, opts):
+    def __init__(self, opts, *, rgb_noise=None):
         validate(opts)
         self.opts = opts
         self.trace = np.loadtxt(TRACE, delimiter=',', ndmin=2)
         if self.trace.shape[1] != 7 or not np.isfinite(self.trace).all():
             raise ValueError('Invalid replay data')
+        self.color_trace = None
+        self.color_phase = 0
+        if rgb_noise == 'pnp_static':
+            self.color_trace = np.loadtxt(TRACE.with_name('d405_pnp_residuals.csv'), delimiter=',', ndmin=2)
+            if self.color_trace.shape[1] != 6 or not np.isfinite(self.color_trace).all():
+                raise ValueError('无效的彩色 PnP 残差')
+            # The default trial starts at the first measured sample. Repeats
+            # rotate the sequence, retaining consecutive colour residuals.
+            self.color_phase = 37*(opts['seed']-1213) % len(self.color_trace)
+        elif rgb_noise not in (None, 'legacy_center'):
+            raise ValueError('未知的彩色相机扰动')
         self.rng = np.random.default_rng(opts['seed'])
         self.pending = deque(maxlen=8)
         self.origin = None
@@ -68,9 +102,14 @@ class SensorReplay:
     def capture(self, stamp, pose):
         if self.origin is None:
             self.origin = stamp
-        row = self.trace[round((stamp-self.origin)*30) % len(self.trace)]
+        idx = round((stamp-self.origin)*30)
+        row = self.trace[idx % len(self.trace)]
         offset = row[:6]*self.opts['noise_scale']
         observed = pose.copy()
+        if self.color_trace is not None:
+            # Use one source of spatial noise. The old trace still sets arrival time.
+            offset = self.color_trace[(idx+self.color_phase) % len(self.color_trace)]*self.opts['noise_scale']
+            observed[:3, :3] = Rotation.from_rotvec(offset[3:]).as_matrix() @ pose[:3, :3]
         observed[:3, 3] += offset[:3]
         # The fitted depth slope jitters without rotating the printed RGB pattern.
         depth = observed.copy()

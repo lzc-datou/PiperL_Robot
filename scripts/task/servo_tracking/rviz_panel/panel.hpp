@@ -60,7 +60,7 @@ private:
   QCheckBox *show_;
   QTimer timer_;
   QElapsedTimer received_;
-  bool visual_mode_=false, paired_display_=false;
+  bool visual_mode_=false, paired_display_=false, ideal_marker_=false;
   bool visual_has_selection_=false, visual_selectable_=false, aruco_=false, visual_switching_=false;
   int visual_id_=-1;
   bool board_visit_=false, preview_=false;

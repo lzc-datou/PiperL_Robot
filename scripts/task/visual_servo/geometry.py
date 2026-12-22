@@ -10,6 +10,10 @@ from scipy.spatial.transform import Rotation
 import yaml
 
 from .square_motion import SquareMotion, square_axis
+from scripts.task.common.servo.geometry import (
+    matrix, pose7, joint_boundary,
+)
+from scripts.task.common.servo.motion import MetricMotion
 from scripts.tools.handeye_calibration.paths import result_directory
 from scripts.tools.handeye_calibration.quality import checked_transform
 
@@ -17,20 +21,6 @@ DEFAULT = Path(__file__).with_name('config') / 'config.yaml'
 POSE_TOPIC = '/piper_servo/vision/depth_chessboard/pose'
 SIM_TOPIC = '/piper_servo/sim/chessboard/pose'
 SIM_FRAME = 'sim_camera_color_optical_frame'
-
-
-def matrix(pose):
-    p = np.asarray(pose, dtype=float)
-    if p.shape != (7,) or not np.isfinite(p).all() or abs(np.linalg.norm(p[3:]) - 1) > .01:
-        raise ValueError('位姿或四元数无效')
-    transform = np.eye(4)
-    transform[:3, :3] = Rotation.from_quat(p[3:]).as_matrix()
-    transform[:3, 3] = p[:3]
-    return transform
-
-
-def pose7(transform):
-    return np.r_[transform[:3, 3], Rotation.from_matrix(transform[:3, :3]).as_quat()]
 
 
 def nearby_poses(target, actual, distance, position_tol, orientation_tol, *, boundary=None, fixed_rotation=False):
@@ -95,6 +85,37 @@ def uses_joint_qp(cfg):
 
 
 def validate_control_mode(cfg, mode, predictive):
+    if 'sim_motion_preview' in cfg and (mode != 'sim' or not cfg.get('sim_movej_axis_limits')
+            or cfg.get('tracking_executor') != 'movej' or type(cfg['sim_motion_preview']) is not bool):
+        raise ValueError('运动预测实验仅适用于逐轴限速的 MoveJ 纯仿真')
+    if 'sim_movej_axis_limits' in cfg and (mode != 'sim' or not cfg.get('sim_movej_preview')
+            or type(cfg['sim_movej_axis_limits']) is not bool):
+        raise ValueError('逐轴限速对照仅适用于 MoveJ 快速仿真')
+    if 'sim_movej_preview' in cfg and (mode != 'sim' or not uses_joint_qp(cfg)
+            or cfg.get('pose_source') not in ('rgb_pnp', 'sim_current')
+            or type(cfg['sim_movej_preview']) is not bool):
+        raise ValueError('快速运动估计仅用于仿真单码联合 QP')
+    if 'sim_pnp_hd' in cfg and (mode != 'sim' or cfg.get('pose_source') != 'rgb_pnp'
+                                or type(cfg['sim_pnp_hd']) is not bool):
+        raise ValueError('高清模拟镜头仅用于彩色 PnP 图像仿真')
+    if 'sim_target_rate' in cfg and mode != 'sim':
+        raise ValueError('模拟目标运动倍率只允许纯仿真')
+    if 'sim_rgb_noise' in cfg and mode != 'sim':
+        raise ValueError('彩色相机噪声仅用于仿真')
+    if cfg.get('pose_source') == 'sim_current' and (mode != 'sim' or not predictive or 'sim_replay' not in cfg):
+        raise ValueError('当前位姿对照仅用于实机特性纯仿真')
+    if cfg.get('pose_source') == 'rgb_pnp':
+        if mode == 'sim' and 'sim_replay' not in cfg:
+            raise ValueError('PnP 仿真请使用独立的 30 Hz 彩色回放配置')
+        if (mode == 'observe' and 'joint_solver' in cfg and not predictive and
+                not any(k.startswith('sim_') for k in cfg)):
+            return
+        if mode not in ('real', 'sim') or not predictive or not uses_joint_qp(cfg):
+            raise ValueError('单码 PnP 只支持只读预览或统一 QP 预测跟踪')
+    if 'sim_prediction_gain' in cfg and (mode != 'sim' or 'sim_replay' not in cfg):
+        raise ValueError('预测增益对照仅用于实机特性仿真')
+    if 'joint_filter' in cfg and (cfg['joint_filter'] not in ('boxcar', 'bounded') or not uses_joint_qp(cfg)):
+        raise ValueError('关节滤波器仅支持统一 QP 的 boxcar 或 bounded')
     if (cfg.get('square_motion') or 'sim_replay' in cfg or 'sim_scenario' in cfg or cfg.get('depth_trend')) and mode != 'sim':
         raise ValueError('sim_replay 仅允许纯仿真')
     if cfg.get('joint_solver') == 'unified':
@@ -117,29 +138,54 @@ def settings(path=DEFAULT):
     if 'sim_scenario' in cfg:
         from .sim_trajectory import scenario_name
         scenario_name(cfg)
+    if 'sim_target_speed_mm_s' in cfg:
+        from .sim_trajectory import combined_rate, load, scenario_name
+        if ('sim_target_rate' in cfg or not cfg.get('sim_dynamic_board') or 'sim_replay' not in cfg
+                or scenario_name(cfg) not in ('combined', 'sweep')):
+            raise ValueError('板中心峰速仅用于 combined 或 sweep 动态回放，不能同时指定时间倍率')
+        cfg['sim_target_rate'] = combined_rate(cfg['sim_target_speed_mm_s'], load()['profiles'][scenario_name(cfg)])
+    elif 'sim_target_rate' in cfg:
+        rate = cfg['sim_target_rate']
+        if ('sim_replay' not in cfg or not cfg.get('sim_dynamic_board')
+                or type(rate) not in (float, int) or not .1 <= rate <= 1.):
+            raise ValueError('模拟目标运动倍率需要动态回放且取值在 0.1 到 1 之间')
     if 'sim_replay' in cfg:
         from .sim_replay import validate
         validate(cfg['sim_replay'])
-        if (cfg.get('sim_servo') != 'unified' or not cfg.get('sim_local_rgbd')
-                or cfg.get('sim_camera_hz') != 30 or not cfg.get('tcp_file')):
-            raise ValueError('sim_replay 需要 30 Hz 进程内图像、统一 QP 和标定 TCP')
+        if (cfg.get('sim_servo') != 'unified' or
+                bool(cfg.get('sim_local_rgbd')) == (cfg.get('pose_source') == 'sim_current')
+                or cfg.get('sim_camera_hz') != 30):
+            raise ValueError('sim_replay 需要 30 Hz 进程内图像或当前位姿对照、统一 QP 和模型 TCP')
     if cfg.setdefault('tracking_mode', 'normal_align') not in ('normal_align', 'center_only'):
         raise ValueError('tracking_mode 须为 center_only 或 normal_align')
     for flag in ('square_motion', 'depth_trend', 'sim_local_rgbd', 'sim_dynamic_board', 'sim_start_after_ready', 'dynamic_view', 'periodic_fit', 'motion_normal_fit', 'limit_pursuit', 'adaptive_timing',
-                 'roll_relief', 'workpoint_feedforward', 'aruco_refine_normal', 'center_alpha_beta'):
+                 'roll_relief', 'workpoint_feedforward', 'aruco_refine_normal', 'center_alpha_beta', 'pnp_roi'):
         if type(cfg.get(flag, False)) is not bool:
             raise ValueError(f'{flag} 必须为布尔值')
+    if 'sim_correlated_center' in cfg and (not cfg.get('square_motion') or type(cfg['sim_correlated_center']) is not bool):
+        raise ValueError('sim_correlated_center 仅允许方形角点仿真')
     if cfg.get('square_motion') and not (cfg.get('depth_trend') and cfg.get('sim_servo') == 'unified' and cfg.get('sim_local_rgbd')):
         raise ValueError('square_motion 仅用于带深度趋势估计的本地图像仿真')
-    if 'sim_camera_hz' in cfg and (not cfg.get('sim_local_rgbd') or type(cfg['sim_camera_hz']) is not int
+    if 'sim_camera_hz' in cfg and ((not cfg.get('sim_local_rgbd') and cfg.get('pose_source') != 'sim_current')
+                                   or type(cfg['sim_camera_hz']) is not int
                                    or cfg['sim_camera_hz'] not in (25, 30)):
         raise ValueError('sim_camera_hz 仅支持进程内模拟图像的 25 或 30 Hz')
     if cfg.get('sim_local_rgbd') and cfg.get('sim_servo') != 'unified':
         raise ValueError('进程内图像检测只支持统一关节求解的纯仿真')
+    if 'sim_prediction_gain' in cfg:
+        gain = cfg['sim_prediction_gain']
+        if type(gain) not in (int, float) or not 0 < gain <= 16 or cfg.get('sim_servo') != 'unified':
+            raise ValueError('sim_prediction_gain 需要统一 QP，取值 (0, 16]')
+    if 'metric_prediction_gain' in cfg:
+        gain = cfg['metric_prediction_gain']
+        if (cfg.get('pose_source') not in ('rgb_pnp', 'sim_current')
+                or type(gain) not in (int, float) or not 0 < gain <= 16):
+            raise ValueError('metric_prediction_gain 仅用于单码位姿，取值 (0, 16]')
     if 'tracking_response_s' in cfg:
         delay = cfg['tracking_response_s']
-        if ((cfg.get('joint_solver') != 'unified' and 'sim_replay' not in cfg) or isinstance(delay, bool)
-                or not isinstance(delay, (int, float)) or not 0. < delay <= .1):
+        zero_lead = cfg.get('movej_candidate') is True and delay == 0.
+        if ((cfg.get('joint_solver') != 'unified' and 'sim_replay' not in cfg)
+                or type(delay) not in (int, float) or not (zero_lead or 0. < delay <= .1)):
             raise ValueError('tracking_response_s 需要统一关节 QP 且范围为 (0, 0.1] 秒')
     if 'joint_solver' in cfg:
         if cfg['joint_solver'] != 'unified' or 'sim_servo' in cfg or 'sim_normal_gain' in cfg:
@@ -205,9 +251,10 @@ def settings(path=DEFAULT):
         raise ValueError('跟踪失联超时应为大于单帧运动有效期的有限数')
     if type(cfg['retreat_frames']) is not int or cfg['retreat_frames'] < 1:
         raise ValueError('退回确认帧数必须为正整数')
-    limits = np.array([cfg['workspace_min_m'], cfg['workspace_max_m']], dtype=float)
-    if limits.shape != (2, 3) or not np.isfinite(limits).all() or np.any(limits[0] >= limits[1]):
-        raise ValueError('工作空间上下界无效')
+    if cfg['workspace_min_m'] is not None or cfg['workspace_max_m'] is not None:
+        limits = np.array([cfg['workspace_min_m'], cfg['workspace_max_m']], dtype=float)
+        if limits.shape != (2, 3) or not np.isfinite(limits).all() or np.any(limits[0] >= limits[1]):
+            raise ValueError('工作空间上下界无效')
     for key in ('board_config', 'servo_config'):
         cfg[key] = str((path.parent / cfg[key]).resolve())
     if cfg.get('tcp_file'):
@@ -226,6 +273,34 @@ def settings(path=DEFAULT):
         raise ValueError('aruco 须为配置映射')
     if cfg['target'] == 'aruco' and not cfg['aruco'].get('dictionary'):
         raise ValueError('请填写 board_config 中的 aruco.dictionary')
+    if cfg.get('pose_source', 'depth') not in ('depth', 'rgb_pnp', 'sim_current'):
+        raise ValueError('未知 pose_source')
+    if 'sim_rgb_noise' in cfg and ('sim_replay' not in cfg or cfg.get('pose_source') != 'rgb_pnp'
+                                   or cfg['sim_rgb_noise'] not in ('pnp_static', 'legacy_center')):
+        raise ValueError('sim_rgb_noise 只允许 PnP 图像仿真的 pnp_static 或 legacy_center')
+    if cfg.get('pose_source') == 'rgb_pnp' and 'sim_replay' in cfg and any(
+            cfg['sim_replay'][k] for k in ('rgb_depth_skew_ms', 'depth_step_mm', 'depth_holes')):
+        raise ValueError('纯 RGB 仿真不使用深度扰动')
+    if cfg.get('pose_source') in ('rgb_pnp', 'sim_current'):
+        options = cfg['aruco']
+        if (cfg['target'] != 'aruco' or options.get('marker_size_m') != .060
+                or options.get('marker_sizes_m', {}) != {} or options.get('dictionary') != 'DICT_ARUCO_ORIGINAL'):
+            raise ValueError('PnP 需要 DICT_ARUCO_ORIGINAL 单码，黑框外边长 60 mm，无单独 ID 覆盖')
+        if not uses_joint_qp(cfg) or not cfg.get('roll_relief') or not cfg.get('dynamic_view'):
+            raise ValueError('PnP 要求统一 QP、滚转优化和视野保护')
+        if cfg.get('square_motion') or cfg.get('depth_trend') or cfg.get('aruco_refine_normal'):
+            raise ValueError('纯 RGB PnP 不能与深度估计或仿真角点估计混用')
+        if cfg['pose_source'] == 'sim_current':
+            if ('sim_replay' not in cfg or 'pnp_solver' in cfg or
+                    any(value for key, value in cfg['sim_replay'].items() if key not in ('joint_extra_ms', 'seed'))):
+                raise ValueError('当前位姿对照仅保留执行延迟，禁止图像扰动或 PnP')
+        elif cfg.setdefault('pnp_solver', 'ippe_lm') != 'ippe_lm':
+            raise ValueError('在线 PnP 需要 ippe_lm 双解检查')
+        error = options.get('max_reprojection_px', 1.)
+        if type(error) not in (int, float) or not 0 < error <= 1.:
+            raise ValueError('max_reprojection_px 需要在 (0, 1] px')
+    elif 'pnp_solver' in cfg:
+        raise ValueError('pnp_solver 仅适用于 rgb_pnp')
     name = cfg.get('camera_name', board.get('camera_name', 'handeye_d405'))
     namespace = cfg.get('camera_namespace', board.get('camera_namespace', 'handeye'))
     pattern, size = board_settings(board.get('chessboard'))
@@ -255,9 +330,34 @@ def validate_real_predictive(cfg, effector, tcp_file):
         raise ValueError('预测实机跟踪需要标定的连接件工作 TCP，不能使用法兰原点')
 
 
-def calibration(cfg, directory, sim=False, *, work_offset=(0.,)*6):
+def model_camera(urdf):
+    """CAD fixture. The D405 visual origin is the front face, not a measured optical centre."""
+    from xml.etree import ElementTree as ET
+    from servo_tracking.core import RobotModel
+    root = ET.fromstring(urdf)
+    origin = root.find("link[@name='d405_housing_link']/visual/origin")
+    if origin is None:
+        raise ValueError('D405 仿真模型缺少外壳前表面')
+
+    def fixed(tip):
+        return RobotModel(urdf, tip=tip).transforms(np.zeros(6))[0]
+
+    tcp = fixed('tcp_link')
+    connector = fixed('terminal_connector_link')
+    if (not np.allclose(tcp[:3, 3], (connector @ [0., .082, -.060, 1.])[:3], atol=1e-7, rtol=0.)
+            or not np.allclose(tcp[:3, 2], connector[:3, 1], atol=1e-7, rtol=0.)):
+        raise ValueError('仿真 TCP 未对准模型前端圆孔中心或朝向')
+    face = np.eye(4)
+    face[:3, 3] = [float(x) for x in origin.attrib['xyz'].split()]
+    ec = np.linalg.solve(tcp, fixed('d405_housing_link') @ face)
+    return ec, SIM_FRAME, dict(source='urdf_d405_front_face', work_tcp_T_camera=ec.tolist())
+
+
+def calibration(cfg, directory, sim=False, *, work_offset=(0.,)*6, urdf=None):
+    if sim and urdf and 'd405_housing_link' in urdf:
+        return model_camera(urdf)
     work = tcp_transform(work_offset)
-    if sim and not directory:
+    if sim:
         t = np.eye(4)
         t[:3, :3] = Rotation.from_euler('y', 18, degrees=True).as_matrix()
         t[:3, 3] = [-.06, -.02, .035]
@@ -273,7 +373,7 @@ def calibration(cfg, directory, sim=False, *, work_offset=(0.,)*6):
     raw = (path / 'T_end_camera.json').read_bytes()
     calibrated_tcp = tcp_transform(metadata.get('tcp_offset', [0.]*6))
     work_camera = np.linalg.solve(work, calibrated_tcp @ checked_transform(json.loads(raw)))
-    return work_camera, SIM_FRAME if sim else cfg['frame'], dict(work_tcp_T_camera=work_camera.tolist(),
+    return work_camera, cfg['frame'], dict(work_tcp_T_camera=work_camera.tolist(),
         calibration_tcp_offset=metadata.get('tcp_offset', [0.]*6),
         directory=str(path), sha256=hashlib.sha256(raw).hexdigest(), frame=cfg['frame'])
 
@@ -285,6 +385,7 @@ class CameraTarget:
     direction: np.ndarray | None = None
     two_sided: bool = False
     corners: np.ndarray | None = None
+    reprojection_px: float | None = None
 
     def transformed(self, transform):
         rotation, offset = transform[:3, :3], transform[:3, 3]
@@ -293,6 +394,8 @@ class CameraTarget:
                        corners=None if self.corners is None else self.corners @ rotation.T + offset)
 
     def __post_init__(self):
+        if self.reprojection_px is not None and not 0. <= self.reprojection_px <= 1.:
+            raise ValueError('无效重投影误差')
         center = np.array(self.center, dtype=float, copy=True)
         if center.shape != (3,) or not np.isfinite(center).all() or center[2] <= 0:
             raise ValueError('目标中心或深度无效')
@@ -331,6 +434,7 @@ class Goal:
     corners: np.ndarray | None = None
     workpoint_velocity: np.ndarray | None = None
     angular_velocity: np.ndarray | None = None
+    reprojection_px: float | None = None
 
 
 def smooth_center(raw, previous_center, dt, tau):
@@ -361,9 +465,14 @@ class TargetContinuity:
     """Track one target across Guard transitions using exposure time in base_link."""
     def __init__(self, cfg):
         self.cfg = cfg
+        self.frame_mode = cfg.get('prediction', {}).get('method') == 'frame'
+        self.single_pose = cfg.get('pose_source') in ('rgb_pnp', 'sim_current')
+        self.metric = MetricMotion(cfg['distance_m']) if self.single_pose and not self.frame_mode else None
         self.reset()
 
     def reset(self):
+        if self.metric is not None:
+            self.metric.reset()
         self.goal = self.pending = self.last_center = None
         self.stamp = self.pending_stamp = 0.
         self.normal_stamp = None
@@ -371,6 +480,7 @@ class TargetContinuity:
     def update(self, candidate, stamp):
         cfg = self.cfg
         dt = stamp-self.stamp
+        measured_center = candidate.center.copy()
         if self.goal is not None and 0 < dt <= cfg['tracking_loss_timeout_s']:
             # Only fresh, consistent measurements can confirm a large displacement.
             step = min(dt, cfg['center_filter_s'])
@@ -379,13 +489,22 @@ class TargetContinuity:
                 confirmed = (self.pending is not None and 0 < stamp-self.pending_stamp <= cfg['max_age_s']
                              and np.linalg.norm(candidate.center-self.pending) <= allowance)
                 if not confirmed:
+                    if self.metric is not None:
+                        self.metric.reset()
                     self.pending, self.pending_stamp = candidate.center.copy(), stamp
                     return None
             if cfg.get('workpoint_feedforward') or uses_joint_qp(cfg):
                 # Rate limits use exposure time, not a fraction of a filter time
                 # constant. The jump check above still bounds a late observation.
                 step = min(dt, .12)
-            center = smooth_center(candidate, self.goal.center, step, cfg['center_filter_s']).center
+            if self.metric is not None:
+                candidate = self.metric.update(stamp, candidate)
+                center = candidate.center
+            elif self.frame_mode:
+                # Fit approved observations once, without a preceding low-pass filter.
+                center = candidate.center
+            else:
+                center = smooth_center(candidate, self.goal.center, step, cfg['center_filter_s']).center
             delta = center-self.goal.center
             center = self.goal.center + delta*min(1., cfg['linear_speed_mps']*step/max(np.linalg.norm(delta), 1e-12))
             old = Rotation.from_quat(self.goal.pose[3:])
@@ -419,11 +538,17 @@ class TargetContinuity:
                     rotation = Rotation.from_rotvec(fraction*swing)*old
             pose = np.r_[center-offset, rotation.as_quat()]
             result = replace(candidate, center=center, pose=pose)
+            if self.single_pose:
+                if self.metric is not None and np.linalg.norm(pose[:3]-candidate.pose[:3]) > 1e-7:
+                    # The rate-limited arc is different. Do not apply a
+                    # derivative from the unapproved part of the motion.
+                    self.metric.reset()
+                result = replace(result, normal=offset/cfg['distance_m'])
         else:
-            result = candidate
+            result = self.metric.update(stamp, candidate) if self.metric is not None else candidate
         if candidate.normal is not None:
             self.normal_stamp = stamp
-        self.last_center, self.pending = candidate.center.copy(), None
+        self.last_center, self.pending = measured_center, None
         self.goal, self.stamp = result, stamp
         return result
 
@@ -488,7 +613,8 @@ class TargetGeometry:
         self.sign, self.correcting = sign, correcting
         pose = np.r_[center - rotation[:, 2] * self.cfg['distance_m'], Rotation.from_matrix(rotation).as_quat()]
         corners = None if target.corners is None else target.corners @ bc[:3, :3].T + bc[:3, 3]
-        return Goal(pose, center, center_c, normal, angle, correcting, switched, viewing_cos, corners)
+        return Goal(pose, center, center_c, normal, angle, correcting, switched, viewing_cos, corners,
+                    reprojection_px=target.reprojection_px)
 
 
 def forecast_vector(times, values, filtered, horizon, limit, acceleration_limit, *, current=None):
@@ -548,7 +674,8 @@ class DepthTargetGeometry:
     def reset(self):
         self.raw.reset()
         self.tracking.reset()
-        self.square = SquareMotion() if self.raw.cfg.get('square_motion') else None
+        self.square = (SquareMotion(correlated=self.raw.cfg.get('sim_correlated_center', False))
+                       if self.raw.cfg.get('square_motion') else None)
         self.square_resolved = False
         self.trend = DepthTrend() if self.raw.cfg.get('depth_trend') else None
         self.motion_samples = deque(maxlen=16)
@@ -745,26 +872,15 @@ class DepthTargetGeometry:
 
 
 def workspace_reason(position, cfg, radius):
-    for name, p, low, high in zip('XYZ', position, cfg['workspace_min_m'], cfg['workspace_max_m']):
-        if p < low or p > high:
-            return f'工作空间 {name}{"下" if p < low else "上"}限'
+    if not np.isfinite(position).all():
+        return '目标位置无效'
+    if cfg['workspace_min_m'] is not None:
+        for name, p, low, high in zip('XYZ', position, cfg['workspace_min_m'], cfg['workspace_max_m']):
+            if p < low or p > high:
+                return f'工作空间 {name}{"下" if p < low else "上"}限'
     if np.linalg.norm(position) > radius:
         return '超出机械臂几何可达半径'
     return ''
-
-
-def joint_boundary(q, lower, upper, margin, velocity=None, horizon=0.):
-    """Report every limiting face. At a soft edge a first step must point inward."""
-    blocked = []
-    for i, (position, low, high) in enumerate(zip(q, lower+margin, upper-margin)):
-        speed = velocity[i] if velocity is not None else 0.
-        if velocity is not None and speed == 0.:
-            continue
-        if position + min(0., speed)*horizon <= low and speed <= 0:
-            blocked.append(f'J{i+1} 下限')
-        if position + max(0., speed)*horizon >= high and speed >= 0:
-            blocked.append(f'J{i+1} 上限')
-    return '、'.join(blocked)
 
 
 class WristReach:

@@ -8,8 +8,9 @@ from scripts.task.common.schema import validate_snapshot_model
 from rosidl_runtime_py.convert import message_to_ordereddict
 
 class MultiPointTask:
-    def __init__(self,client,config,scene,log,execute=False):
+    def __init__(self,client,config,scene,log,execute=False,*,scene_fingerprint=fingerprint):
         self.client,self.config,self.scene,self.log,self.execute=client,config,scene,log,execute
+        self.scene_fingerprint=scene_fingerprint
         self.reviewed_plan=None
         self.publish_preview=True
 
@@ -30,7 +31,7 @@ class MultiPointTask:
                 if reviewed['model_sha256']!=self.client.model_sha256 or list(live_model)!=[self.client.urdf,self.client.srdf]:
                     raise RuntimeError('Robot model changed since preview; replan')
                 applied=self.client.scene.get()
-                current_scene=fingerprint(applied)
+                current_scene=self.scene_fingerprint(applied)
                 if any(segment['scene']!=current_scene for segment in reviewed['segments']):
                     raise RuntimeError('Planning scene changed since preview; replan')
             else:
@@ -69,9 +70,11 @@ class MultiPointTask:
             for index,point in enumerate(points,1):
                 self.client.tick(self.execute)
                 before=self.client.scene.get()
+                # Retain the observed scene even if the reviewed segment is rejected.
+                self.log.write(f'{index:03d}_scene.json',message_to_ordereddict(before))
                 if reviewed is not None:
                     cached=reviewed['segments'][index-1]
-                    if fingerprint(before)!=cached['scene']:
+                    if self.scene_fingerprint(before)!=cached['scene']:
                         raise RuntimeError('Planning scene changed since preview; replan')
                     start,trajectory,endpoint,duration=cached['start'],cached['trajectory'],cached['endpoint'],cached['duration']
                     self.log.event('USING_REVIEWED_PLAN',point=point['name'])
@@ -82,7 +85,6 @@ class MultiPointTask:
                     # Persist the attempted goal and scene even when no trajectory is returned.
                     attempt=dict(index=index,point=deepcopy(point),start_joints_rad=list(start))
                     self.log.write(f'{index:03d}_request.json',attempt)
-                    self.log.write(f'{index:03d}_scene.json',message_to_ordereddict(before))
                     try:
                         trajectory,endpoint,duration=self.client.plan(point,start,publish=self.execute)
                     except InterruptedError:
@@ -99,14 +101,13 @@ class MultiPointTask:
                         if diagnostics is not None:
                             self.log.write(f'{index:03d}_inspection.json',diagnostics)
                 prepared.append(dict(start=tuple(start),trajectory=deepcopy(trajectory),endpoint=list(endpoint),
-                                     duration=duration,scene=fingerprint(before)))
+                                     duration=duration,scene=self.scene_fingerprint(before)))
                 segment=dict(index=index,point=point,start_joints_rad=list(start),planned_endpoint_rad=endpoint,
                              duration_seconds=duration,trajectory=message_to_ordereddict(trajectory),execution='not_sent')
                 result['segments'].append(segment)
                 self.log.write(f'{index:03d}_{point["name"]}.json',segment)
-                self.log.write(f'{index:03d}_scene.json',message_to_ordereddict(before))
                 if self.execute:
-                    if fingerprint(before)!=fingerprint(self.client.scene.get()):
+                    if self.scene_fingerprint(before)!=self.scene_fingerprint(self.client.scene.get()):
                         raise RuntimeError('Planning scene changed during planning; restart task to replan')
                     self.log.event('EXECUTING',point=point['name'])
                     segment['execution']='submitted'

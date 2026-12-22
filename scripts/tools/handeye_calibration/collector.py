@@ -13,7 +13,9 @@ from cv_bridge import CvBridge
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.executors import ExternalShutdownException
 from geometry_msgs.msg import PoseStamped
-from sensor_msgs.msg import CameraInfo, Image
+from sensor_msgs.msg import CameraInfo, Image, JointState
+from diagnostic_msgs.msg import DiagnosticArray
+from diagnostics import nearest_joint
 from scipy.spatial.transform import Rotation
 from handeye_calibration_ros.agx_arm_calibration import AgxArmCalibrationNode, PoseMartix, create_pose_from_martix
 
@@ -79,6 +81,20 @@ def valid_pair(robot, marker, now, camera_frame):
     except ValueError:
         return False
     return abs(stamp(robot) - stamp(marker)) <= 0.10 and marker.header.frame_id == camera_frame
+
+
+def quality_rms(msg, frame):
+    if msg is None or msg.header.frame_id != frame:
+        return None
+    for status in msg.status:
+        for item in status.values:
+            if status.name == 'chessboard' and item.key == 'rms_px':
+                try:
+                    value = float(item.value)
+                except ValueError:
+                    return None
+                return value if np.isfinite(value) and value >= 0 else None
+    return None
 
 
 def atomic_json(path, value):
@@ -218,7 +234,11 @@ class CheckedCalibration(AgxArmCalibrationNode):
         robot.pose.position.x, robot.pose.position.y, robot.pose.position.z = map(float, base_T_end[:3, 3])
         quaternion = Rotation.from_matrix(base_T_end[:3, :3]).as_quat()
         robot.pose.orientation.x, robot.pose.orientation.y, robot.pose.orientation.z, robot.pose.orientation.w = map(float, quaternion)
+        joint = nearest_joint(getattr(self, 'joints', {}), key, self.agx_arm_topic.rsplit('/', 1)[0] + '/joint_states')
+        quality = getattr(self, 'qualities', {}).get(key)
         self._pending_sample = {
+            'joint_feedback': joint,
+            'reprojection_rms_px': quality_rms(quality, self.camera_frame),
             'id': sample_id, 'base_T_end': base_T_end.tolist(), 'camera_T_marker': camera_T_marker.tolist(),
             'source': {'robot_pose_topic': self.agx_arm_topic,
                        'marker': header_record(marker), 'image': header_record(image),
@@ -251,7 +271,10 @@ class CheckedCalibration(AgxArmCalibrationNode):
         deadline = time.monotonic() + self.capture['timeout_s']
         reason = '未收到相机、检测位姿或真实机器人反馈。'
         try:
-            streams = [(PoseStamped, self.agx_arm_topic, self.robots, 4096),
+            self.joints, self.qualities = OrderedDict(), OrderedDict()
+            streams = [(JointState, self.agx_arm_topic.rsplit('/', 1)[0] + '/joint_states', self.joints, 1024),
+                       (DiagnosticArray, self.marker_topic + '/quality', self.qualities, 64),
+                       (PoseStamped, self.agx_arm_topic, self.robots, 4096),
                        (PoseStamped, self.marker_topic, self.markers, 64),
                        (Image, self.camera_topic + '/image_raw', self.images, 64),
                        (CameraInfo, self.camera_topic + '/camera_info', self.infos, 64)]
@@ -337,8 +360,12 @@ class CheckedCalibration(AgxArmCalibrationNode):
         while rclpy.ok():
             count = len(self.agx_arm_poses)
             print(f'\n已保存 {count} 组；至少 {self.min_num} 组才能求解。', flush=True)
-            command = input('请输入(Enter-静止采样, l-当前残差, d 编号-删除指定组, d-删除末组, q-计算并退出, c-仅保存退出): ').strip()
-            if command == '':
+            command = input('请输入(Enter-静止采样, g 组名-重复返回采样, l-当前残差, d 编号-删除指定组, d-删除末组, q-计算并退出, c-仅保存退出): ').strip()
+            if command == '' or command.startswith('g '):
+                group = command[2:].strip() or None
+                if group and not group.isalnum():
+                    print('组名请只用字母、数字或汉字。')
+                    continue
                 try:
                     marker, robot = self.subscribe_message()
                 except (RuntimeError, ValueError) as error:
@@ -346,6 +373,9 @@ class CheckedCalibration(AgxArmCalibrationNode):
                     continue
                 self.agx_arm_poses.append(PoseMartix(robot.pose, True, self.mode))
                 self.marker_poses.append(PoseMartix(marker.pose, False, self.mode))
+                self._pending_sample['repeat_group'] = group
+                if not self._pending_sample.get('joint_feedback'):
+                    print('本帧无 ±20 ms 内有效六轴反馈，保留标定样本，跳过该帧关节诊断。')
                 self.accepted_samples.append(self._pending_sample)
                 self.used_frame_stamps.add(stamp_ns(marker))
                 self._write_samples()

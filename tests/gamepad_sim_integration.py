@@ -184,8 +184,6 @@ class Probe(Node):
 
     def activate(self, axes, dpad=(0,)*4):
         self.neutral()
-        if self.backend['state'] == 'WAITING':
-            self.call('start')
         self.wait_for(lambda: self.backend.get('state') == 'ARMED' and self.backend.get('neutral_seen'),
                       3., 'backend observed neutral input before the next LB press')
         self.set_input(axes=axes, dpad=dpad, lb=True)
@@ -381,11 +379,13 @@ def lock_and_dropout(probe, mode):
     probe.neutral(); probe.select(mode, 1)
     probe.activate((0., -.65, 0., 0.))
     probe.set_input(b=True)
-    probe.wait_for(lambda: probe.backend.get('state') == 'LOCKED' and probe.guard.get('stop_confirmed'), 5., 'B locks')
+    probe.wait_for(lambda: probe.backend.get('state') == 'ARMED' and probe.guard.get('stop_confirmed'), 5., 'B stops')
     revision = probe.backend['selection_revision']
     probe.select('cartesian' if mode == 'single_axis' else 'single_axis', 1, expect_success=False)
     require(probe.backend['selection_revision'] == revision, 'mode selection unlocked B')
-    probe.set_input(); probe.dwell(.25); probe.call('recover'); probe.dwell(.25)
+    probe.set_input(lb=True); probe.dwell(.25)
+    require(probe.backend['state'] == 'ARMED' and not probe.backend['neutral_seen'], 'held LB restarted after B')
+    probe.set_input(); probe.dwell(.25)
     require(probe.backend['state'] == 'ARMED', 'recover must require a new LB')
     probe.activate((0., -.65, 0., 0.))
     probe.publish_fixture = False
@@ -394,7 +394,7 @@ def lock_and_dropout(probe, mode):
     probe.publish_fixture = True; probe.set_input(); probe.dwell(.30)
     require(probe.backend['state'] == 'LOCKED', 'reconnection unlocked automatically')
     probe.call('recover'); probe.dwell(.25)
-    return {'mode': mode, 'B_locked': True, 'selection_cannot_unlock': True,
+    return {'mode': mode, 'B_stopped_without_recovery': True, 'selection_cannot_unlock': True,
             'dropout_stopped': True, 'reconnection_stays_locked': True, 'recover_requires_new_LB': True}
 
 
@@ -412,9 +412,9 @@ def boundary_case(probe):
     require(probe.joints[-1][1][0] < initial[0]-.003, 'inward request did not retreat')
     require(any(t >= start and qd[0] < -.001 for t, qd in probe.jogs), 'no inward Jog after boundary')
     probe.set_input(b=True)
-    probe.wait_for(lambda: probe.backend.get('state') == 'LOCKED' and probe.guard.get('stop_confirmed'), 5., 'B after bound')
+    probe.wait_for(lambda: probe.backend.get('state') == 'ARMED' and probe.guard.get('stop_confirmed'), 5., 'B after bound')
     return {'outward_limited_session_active': True, 'outward_scale': outward_scale,
-            'reverse_without_recovery': True, 'B_still_locks': True,
+            'reverse_without_recovery': True, 'B_still_stops': True,
             'initial_joints_rad': initial.tolist(), 'final_joints_rad': probe.joints[-1][1].tolist()}
 
 
@@ -556,10 +556,7 @@ def calibration_return_case(probe, model):
     probe.neutral()
     displaced = probe.joints[-1][1].copy()
     require(np.max(np.abs(displaced-reference)) >= .02, 'fixture must leave its saved reference')
-    probe.call('end')
-    probe.wait_for(lambda: probe.backend.get('state') == 'WAITING' and probe.backend.get('stop_confirmed'),
-                   5., 'hand-control session has ended')
-    probe.neutral()
+    require(probe.backend['state'] == 'ARMED', 'standby before point return')
 
     client = probe.create_client(GamepadCalibrationReturn, '/piper_servo/gamepad/calibration_return')
     publisher = probe.create_publisher(UInt64, '/piper_servo/gamepad/calibration_return_heartbeat', 1)
@@ -567,7 +564,7 @@ def calibration_return_case(probe, model):
     response = probe.service(client, request)
     require(response.success, response.message)
     probe.dwell(.15)
-    require(probe.backend['state'] == 'WAITING', 'return started before the window was confirmed')
+    require(probe.backend['state'] == 'ARMED', 'return started before the window was confirmed')
     require(np.max(np.abs(probe.joints[-1][1]-displaced)) < .001, 'staging moved the arm')
     started = time.monotonic()
     heartbeat_id = request.request_id
@@ -578,7 +575,7 @@ def calibration_return_case(probe, model):
         status = probe.backend['calibration_return']
         require(status['state'] == 'done', status['message'])
         probe.neutral()
-        require(probe.backend['state'] == 'WAITING', 'return enabled hand-control mode')
+        require(probe.backend['state'] == 'ARMED', 'return enabled hand-control mode')
         settled = probe.joints[-1][1].copy()
         joint_error = float(np.rad2deg(np.max(np.abs(settled-reference))))
         flange_error = float(np.linalg.norm(model.pose(settled)[:3]-model.pose(reference)[:3])*1000.)
@@ -597,7 +594,7 @@ def calibration_return_case(probe, model):
                        probe.guard.get('stop_confirmed'), 5., 'calibration window loss stops the return')
         require(np.max(np.abs(probe.joints[-1][1]-displaced)) > .01, 'abandoned return reached its target')
         return {'request_id': request.request_id, 'joint_error_deg': joint_error,
-                'position_error_mm': flange_error, 'click_return': True, 'return_from_waiting': True,
+                'position_error_mm': flange_error, 'click_return': True, 'return_from_standby': True,
                 'window_loss_stops_motion': True,
                 'reference_rad': reference.tolist(), 'displaced_rad': displaced.tolist()}
     finally:
@@ -836,7 +833,8 @@ def main():
                'scripts/task/servo_tracking/gamepad_backend.py', 'scripts/task/servo_tracking/guard.py',
                'scripts/task/servo_tracking/task.launch.py', 'scripts/task/servo_tracking/core.py',
                'scripts/task/servo_tracking/cartesian_jog.py', 'scripts/tools/gamepad_control/jog_constraints.py',
-               'scripts/task/servo_tracking/joint_qp.py',
+               'scripts/task/servo_tracking/joint_qp.py', 'scripts/task/servo_tracking/joint_motion.py',
+               'scripts/task/common/servo/kinematics.py', 'scripts/tools/gamepad_control/panel_link.py',
                'scripts/task/servo_tracking/jog_increment.py', 'scripts/tools/gamepad_control/workframes.py',
                'scripts/tools/gamepad_control/jog_trace.py', 'scripts/tools/gamepad_control/stack_supervisor.py']
     summary['source_sha256'] = {name: hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in sources}

@@ -24,4 +24,15 @@ if [[ "${1:-}" == __build ]]; then
     --cmake-args -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release \
     "-Drealsense2_DIR=$PREFIX/usr/lib/x86_64-linux-gnu/cmake/realsense2"
 fi
+if [[ "${1:-}" == validate21 ]]; then
+  shift
+  export PYTHONPATH="$TOOL_DIR${PYTHONPATH:+:$PYTHONPATH}"
+  if [[ $# == 1 && "$1" == --offline-test ]]; then
+    exec python -B -m unittest -v field21.test_guide
+  fi
+  exec python -B -m field21.guide "$@"
+fi
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+  echo '另有 validate21 引导采样模式（2026-12-16 冻结方案），详见 validate21 --help。'
+fi
 exec python "$TOOL_DIR/cli.py" "$@"

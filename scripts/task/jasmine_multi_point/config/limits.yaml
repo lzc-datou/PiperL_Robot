@@ -1,0 +1,11 @@
+# D405 原生彩深与手眼校验，单位 m、s、度。实机手眼会话由入口指定。
+camera_topic: /handeye/handeye_d405
+camera_frame: handeye_d405_color_optical_frame
+depth_frame: handeye_d405_depth_optical_frame
+depth_scale_m: 0.001
+rgbd_slop_s: 0.012
+max_age_s: 0.23
+max_feedback_gap_s: 0.05
+max_sample_gap_s: 0.18
+path_tolerance_m: 0.00045
+path_angle_deg: 0.35

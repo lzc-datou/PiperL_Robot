@@ -229,6 +229,21 @@ class ServoMotionRecoveryTests(unittest.TestCase):
                 self.assertFalse(state.motion_recovery_required)
                 state.hold_gate.call_async.assert_not_called()
 
+    def test_free_roll_does_not_trigger_stall_replanning(self):
+        from scipy.spatial.transform import Rotation
+        state, q, _ = self.state()
+        state.config['control']['position_normal'] = True
+        actual = state.model.pose(q)
+        state.approved_target = actual.copy()
+        rotation = Rotation.from_quat(actual[3:]) * Rotation.from_euler('z', 110., degrees=True)
+        state.approved_target[3:] = rotation.as_quat()
+        Backend.recovery_tick(state, q, actual)
+        self.now.return_value = 101.6
+        Backend.recovery_tick(state, q, actual)
+        self.assertEqual(state.stall_since, 0.)
+        self.assertFalse(state.motion_recovery_required)
+        state.hold_gate.call_async.assert_not_called()
+
     def test_regular_pose_stall_also_recovers_without_condition_number_check(self):
         state, _, _ = self.state()
         q = np.array(state.config['ready_joints'])

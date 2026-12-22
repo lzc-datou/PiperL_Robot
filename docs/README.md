@@ -6,12 +6,16 @@
 | --- | --- |
 | 连接手柄并跑三维仿真 | [手柄连接与仿真](../scripts/tools/gamepad_control/README.md) |
 | 用手柄控制实机 | [手柄首次实机操作](../scripts/tools/gamepad_control/REAL_MACHINE.md) |
-| CAN 连接、使能、重置、阻尼急停 | [控制面板](../scripts/tools/control_panel/README.md) |
-| 核对 MIT 速度、协议和回零实现 | [MIT 模式资料索引](MIT模式资料索引.md) |
+| CAN 连接、使能、MoveJ 回零、重置、阻尼急停 | [控制面板](../scripts/tools/control_panel/README.md) |
+| 核对 MIT 速度、协议和伺服实现 | [MIT 模式资料索引](MIT模式资料索引.md) |
 | 鼠标拖动末端 / 单点伺服 | [RViz 六轴伺服](../scripts/task/servo_tracking/README.md) |
 | 棋盘格 / ArUco 视觉伺服 | [视觉伺服](../scripts/task/visual_servo/README.md) |
+| MoveJ 200 Hz 理想仿真、验收与厂家底层参数 | [视觉伺服任务进展与实时控制方案](视觉伺服任务进展与实时控制方案.md) |
+| MoveJ 响应试验与 D405 实机闭环 | [操作员验收说明](MoveJ实机验收.md) |
+| 30 Hz 视觉、200 Hz 控制与实机验收路线 | [MoveJ 视觉伺服 Goal 方案](MoveJ视觉伺服Goal方案.md) |
 | 双相机 ArUco 多点采摘 | [ArUco 多点任务](../scripts/task/aruco_board_visit/README.md) |
 | 官方单点 Plan/Execute | [单点规划](../scripts/task/single_point/README.md) |
+| 茉莉花多点访问进度、已验证能力及测试命令 | [茉莉花多点任务进度](茉莉花多点任务进度.md) |
 | 多点连续规划与执行 | [多点任务](../scripts/task/multi_point/README.md) |
 | 静态避障与路径对比 | [避障任务](../scripts/task/obstacle_avoidance/README.md) |
 | 关节监控、限位记录与存点 | [监控工具](../scripts/tools/monitoring/README.md) |

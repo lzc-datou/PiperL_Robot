@@ -88,7 +88,7 @@ class GamepadUiModeTests(unittest.TestCase):
     def test_guard_refusal_takes_priority_over_lb_release_hint(self):
         self.refresh(state='ARMED', neutral_seen=False, input_lb=True,
                      reason='请松开 LB', prepare_rejection='机械臂模式未就绪')
-        self.assertEqual(self.window.status.text(), '上次点动未获许可')
+        self.assertEqual(self.window.status.text(), '上次使能未完成')
         self.assertIn('机械臂模式未就绪', self.window.hint.text())
 
     def test_external_calibration_updates_picker_without_switching_tool(self):
@@ -112,10 +112,10 @@ class GamepadUiModeTests(unittest.TestCase):
         main = self.window
         main.resize(1060, 700)
         self.application.processEvents()
-        small = main.start.font().pixelSize()
+        small = main.stop.font().pixelSize()
         main.resize(1920, 1080)
         self.application.processEvents()
-        large = main.start.font().pixelSize()
+        large = main.stop.font().pixelSize()
         self.assertGreater(large, small)
         main.status_area.show_details()
         status = main.status_area
@@ -131,14 +131,69 @@ class GamepadUiModeTests(unittest.TestCase):
             dialog.resize(original * 1.6)
             self.application.processEvents()
             self.assertGreater(field.font().pixelSize(), before)
-            self.assertEqual(main.start.font().pixelSize(), large)
+            self.assertEqual(main.stop.font().pixelSize(), large)
             dialog.resize(original)
             self.application.processEvents()
             self.assertEqual(field.font().pixelSize(), before)
             dialog.close()
         main.resize(1060, 700)
         self.application.processEvents()
-        self.assertEqual(main.start.font().pixelSize(), small)
+        self.assertEqual(main.stop.font().pixelSize(), small)
+
+    def test_manual_teach_create_edit_cancel_and_paste(self):
+        from math import radians
+        from scripts.tools.gamepad_control.point_editor import PointEditor
+        from scripts.tools.gamepad_control.teach_points import load_points
+        self.bridge.teach_return = Mock()
+        self.window._open_points()
+        dialog = self.window.teach_dialog
+        self.assertFalse(dialog.modify_button.isEnabled())
+        self.assertTrue(dialog.new_button.isEnabled())
+
+        def create(editor):
+            editor.name.setText('A')
+            with patch.object(QtWidgets.QApplication, 'clipboard') as clip:
+                clip.return_value.text.return_value = '35.55°，89.08°，−43.12°，−67.68°，43.49°，76.88°'
+                editor.paste_button.click()
+            editor.save_button.click()
+            return editor.result()
+
+        with patch.object(PointEditor, 'exec_', create):
+            dialog.new_button.click()
+        self.assertEqual(dialog.table.currentRow(), 0)
+        first = dialog.rows[0]
+        self.assertEqual(first.joints_rad[2], radians(-43.12))
+        self.assertTrue(dialog.modify_button.isEnabled())
+
+        def change(editor):
+            editor.fields[3].setText('10')
+            editor.name.setText('B')
+            editor.save_button.click()
+            return editor.result()
+
+        with patch.object(PointEditor, 'exec_', change):
+            dialog.modify_button.click()
+        point = load_points(self.window.teach_file, 'sim')[0]
+        self.assertEqual(point.name, 'B')
+        self.assertEqual(point.joints_rad, first.joints_rad[:3]+(radians(10),)+first.joints_rad[4:])
+        self.assertEqual(dialog.table.item(0, 0).text(), 'B')
+        editor = PointEditor(dialog)
+        editor.name.setText('b')
+        editor.save()
+        self.assertIn('J1', editor.error.text())
+        for field in editor.fields:
+            field.setText('0')
+        editor.save()
+        self.assertIn('同名', editor.error.text())
+        editor.name.setText('C')
+        editor.fields[4].setText('200')
+        editor.save()
+        self.assertIn('J5', editor.error.text())
+        editor.reject()
+        self.assertEqual(load_points(self.window.teach_file, 'sim'), [point])
+        self.assertEqual(load_points(self.window.teach_file, 'real'), [])
+        self.bridge.teach_return.assert_not_called()
+        dialog.close()
 
     def test_teach_dialog_scales_text_and_timestamp_column(self):
         self.window._open_points()
@@ -177,6 +232,8 @@ class GamepadUiModeTests(unittest.TestCase):
         dialog.buttons[2].click()
         owner = dialog.owner
         self.assertIsNotNone(owner)
+        self.assertFalse(dialog.new_button.isEnabled())
+        self.assertFalse(dialog.modify_button.isEnabled())
         self.assertFalse(dialog.buttons[2].isVisible())
         self.assertTrue(dialog.buttons[3].isVisible())
         self.assertIn('36%', dialog.speed_label.text())
@@ -389,7 +446,7 @@ class GamepadUiModeTests(unittest.TestCase):
         labels = self.window.cartesian_axis_buttons[0].findChildren(QtWidgets.QLabel)
         self.assertIn('mm', [label.text().strip() for label in labels])
         self.assertTrue(self.window.mapping.single)
-        self.assertIn('X · 按住 LB', self.window.mapping.permission.text())
+        self.assertIn('X · 按住 LB 使能', self.window.mapping.permission.text())
         self.assertIn('60 mm/s', self.window.speed_label.toolTip())
         tile = self.window.cartesian_axis_buttons[4]
         reading = self.window.cartesian_axis_values[4]
@@ -401,7 +458,7 @@ class GamepadUiModeTests(unittest.TestCase):
         self.bridge.complete_selection()
         self.refresh(selected_cartesian_axis=5)
         self.assertTrue(tile.isChecked())
-        self.assertIn('Pitch · 按住 LB', self.window.mapping.permission.text())
+        self.assertIn('Pitch · 按住 LB 使能', self.window.mapping.permission.text())
         self.assertIn('17.2°/s', self.window.speed_label.toolTip())
         self.bridge.status['feedback']['age_s'] = 1.
         self.refresh()
@@ -524,25 +581,18 @@ class GamepadUiModeTests(unittest.TestCase):
             self.assertEqual(demo.selected_axis_name, 'Yaw')
             demo.mode_buttons['cartesian'].click()
             self.assertEqual(demo.speed.value(), 15)
-            demo.start.click()
             demo.stop.click()
-            self.assertEqual(demo.state, 'LOCKED')
-            self.assertTrue(demo.recover.isEnabled())
-            demo.recover.click()
+            self.assertTrue(demo.recover.isHidden())
             self.assertEqual(demo.state, 'ARMED')
         finally:
             demo.close()
 
     def test_primary_action_changes_with_phase_and_stop_stays_visible(self):
-        expected = {'WAITING': (True, False, False), 'ARMED': (False, True, False),
-                    'ACTIVE': (False, True, False), 'PREPARING': (False, True, False),
-                    'STOPPING': (False, True, False), 'LOCKED': (False, False, True),
-                    'STOP_UNKNOWN': (False, False, True)}
-        for phase, visible in expected.items():
+        self.assertFalse(hasattr(self.window, 'start') or hasattr(self.window, 'end'))
+        for phase in ('WAITING','ARMED','ACTIVE','PREPARING','STOPPING','TAKEOVER','ENABLING','LOCKED','STOP_UNKNOWN'):
             with self.subTest(phase=phase):
                 self.refresh(state=phase)
-                self.assertEqual(tuple(button.isVisible() for button in
-                                       (self.window.start, self.window.end, self.window.recover)), visible)
+                self.assertEqual(self.window.recover.isVisible(), phase in ('LOCKED','STOP_UNKNOWN'))
                 self.assertTrue(self.window.stop.isVisible())
         self.refresh(state='LOCKED', stop_confirmed=False)
         self.assertFalse(self.window.recover.isEnabled())
@@ -679,7 +729,7 @@ class GamepadUiModeTests(unittest.TestCase):
         try:
             window.refresh()
             self.assertEqual(window.device.text(), '正在查找蓝牙手柄')
-            self.assertFalse(window.start.isEnabled())
+            self.assertFalse(window._input_released())
             self.bridge.input = frame
             self.bridge.status.update(state='WAITING', servo_switched=True)
             with patch('time.monotonic', return_value=10.):
@@ -688,11 +738,11 @@ class GamepadUiModeTests(unittest.TestCase):
                     frame.update(lb=held, received_at=10., connection_type='蓝牙', device_name='Xbox')
                     window.refresh()
                     self.assertEqual(window.device.text(), '蓝牙已连接 · Xbox')
-                    self.assertTrue(window.start.isEnabled())
+                    self.assertEqual(window._input_released(), not held)
                 frame['connected'] = False
                 window.refresh()
                 self.assertIn('输入中断', window.device.text())
-                self.assertFalse(window.start.isEnabled())
+                self.assertFalse(window._input_released())
         finally:
             window.allow_close = True
             window.close()

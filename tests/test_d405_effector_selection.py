@@ -216,6 +216,15 @@ class EffectorSelectionTests(unittest.TestCase):
         scene = {k: v for params in visual['sim_board'] for k, v in params.items()}
         np.testing.assert_allclose(scene['work_tcp_offset'], [0., -.060, .082, 0., 0., 0.], atol=1e-12)
         np.testing.assert_allclose(scene['board_reference_joints'], cfg['initial_joints'])
+        from scripts.task.visual_servo.geometry import calibration
+        ec, _, source = calibration({}, '/nonexistent', sim=True, urdf=urdf)
+        self.assertEqual(source['source'], 'urdf_d405_front_face')
+        pose = np.asarray(cfg['initial_joints'])
+        tcp = RobotModel(urdf).transforms(pose)[0]
+        housing = RobotModel(urdf, tip='d405_housing_link').transforms(pose)[0]
+        face = np.eye(4)
+        face[2, 3] = .023
+        np.testing.assert_allclose(tcp @ ec, housing @ face, atol=1e-10)
         for tip in ('tcp_link', 'terminal_connector_link', 'd405_housing_link', 'link6'):
             models = [RobotModel(xml, tip=tip) for xml in (reference, urdf)]
             q = np.array([np.zeros(6), cfg['initial_joints'], [.1, 1.4, -.9, .37, .59, -.8]])

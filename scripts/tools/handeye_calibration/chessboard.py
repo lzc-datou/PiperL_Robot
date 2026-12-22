@@ -11,6 +11,7 @@ import rclpy
 from builtin_interfaces.msg import Time
 from cv_bridge import CvBridge, CvBridgeError
 from geometry_msgs.msg import PoseStamped
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from message_filters import SimpleFilter, Subscriber, TimeSynchronizer
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor
@@ -315,6 +316,7 @@ class ChessboardDetector(Node):
         self.points = object_grid(pattern, size)
         self.search = BoardSearch(tracking=tracking)
         self.bridge = CvBridge()
+        self.errors = self.create_publisher(DiagnosticArray, pose_topic + "/quality", 10)
         self.poses = self.create_publisher(PoseStamped, pose_topic, 1)
         self.projection = self.create_publisher(CameraInfo, pose_topic + '/camera_info', PROJECTION_QOS) if tracking else None
         self.projection_key = None
@@ -609,6 +611,10 @@ class ChessboardDetector(Node):
             pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = map(float, translation)
             q = Rotation.from_matrix(rotation).as_quat()
             pose.pose.orientation.x, pose.pose.orientation.y, pose.pose.orientation.z, pose.pose.orientation.w = map(float, q)
+            if not self.search.tracking:
+                status = DiagnosticStatus(name='chessboard', message='PnP',
+                                          values=[KeyValue(key='rms_px', value=str(result[2]))])
+                self.errors.publish(DiagnosticArray(header=header, status=[status]))
             self.poses.publish(pose)
             self.publish_ms = (time.perf_counter()-start)*1000.
             stamp_ns = header.stamp.sec*10**9 + header.stamp.nanosec

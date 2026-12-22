@@ -41,3 +41,21 @@ def test_irregular_samples_and_known_jerk():
         endpoint_metrics(t,q)
     with pytest.raises(ValueError):
         feedback_metrics(t[:-5],q[:-5],1.)
+
+
+def test_current_visual_joint_limits_and_legacy_guard_window():
+    from scripts.task.servo_tracking.core import joint_speed_limits, load_config
+    from scripts.task.servo_tracking.joint_velocity import JointVelocityFilter
+    from tests.visual_s2r import CONFIG
+
+    for name in ('combined_qp_real.yaml', 'low_latency_real.yaml', 'sim_realistic.yaml'):
+        visual = settings(CONFIG / name)
+        servo = load_config(visual['servo_config'], CONFIG / 'control_velocity.yaml')
+        limits = np.deg2rad([180., 195., 180., 225., 225., 225.])
+        for scale in (1., visual['default_speed_scale']):
+            np.testing.assert_allclose(joint_speed_limits(servo, scale), scale * limits)
+        assert servo['joint_acceleration'] == 3.
+        assert visual['joint_filter'] == ('boxcar' if name == 'combined_qp_real.yaml' else 'bounded')
+        assert servo['control']['joint_jerk_limit'] == 45.
+        filt = JointVelocityFilter(servo['joint_acceleration'], servo['control']['joint_jerk_limit'])
+        assert filt.window == pytest.approx(2 / 15)

@@ -1,6 +1,7 @@
 import math
 from pathlib import Path
 import unittest
+import xml.etree.ElementTree as ET
 from types import SimpleNamespace as NS
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -68,9 +69,19 @@ class ServoCoreTests(unittest.TestCase):
         with self.assertRaises(ValueError): f.get(.25, now=10.2, wall=100.2)
 
     def test_urdf_limits_not_relaxed(self):
-        q=self.q.copy();q[1]=-.001
-        with self.assertRaises(ValueError): self.model.check_joints(q)
-        self.assertEqual(self.model.lower[1],0.)
+        root = ET.parse(URDF)
+        for i, name in enumerate(JOINTS):
+            limits = root.find(f"./joint[@name='{name}']/limit")
+            for side, step in (('lower', -.001), ('upper', .001)):
+                with self.subTest(joint=name, side=side):
+                    bound = float(limits.get(side))
+                    self.assertEqual(getattr(self.model, side)[i], bound)
+                    q = self.q.copy()
+                    q[i] = bound
+                    self.model.check_joints(q)
+                    q[i] += step
+                    with self.assertRaises(ValueError):
+                        self.model.check_joints(q)
 
     def test_base_tcp_jacobian_matches_pose_finite_difference(self):
         # An offset and rotated TCP exercises the point/frame convention too.

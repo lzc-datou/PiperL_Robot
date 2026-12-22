@@ -28,18 +28,22 @@ from tests.visual_servo_kinematics import ROOT, URDF
 
 
 class Probe(Node):
-    def __init__(self, child):
+    def __init__(self, child, *, record_joints=False):
         super().__init__('visual_servo_sim_test')
         self.child = child
         self.status, self.guard = {}, {}
         self.servo_status = None
         self.q = None
+        self.joint_history = [] if record_joints else None
+        self.mock_history = [] if record_joints else None
         self.owns = False
         ns = '/piper_servo/'
         self.create_subscription(String, ns+'status', self.status_received, 1)
         self.create_subscription(String, ns+'guard/status', self.guard_received, 1)
         self.create_subscription(ServoStatus, ns+'servo_node/status', self.servo_received, 1)
-        self.create_subscription(JointState, ns+'commanded_joint_states', self.joints, 1)
+        self.create_subscription(JointState, ns+'commanded_joint_states', self.joints, 32 if record_joints else 1)
+        if record_joints:
+            self.create_subscription(JointState, ns+'sim/mock_joints', self.mock_joints, 32)
         self.beat = self.create_publisher(Float64, ns+'panel/heartbeat', 1)
         self.board = self.create_publisher(Pose, ns+'sim/board_offset', 1)
         self.visible = self.create_publisher(Bool, ns+'sim/visible', 1)
@@ -66,6 +70,15 @@ class Probe(Node):
 
     def joints(self, msg):
         self.q = np.array([msg.position[msg.name.index(n)] for n in JOINTS])
+        if self.joint_history is not None:
+            stamp = msg.header.stamp
+            self.joint_history.append((stamp.sec*10**9+stamp.nanosec, self.q.copy()))
+
+    def mock_joints(self, msg):
+        # Private mock topic, upstream of SimActuator. Never replace self.q.
+        stamp = msg.header.stamp
+        q = [msg.position[msg.name.index(n)] for n in JOINTS]
+        self.mock_history.append((stamp.sec*10**9+stamp.nanosec, q))
 
     def fixture(self):
         if self.owns:
@@ -224,7 +237,7 @@ def main():
     # These tracking regressions place the board relative to the fixture's initial TCP.
     data.update(servo_config=cfg['servo_config'], board_config=cfg['board_config'])
     if not args.aruco:
-        data['workspace_max_m'][0] = float(home[0, 3]+.04)
+        data.update(workspace_min_m=[-.7, -.7, -.2], workspace_max_m=[float(home[0, 3]+.04), .7, .85])
     directory = ROOT/'outputs/tasks/visual_servo'/f'ros_test_{time.time_ns()}'
     directory.mkdir(parents=True)
     test_board = yaml.safe_load(Path(cfg['board_config']).read_text())
@@ -244,7 +257,8 @@ def main():
         home = matrix(model.pose(servo['initial_joints']))
         servo_path = directory/'servo.yaml'
         servo_path.write_text(yaml.safe_dump(servo))
-        data.update(servo_config=str(servo_path), workspace_max_m=cfg['workspace_max_m'])
+        data.update(servo_config=str(servo_path), workspace_min_m=cfg['workspace_min_m'],
+                    workspace_max_m=cfg['workspace_max_m'])
         times, poses = [], []
         for row in rows:
             if 'raw_center_m' not in row or not row.get('raw_normal'):

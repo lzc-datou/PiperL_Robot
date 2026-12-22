@@ -81,7 +81,7 @@ class ApproachPath:
         period = min(.025, .003 / np.max(joint_speed_limits(config, scale)))
         grid = np.unique(np.r_[times, np.linspace(0., duration, int(np.ceil(duration/period))+1)])
         self.points = curve(grid)
-        low, high = np.array(visual['workspace_min_m']), np.array(visual['workspace_max_m'])
+        low, high = visual['workspace_min_m'], visual['workspace_max_m']
         min_cos = None
         if normal is not None:
             initial_cos = model.transforms(start)[0, :3, 2] @ normal
@@ -89,7 +89,7 @@ class ApproachPath:
         for block in np.array_split(self.points, max(1, int(np.ceil(len(grid)/1024)))):
             transforms = model.transforms(block)
             positions = transforms[:, :3, 3]
-            if np.any(positions < low) or np.any(positions > high):
+            if low is not None and (np.any(positions < low) or np.any(positions > high)):
                 raise ValueError('接近路径超出任务工作空间')
             if min_cos is not None:
                 worst = (transforms[:, :3, 2] @ normal).min()

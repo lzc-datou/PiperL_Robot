@@ -404,7 +404,7 @@ class EvdevInput:
                 if held_with_report and not fresh:
                     release_required = True
                 if not fresh or release_required:
-                    self.error = '蓝牙运动输入报告中断，请松开 LB 后重新操作。'
+                    self.error = '蓝牙运动输入报告中断，请松开 LB 并检查连接。'
                     if not self.display_only:
                         with self.lock: self.frame = None
                         continue

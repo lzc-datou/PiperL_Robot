@@ -40,8 +40,20 @@ PIPERL_ROS_DOMAIN_ID=64 bash scripts/piperl/run.sh python scripts/tools/gamepad_
 **采样操作（在终端 2）**：
 1. 用手柄移动至新姿态，松开 `LB` 停稳约 2 秒（程序自动检查曝光前 1 秒内变化 ≤ 1 mm / 0.2°）。
 2. 按 `Enter` 采一组（`d` + 回车删除上一组）。
-3. 建议采 **20–25 组**（最少 10 组），输入 `q` + 回车求解（仅保存样本输 `c` + 回车）。
+3. 建议采 **30 组**（最少 10 组），输入 `q` + 回车求解（仅保存样本输 `c` + 回车）。
 4. 结果保存在 `scripts/tools/handeye_calibration/results/<时间戳>/`，读取 `T_end_camera.json`。
+
+## 本轮 18 点验证，按回车记录 21 次
+
+手柄实机示教点列表末尾已按首次使用顺序加入 `R1`、`R2`、`R3` 和 `V01` 至 `V15`。如列表已打开，关闭列表再打开即可。在手柄反馈与普通棋盘格预览就绪后，终端 2 使用以下命令，已有预览可沿用。
+
+```bash
+PIPERL_ROS_DOMAIN_ID=64 bash scripts/tools/handeye_calibration/run.sh validate21
+```
+
+看终端显示的点名，人工确认路径并到位，停稳约 2 秒，确认整板可见后按 **Enter**。看到“已保存”再换点。第 7、17、21 次分别复用 `V02`、`V11`、`R1`。未采入时重试当前项。提前结束可输入 `c` 回车，保留已保存的记录。
+
+该命令仅用于本机 2026-12-16 的固定板验证，依赖 `outputs/piperl_goal_20261216/` 和原始会话。入口 `field21/guide.py` 按锁定表核对六轴原始反馈，任一轴偏差超过 0.5° 时不会保存。第 1、3 次保存后自动检查取景，检查失败时停止并留存数据。第 21 次自动离线评分，报告在新会话的 `analysis/goal_20261216_blind/final.md`。不自动回位、不求解或写入手眼参数。使用 `validate21 --check` 可离线查看顺序，`validate21 --offline-test` 可运行合成数据回归。
 
 ## 打开旧会话、按残差删点和续采
 
@@ -80,7 +92,7 @@ PIPERL_ROS_DOMAIN_ID=64 bash scripts/tools/handeye_calibration/run.sh calibrate 
 | `session.json` / `samples.json` / `images/` | 参数、完整位姿样本、内参与原图（支持离线重算） |
 | `consistency.json` | 求解方法、剔除样本、整体与逐样本残差 |
 
-**独立验证**：另采 ≥5 个新姿态按 `c` 保存，运行（对比旧矩阵可追加 `--baseline <旧目录>`）：
+**独立验证**：新开 calibrate 会话，不用 --resume，另采 15 个新姿态按 `c` 保存，运行（对比旧矩阵可追加 `--baseline <旧目录>`）：
 
 ```bash
 bash scripts/piperl/run.sh python scripts/tools/handeye_calibration/verify.py \
@@ -102,3 +114,20 @@ bash scripts/piperl/run.sh python scripts/tools/handeye_calibration/combined.py 
 - **有图但未检出标定板**：检查 `target`、ID / 内角点数与整板入镜；ArUco 看 `/aruco_single/pose`，棋盘格看 `/handeye/chessboard/pose`。
 - **按 Enter 超时**：查看本次目录下的 `input_diagnostics.json`；需要单独排查时退出 `preview`，分三个终端依次运行 `run.sh camera`、`run.sh marker`、`run.sh view`。
 - 离线自测：`run.sh offline-test` / `run.sh integration-test`。坐标系审计见 [AUDIT.md](AUDIT.md)。
+
+## 棋盘格精度诊断
+
+默认使用 8×11 内角点、15 mm 格距，先检查实物和 config/config.yaml。保持板面平整，预览中的坐标原点要始终落在同一个内角点。报告统计的是这个原点。请使用普通 preview，避免跟踪模式的硬件时钟。
+
+1. 启动上文预览。相机和棋盘格都静止后，在另一终端执行下方命令，不需要机械臂反馈。90 秒内收集 100 个不同曝光的有效检测，输出到 results/时间戳_static/static.json。仅统计成功检测的位姿，无法推断漏检率或绝对误差。可分别测正视和斜视。
+2. 按快速采样流程采 30 个不同姿态，覆盖多轴旋转、不同伸展范围和实际 J6 范围，输入 q。记录结果目录名。
+3. 保留相机安装和相同的 TCP 参数，另开 calibrate 采 15 个新姿态，输入 c。不要用这批样本选择求解器或删点后再宣称独立验证。按上文 verify.py 命令验证。若板相对基座始终未动，可追加 --same-board-pose。报告在标定目录的 verification_against_*.md 和同名 JSON。样本 ID 或完整矩阵对与训练集重复会中止独立验证。
+4. 单独开一个验证会话做重复返回实验。同一目标姿态每次返回停稳后输入 g A，另一个姿态用 g B，以此类推，每组至少两次，建议五次。以 c 退出，单独运行 verify.py。避免重复组改变独立验证的姿态权重。
+
+```bash
+PIPERL_ROS_DOMAIN_ID=64 bash scripts/tools/handeye_calibration/run.sh static
+```
+
+普通采样会额外记录与图像同时间戳的棋盘格重投影 RMS 和 TCP 同命名空间下 feedback/joint_states 中最近的六轴反馈。关节时间差为关节时间减图像时间，允许 ±20 ms，按 joint1 至 joint6 排序。附加信息缺失时保留原样本，缺失项不参与相应诊断。关节消息与 TCP 反馈没有硬件同步保证。原有停稳、TCP 插值及求解流程保持不变。
+
+报告中的伸展为 TCP 到基座 Z 轴的水平距离。MDH 使用给定 PiPER-L 表，计算到名义法兰。驱动从控制器读取法兰反馈并应用 TCP 偏移。检查反推偏移能否保持固定，需另行确认其均值是否符合现场配置。不要把仿真 J6 零位修正加入实机关节反馈。用 python3 scripts/tools/handeye_calibration/tests_diagnostics.py 可离线对比 SDK、原始 URDF 和参考公式。

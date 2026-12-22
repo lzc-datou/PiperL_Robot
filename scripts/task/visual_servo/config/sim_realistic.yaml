@@ -1,6 +1,7 @@
 # 实机特性图像仿真，禁止用于真实驱动。手眼目录由命令行指定。
 qp_common: true
 sim_servo: unified
+joint_filter: bounded
 sim_normal_gain: 2.5
 sim_local_rgbd: true
 sim_camera_hz: 30
@@ -10,7 +11,6 @@ default_speed_scale: 0.50
 tracking_response_s: 0.065
 depth_trend: true
 square_motion: true
-tcp_file: ../../../tools/tcp_calibration/results/cam_connector_002/20261204_112604_757246_b61085/profile.yaml
 sim_replay:
   seed: 1213
   noise_scale: 1.0

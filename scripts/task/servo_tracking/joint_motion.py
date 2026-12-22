@@ -27,7 +27,8 @@ JOINT_STATES = JOINT_BUSY_STATES + ('joint_ready',)
 JOINT_FORWARD_STATES = ('joint_executing', 'joint_settling')
 CALIBRATION_RETURN = 'calibration_return'
 TEACH_RETURN = 'teach_return'
-POINT_RETURNS = (CALIBRATION_RETURN, TEACH_RETURN)
+PANEL_HOME = 'panel_home'
+POINT_RETURNS = (CALIBRATION_RETURN, TEACH_RETURN, PANEL_HOME)
 GAMEPAD_JOINT_PURPOSES = ('home', *POINT_RETURNS)
 CALIBRATION_RETURN_JOINT_TOLERANCE_RAD = math.radians(.10)
 CALIBRATION_RETURN_LEASE_S = .75
@@ -252,12 +253,14 @@ class JointMotion:
             if bool(request.auto_execute) != (request.purpose != 'point'):
                 raise ValueError('单点计划须单独确认执行，其他用途需要完整执行许可')
             scale = float(request.speed_scale)
-            minimum = .05 if request.purpose == TEACH_RETURN else .1
+            minimum = {PANEL_HOME: .01, TEACH_RETURN: .05}.get(request.purpose, .1)
+            if request.purpose == PANEL_HOME and scale > .1:
+                raise ValueError('面板协同回零速度不能超过 10%')
             if not math.isfinite(scale) or not minimum <= scale <= 1.:
                 raise ValueError(f'规划速度比例必须在 {minimum:.0%}～100% 之间')
             goal = g.model.check_joints(request.joints,
                                         0. if request.purpose in GAMEPAD_JOINT_PURPOSES else g.config['joint_margin'])
-            if request.purpose == 'home' and np.max(np.abs(goal)) > 1e-12:
+            if request.purpose in ('home', PANEL_HOME) and np.max(np.abs(goal)) > 1e-12:
                 raise ValueError('回零目标必须为六轴 0°')
             if calibration:
                 g.preparation_health(calibration_return_id=request.target_revision)

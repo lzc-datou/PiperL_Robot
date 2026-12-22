@@ -54,7 +54,7 @@ elif mode == 'sim':
     bridge = Bridge()
 window = GamepadWindow(mode, input_adapter=adapter, bridge=bridge)
 if mode == 'input':
-    assert not any(button.isEnabled() for button in (window.start, window.end, window.recover, window.stop))
+    assert not any(button.isEnabled() for button in (window.recover, window.stop))
 QtCore.QTimer.singleShot(150, lambda: print('READY', flush=True))
 if action == 'close':
     QtCore.QTimer.singleShot(300, window.close)

@@ -1,5 +1,5 @@
 """Local clock evidence only. Never repair timestamps or extend motion leases."""
-import json
+import math
 import subprocess
 import time
 
@@ -15,7 +15,7 @@ def clock_offset():
 
 
 def recent_step(records, now):
-    """Compare two timestamps on each journal entry, within the same boot."""
+    """Offline diagnostics only. Compare two timestamps on each journal entry, within the same boot."""
     previous = step = None
     for record in sorted(records, key=lambda item: int(item['__MONOTONIC_TIMESTAMP'])):
         mono = int(record['__MONOTONIC_TIMESTAMP']) / 1e6
@@ -26,21 +26,54 @@ def recent_step(records, now):
     return step
 
 
-def preflight():
-    # Only at launch, never in a ROS callback. systemd-resolved observes steps
-    # even when the time synchronisation service does not log its correction.
+WINDOW_S = 3.0
+SAMPLE_S = .05
+MAX_GAP_S = .15
+MAX_SPAN_S = .05
+
+
+def startup_offset(baseline=None):
+    value = clock_offset()
+    if value is None or not math.isfinite(value):
+        raise ValueError('本次启动无法可靠采样时钟，请重新检查')
+    if baseline is not None and abs(value - baseline) >= MAX_SPAN_S:
+        raise ValueError(f'本次启动检测到系统时间跳变 {(value-baseline)*1000:+.1f} ms')
+    return value
+
+
+def _require_sync():
     try:
         result = subprocess.run(
-            ['journalctl', '-b', '-u', 'systemd-resolved', '--grep=Clock change detected',
-             '-n', '16', '--no-pager', '-o', 'json'], capture_output=True, text=True, timeout=3)
-        if result.returncode:
-            return '未取得本次开机的时钟变化记录，请核对系统校时状态'
-        step = recent_step(map(json.loads, result.stdout.splitlines()), time.monotonic())
-    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
-        return '无法读取时钟历史，请核对系统校时状态'
-    if step is not None:
-        raise ValueError(f'近 30 分钟检测到系统时间跳变 {step*1000:+.1f} ms，'
-                         '可能触发反馈超时和阻尼急停，拒绝启动实机视觉伺服。请先排查系统校时。')
+            ['timedatectl', 'show', '--property=NTPSynchronized', '--value'],
+            capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError('无法查询当前时钟同步状态，请检查 timedatectl') from exc
+    if result.returncode:
+        raise ValueError('当前时钟同步查询失败，' + result.stderr.strip())
+    if result.stdout.strip() != 'yes':
+        raise ValueError('当前系统时钟未确认同步，请检查 timedatectl status')
+
+
+def preflight():
+    """Use only fresh samples. A failed attempt never seeds another attempt."""
+    baseline = startup_offset()
+    _require_sync()
+    offsets = [baseline]
+    start = last = time.monotonic()
+    while True:
+        offsets.append(startup_offset(baseline))
+        now = time.monotonic()
+        if not 0 <= now - last <= MAX_GAP_S:
+            raise ValueError('本次时钟采样中断，无法确认稳定性')
+        if now - start >= WINDOW_S:
+            break
+        last = now
+        time.sleep(SAMPLE_S)
+    _require_sync()
+    offsets.append(startup_offset(baseline))
+    span = max(offsets) - min(offsets)
+    if span >= MAX_SPAN_S:
+        raise ValueError(f'本次启动时钟偏移波动 {span*1000:.1f} ms')
     return ''
 
 

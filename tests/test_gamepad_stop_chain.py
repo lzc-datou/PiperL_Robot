@@ -94,7 +94,7 @@ class GamepadStopChainTests(unittest.TestCase):
                     state.tick()
                 state.on_input(message(5, lb=True, axes=(0.,-.8,0.,0.)))
                 self.assertFalse(state.control.neutral_seen)
-                self.assertEqual(state.phase, 'ARMED')
+                self.assertEqual((state.phase, state.after_stop), ('STOPPING', 'LOCKED'))
 
     def test_manual_mode_reconnect_only_reads_motor_state(self):
         driver = NS(pub_rate=200, auto_enable=False, enable_flag=True, enable_timeout=1.,
@@ -124,7 +124,7 @@ class GamepadStopChainTests(unittest.TestCase):
         self.assertIsNone(Driver.get_joint_angles(sdk))
 
     def test_guard_revokes_on_input_callback_and_ignores_delayed_interpolation(self):
-        for pressed, lb, expected in ((True, True, 'fault'), (False, False, 'paused')):
+        for pressed, lb, expected in ((True, True, 'paused'), (False, False, 'paused')):
             guard = guard_tests.ServoGuardRecoveryTests().guard()
             guard.gamepad_mode, guard.state = True, 'running'
             guard.gamepad_identity, guard.gamepad_sequence = None, -1
@@ -277,7 +277,7 @@ class GamepadStopChainTests(unittest.TestCase):
             self.assertTrue(state.cartesian_jog.turning)
 
     def test_both_consumers_catch_stop_edges_after_skipped_dds_frames(self):
-        for kind, expected in (('b_press_sequence', 'fault'), ('lb_release_sequence', 'paused')):
+        for kind, expected in (('b_press_sequence', 'paused'), ('lb_release_sequence', 'paused')):
             with self.subTest(kind=kind):
                 msg = message(8, lb=True, b=False)
                 setattr(msg, kind, 6)
@@ -291,4 +291,4 @@ class GamepadStopChainTests(unittest.TestCase):
                 state = backend('ACTIVE')
                 state._begin_stop = Mock()
                 state.on_input(msg)
-                self.assertEqual(state._begin_stop.call_args.args[0], 'LOCKED' if kind == 'b_press_sequence' else 'ARMED')
+                self.assertEqual(state._begin_stop.call_args.args[0], 'ARMED')

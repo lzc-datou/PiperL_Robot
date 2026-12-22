@@ -136,6 +136,13 @@ def test_public_qp_entry_passes_real_calibration_and_guard_arguments(monkeypatch
     assert visual['visual_config'] == str(REAL) and visual['handeye_dir'] == 'eye'
     assert visual['visual_record_trial'] == 'true' and visual['visual_tcp_file'].endswith('test.yaml')
     clock.assert_called_once_with()
+    assert '--movej-rate-hz' not in args
+    monkeypatch.setattr(sys, 'argv', argv+['--executor', 'movej', '--movej-rate-hz', '200'])
+    run.main()
+    movej_args = launch.call_args.args[0]
+    assert launch.call_args.kwargs['visual']['visual_executor'] == 'movej'
+    assert movej_args[movej_args.index('--movej-rate-hz')+1] == '200'
+    monkeypatch.setattr(sys, 'argv', argv)
     launch.reset_mock()
     clock.side_effect = ValueError('检测到系统时间跳变')
     with pytest.raises(SystemExit):
@@ -216,12 +223,14 @@ def test_still_plate_feedback_only_until_original_deadline():
         assert (ctrl.desired_twist[0] > 0.) == (now < 1.22)
 
 
-def test_wrist_crosses_zero_with_calibrated_offset_and_respects_slew():
+@pytest.mark.parametrize('acceleration', [1.5, 3.0])
+def test_wrist_crosses_zero_with_calibrated_offset_and_respects_slew(acceleration):
     from servo_tracking.core import RobotModel
     from tests.visual_servo_kinematics import URDF
     from scripts.task.visual_servo.roll_relief import RollRelief
     model = RobotModel(URDF.read_text(), tip='link6', tip_offset=[.002877, -.054, .086246, 0., 0., 0.])
     b = backend()
+    b.config['joint_acceleration'] = acceleration
     qp = b.priority
     limits = np.ones(6)
     relief = RollRelief()
@@ -231,7 +240,7 @@ def test_wrist_crosses_zero_with_calibrated_offset_and_respects_slew():
             model.pose(q), -limits, limits, (q-model.lower, model.upper-q), b.config, .52, .01,
             relief, None, None, None)
         assert qp.metrics['state'] == 'solved' and np.isfinite(velocity).all()
-        assert np.max(abs(velocity-qp.previous)) <= .0150001
+        assert np.max(abs(velocity-qp.previous)) <= acceleration * .01 + 1e-7
         qp.previous = velocity
 
 
@@ -249,3 +258,22 @@ def test_wrist_taper_keeps_inward_motion_available(sign):
     outward = solve(sign)
     assert qp.metrics['proactive_limit'] and .0 < sign*outward[3] <= .000051
     assert sign*solve(-sign)[3] < -.014
+
+
+def test_prediction_displacement_uses_actual_achieved_twist_and_elapsed_time():
+    controller = backend().controller
+    assert controller.prediction_gain is None
+    controller.prediction_gain = 10.
+    controller._command_history.extend([(1., np.ones(6)), (1.012, np.ones(6))])
+    controller.accept_velocity(np.full(6, 2.))
+    np.testing.assert_allclose(controller.pending_displacement(1.02, .015), .007 + 2*.008)
+    assert controller.pending_displacement(1.02, .030) is None
+    assert controller.pending_displacement(1.012, .01) is None
+    assert controller.pending_displacement(1.3, .01) is None
+    controller.reset()
+    assert controller.pending_displacement(1.03, .01) is None
+
+
+def test_prediction_trial_never_enabled_in_real_mode():
+    with pytest.raises(ValueError):
+        validate_control_mode(dict(settings(REAL), sim_prediction_gain=10.), 'real', True)

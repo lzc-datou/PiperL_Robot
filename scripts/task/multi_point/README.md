@@ -4,7 +4,7 @@
 
 ## 启动
 
-实机启动前先在 [CAN 控制面板](../../tools/control_panel/README.md) 连接 CAN 并确认六轴使能：
+实机启动前用 [CAN 控制面板](../../tools/control_panel/README.md) 连接 CAN、发送使能指令，并从独立反馈核对六轴使能。
 
 ```bash
 # 持续交互会话（先用官方单点，随时加载多点配置）

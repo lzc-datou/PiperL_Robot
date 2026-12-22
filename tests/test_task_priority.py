@@ -146,19 +146,22 @@ def test_view_reserve_cannot_trade_tilt_for_camera_spin():
     np.testing.assert_array_equal(prior, result)
 
 
-def test_marker_roll_uses_goal_across_controller_resets():
-    from scripts.task.servo_tracking.task_priority import tool_roll, limit_marker_roll
+def test_large_marker_roll_is_diagnostic_only():
+    from scripts.task.servo_tracking.task_priority import tool_roll
     target = np.r_[np.zeros(6), 1.]
     for sign in (-1, 1):
         actual = np.r_[np.zeros(3), Rotation.from_euler('z', sign*66.56, degrees=True).as_quat()]
         assert np.isclose(np.rad2deg(tool_roll(target, actual)), sign*66.56)
         assert np.linalg.norm(normal_error(target, actual)) == 0.
-        outward = np.array([0., 0., 0., 0., 0., sign*.4])
-        np.testing.assert_allclose(limit_marker_roll(outward, np.eye(6), target, actual, .3), 0.)
-        np.testing.assert_allclose(limit_marker_roll(-outward, np.eye(6), target, actual, .3), -outward)
-        actual[3:] = Rotation.from_euler('z', sign*14., degrees=True).as_quat()
-        limited = limit_marker_roll(outward, np.eye(6), target, actual, .3)
-        assert np.isclose(np.rad2deg(limited[5]*.3), sign)
+        cfg = dict(control=dict(independent_braking=False, position_normal=True, adaptive_estimator=True),
+                   joint_acceleration=1.5, rate=100., dls_damping=.02, dls_rotation_weight=.25)
+        solver = TaskPriority()
+        jog, _, _ = solver.solve(np.eye(6), np.zeros(6), Rotation.from_quat(actual[3:]).as_matrix(),
+                                 -np.ones(6), np.ones(6), cfg, 1., True,
+                                 (target, target, np.zeros(6)), actual)
+        assert solver.metrics['state'] == 'solved'
+        assert np.isclose(solver.metrics['roll_deg'], sign*66.56)
+        np.testing.assert_array_equal(jog, np.zeros(6))
 
 
 def test_marker_roll_sign_independent_and_tilt_invariant():
@@ -209,3 +212,16 @@ def test_shared_brake_reserves_filtered_travel_in_both_directions():
         stopped, _ = brake.sample(brake.duration)
         assert np.all(abs(stopped+MIT_EXPIRY_S*speed) < limits)
     assert q[3] < -1. and q[4] < -.1 and q[5] > 1.
+
+
+def test_diagnostic_twist_agrees_for_arbitrary_frames():
+    from scripts.task.common.servo.task_priority import signed_twist, tool_roll
+    rng = np.random.default_rng(773)
+    for start, end in zip(Rotation.random(50, random_state=rng), Rotation.random(50, random_state=rng)):
+        target = np.r_[np.zeros(3), start.as_quat()]
+        actual = np.r_[np.zeros(3), end.as_quat()]
+        relative = (start.inv()*end).as_quat()
+        angle = 2.*np.arctan2(relative[2], relative[3])
+        expected = np.arctan2(np.sin(angle), np.cos(angle))
+        np.testing.assert_allclose(tool_roll(target, actual), expected, atol=1e-12)
+        np.testing.assert_allclose(signed_twist(start.as_matrix().T @ end.as_matrix()), expected, atol=1e-12)

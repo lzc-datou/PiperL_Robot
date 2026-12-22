@@ -27,8 +27,9 @@ stationary_angle_deg: 1.2
 frozen_progress_window_s: 1.5
 view_margin_px: 14.0
 view_prediction_s: 0.20
-workspace_min_m: [-0.7, -0.7, -0.2]
-workspace_max_m: [0.7, 0.7, 0.85]
+# 无额外 TCP 任务包围盒。现场配置可显式同时指定上下界。
+workspace_min_m: null
+workspace_max_m: null
 tcp_file: null  # 标定 profile.yaml；相对路径以本配置所在目录为基准
 board_config: board_config.yaml
 camera_name: handeye_d405

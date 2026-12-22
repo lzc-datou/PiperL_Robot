@@ -1,13 +1,7 @@
 """Joint-bound speed shaping. Pure math; no trajectory or device I/O."""
 import math
 
-
-def braking_speed(distance, acceleration, latency):
-    """Positive root of v*latency + v*v/(2*a) = distance."""
-    distance = max(0., distance)
-    root = math.hypot(acceleration * latency, math.sqrt(2 * acceleration * distance))
-    denominator = root + acceleration * latency
-    return 2 * acceleration * distance / denominator if denominator else 0.
+from scripts.task.common.joint_bounds import braking_speed
 
 
 def limit_joint_velocity(q, velocity, lower, upper, acceleration, margin=.015, latency=.13, *, queued=None):

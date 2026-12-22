@@ -39,7 +39,7 @@ class GamepadCoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'连接已变化'):
             gate.accept(frame(1,gen=2), now=10.)
 
-    def test_lb_requires_neutral_and_b_latches(self):
+    def test_lb_requires_neutral_after_b_and_faults_still_latch(self):
         state=ControlState(); state.start()
         self.assertFalse(state.update(frame(axes=(0.5,0,0,0),lb=True)))
         state.update(frame(2,t=10.00))
@@ -50,6 +50,12 @@ class GamepadCoreTests(unittest.TestCase):
         state.update(frame(5,lb=False,t=10.20))
         self.assertEqual(state.state,'ARMED')
         state.update(frame(6,b=True,t=10.22))
+        self.assertEqual(state.state,'ARMED')
+        self.assertFalse(state.update(frame(7,lb=True,t=10.24)))
+        state.update(frame(8,t=10.26))
+        state.update(frame(9,t=10.42))
+        self.assertTrue(state.update(frame(10,lb=True,t=10.44)))
+        state.update(frame(11,t=10.46),healthy=False)
         self.assertEqual(state.state,'LOCKED')
         self.assertFalse(state.recover(False))
         self.assertTrue(state.recover(True))

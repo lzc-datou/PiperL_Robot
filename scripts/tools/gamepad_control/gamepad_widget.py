@@ -62,7 +62,7 @@ class GamepadWidget(QtWidgets.QWidget):
             p.setBrush(color if down else palette.color(QtGui.QPalette.AlternateBase))
             p.drawRoundedRect(rect,5,5)
             p.setPen(palette.color(QtGui.QPalette.HighlightedText) if down else ink)
-            state = '按下' if down else '松开' if self.frame else '—'
+            state = ('使能' if key == 'lb' else '按下') if down else '松开' if self.frame else '—'
             p.drawText(rect,QtCore.Qt.AlignCenter,f'{name} {state}')
         p.end()
 
@@ -103,7 +103,7 @@ class MappingCard(InstrumentSurface):
         self.title = QtWidgets.QLabel('手柄映射', objectName='instrumentTitle')
         header.addWidget(self.title)
         header.addStretch()
-        self.permission = QtWidgets.QLabel('按住 LB 允许运动', objectName='onDark')
+        self.permission = QtWidgets.QLabel('按住 LB 使能', objectName='onDark')
         header.addWidget(self.permission)
         layout.addLayout(header)
         self.diagram = LineDrawing(self._svg(True), '手柄按键映射示意')
@@ -145,7 +145,7 @@ class MappingCard(InstrumentSurface):
         self.key.setFixedHeight(self.key.sizeHint().height() + 4)
 
     def set_mode(self, single, axis=None):
-        self.permission.setText(f'{axis} · 按住 LB 允许运动' if axis else '按住 LB 允许运动')
+        self.permission.setText(f'{axis} · 按住 LB 使能' if axis else '按住 LB 使能')
         if self.single == single:
             return
         self.single = single

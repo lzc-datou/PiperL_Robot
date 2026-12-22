@@ -157,6 +157,29 @@ class BoardView:
     def joint_scale(self, corners, actual, realized):
         """Bound the actual Jacobian twist after the joint solver trades axes."""
         tcp = matrix(actual)
+        return self.joint_scale_at(corners, tcp, realized)
+
+    def joint_scale_at(self, corners, tcp, realized):
+        """Project all three instants in one lens call on the unconstrained path."""
+        dt = .5*self.horizon
+        rot = cv2.Rodrigues(realized[3:]*dt)[0]
+        p = tcp[:3, 3]
+        dp = realized[:3]*dt
+        mid, end = (corners, corners) if self.forecast is None else self.forecast
+        # (P-base_p(t)) R(t) maps each row to the initial orientation.
+        # The fixed hand-eye offset is applied after the time-varying swing.
+        stacked = np.concatenate((corners-p, (mid-p-dp) @ rot, (end-p-2.*dp) @ (rot @ rot)))
+        optical = (stacked @ tcp[:3, :3]-self.ec[:3, 3]) @ self.ec[:3, :3]
+        if np.min(optical[:, 2]) > 1e-5:
+            if self.pinhole:
+                uvz = optical @ self.k.T
+                uv = uvz[:, :2]/uvz[:, 2, None]
+            else:
+                uv = cv2.projectPoints(optical, np.zeros(3), np.zeros(3), self.k, self.d)[0].reshape(-1, 2)
+            if self.margin(uv) > self.safe_margin+1e-6:
+                return 1.
+        # The frame can already be close to the edge. Use the original
+        # admissible floor and exact reduced-speed checks in that case.
         pixels, _ = self.project(corners, tcp @ self.ec)
         if pixels is None:
             return 0.

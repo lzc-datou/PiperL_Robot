@@ -20,6 +20,7 @@ CASES = ('combined', 'translate', 'reversal', 'tilt', 'stress', 'micro', 'still'
 def prepare(folder, group, case):
     speed, tcp, joint = FACTORS[group]
     visual = profile(case, 'combined' if case in ('combined', 'stress') else case)
+    visual['joint_filter'] = 'boxcar'  # Reproduce the original A-H velocity filter.
     servo = yaml.safe_load(Path(visual['servo_config']).read_text())
     control = yaml.safe_load((CONFIG/'control_velocity.yaml').read_text())
     shared = yaml.safe_load((CONFIG/'control_common.yaml').read_text())
@@ -27,7 +28,8 @@ def prepare(folder, group, case):
                         ('linear_acceleration_mps2', tcp), ('angular_acceleration_deg_s2', tcp)]:
         visual[key] = shared[key]*factor
     control.update(linear_speed=.30*speed, angular_speed=1.50*speed)
-    servo['joint_acceleration'] *= joint
+    # Reproduce the original A-H matrix independently of current task defaults.
+    servo.update(joint_speed=2.4, joint_acceleration=1.5*joint)
     visual.update(servo_config=str(folder/'servo.yaml'), sim_velocity_config=str(folder/'velocity.yaml'))
     for name, data in [('servo',servo), ('velocity',control), ('visual',visual)]:
         (folder/(name+'.yaml')).write_text(yaml.safe_dump(data))

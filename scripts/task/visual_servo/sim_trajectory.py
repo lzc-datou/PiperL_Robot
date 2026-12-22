@@ -22,9 +22,11 @@ def validate_profile(profile):
         raise ValueError('需要轨迹字典，rotation_order 只能为 XYZ 或 xyz')
     if 'sine' in profile:
         axes = profile['sine']
-        if (set(profile) - {'sine', 'ramp_s', 'rotation_order'} or not isinstance(axes, dict)
+        if (set(profile) - {'sine', 'ramp_s', 'ramp_shape', 'rotation_order'} or not isinstance(axes, dict)
                 or set(axes) - set(AXES)):
             raise ValueError('未知正弦参数或轴名')
+        if profile.get('ramp_shape', 'linear') not in ('linear', 'cosine'):
+            raise ValueError('相位速度过渡仅支持 linear 或 cosine')
         if numbers([profile.get('ramp_s', 0)], (1,))[0] < 0:
             raise ValueError('ramp_s 不能为负')
         for axis, row in axes.items():
@@ -32,7 +34,7 @@ def validate_profile(profile):
                 raise ValueError(f'{axis} 频率不能为负')
     else:
         frames = profile.get('keyframes')
-        if (set(profile) - {'keyframes', 'loop', 'rotation_order'} or type(profile.get('loop')) is not bool
+        if (set(profile) - {'keyframes', 'loop', 'rotation_order', 'blend_s'} or type(profile.get('loop')) is not bool
                 or not isinstance(frames, list) or len(frames) < 2):
             raise ValueError('需要 sine 或至少两行 keyframes 和布尔值 loop')
         times = [numbers(row, (7,))[0] for row in frames]
@@ -40,6 +42,11 @@ def validate_profile(profile):
             raise ValueError('关键帧时间须从 0 开始严格递增')
         if profile['loop'] and frames[0][1:] != frames[-1][1:]:
             raise ValueError('循环轨迹的首尾位姿须相同')
+        if 'blend_s' in profile:
+            blend = numbers([profile['blend_s']], (1,))[0]
+            if (not 0 < blend <= min(np.diff(times)) or frames[0][1:] != frames[1][1:]
+                    or frames[-1][1:] != frames[-2][1:]):
+                raise ValueError('速度过渡需要首尾静止段，时长不能超过最短关键帧间隔')
 
 
 @lru_cache(maxsize=1)
@@ -79,6 +86,19 @@ def scenario_name(cfg):
     return name
 
 
+def combined_rate(speed_mm_s, profile):
+    """Scale a zero-phase sinusoid by its resultant board-centre peak, not TCP speed."""
+    if type(speed_mm_s) not in (float, int) or not 50. <= speed_mm_s <= 150.:
+        raise ValueError('板中心峰值速度要求 50–150 mm/s')
+    axes = profile.get('sine', {})
+    if any(len(axes.get(k, [])) != 2 for k in AXES[:3]):
+        raise ValueError('峰速模式需要三个零初相位的正弦平移轴')
+    peak = np.linalg.norm([2.*np.pi*np.prod(axes[k]) for k in AXES[:3]])
+    if not np.isfinite(peak) or peak <= 0.:
+        raise ValueError('板中心峰速无效')
+    return float(speed_mm_s/peak)
+
+
 def trial_duration(profile, cycles):
     """Cover a complete keyframe path and preserve the historical sine window."""
     end = profile['keyframes'][-1][0] if 'keyframes' in profile else 0.
@@ -89,7 +109,10 @@ def offset_at(t, profile):
     t = max(0., t)
     if 'sine' in profile:
         ramp = profile.get('ramp_s', 0.)
-        elapsed = .5*t*t/ramp if t < ramp else t-.5*ramp
+        if t < ramp and profile.get('ramp_shape') == 'cosine':
+            elapsed = .5*(t-ramp/np.pi*np.sin(np.pi*t/ramp))
+        else:
+            elapsed = .5*t*t/ramp if t < ramp else t-.5*ramp
         pose = np.zeros(6)
         for axis, row in profile['sine'].items():
             amplitude, hz, phase, bias = (row + [0., 0.])[:4]
@@ -99,6 +122,16 @@ def offset_at(t, profile):
         if profile['loop']:
             t %= frames[-1, 0]
         pose = np.array([np.interp(t, frames[:, 0], col) for col in frames.T[1:]])
+        if 'blend_s' in profile:
+            width = profile['blend_s']
+            for i in range(1, len(frames)-1):
+                u = (t-frames[i, 0])/width+.5
+                if 0. < u < 1.:
+                    delta = np.diff(frames[i-1:i+2], axis=0)
+                    v0, v1 = delta[:, 1:]/delta[:, :1]
+                    arc = .5*width*(u-np.sin(np.pi*u)/np.pi)
+                    pose = frames[i, 1:]+width*(u-.5)*v0+arc*(v1-v0)
+                    break
     result = np.eye(4)
     result[:3, 3] = pose[:3] / 1000.
     result[:3, :3] = Rotation.from_euler(profile.get('rotation_order', 'XYZ'), pose[3:], degrees=True).as_matrix()

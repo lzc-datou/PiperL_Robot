@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from diagnostics import diagnose, diagnostic_lines
 from paths import result_directory
 from quality import checked_transform, check_observability, interpolate_transform, stationary_window
 
@@ -75,7 +76,8 @@ def input_hashes(data):
 
 def duplicate_pairs(training, validation):
     return [i + 1 for i, sample in enumerate(validation['samples'])
-            if any(np.allclose(sample['base_T_end'], other['base_T_end'], atol=1e-12, rtol=0)
+            if any((sample.get('id') and sample['id'] == other.get('id')) or
+                   np.allclose(sample['base_T_end'], other['base_T_end'], atol=1e-12, rtol=0)
                    and np.allclose(sample['camera_T_marker'], other['camera_T_marker'], atol=1e-12, rtol=0)
                    for other in training['samples'])]
 
@@ -170,6 +172,7 @@ def evaluate(calibration, validation, reference_data=None):
               'transform': calibration['transform'].tolist(),
               'training': training_spread(calibration, calibration['transform']),
               'validation': spread(poses),
+              'diagnostics': diagnose(validation['samples'], poses, spread),
               'overlapping_validation_sample_numbers': duplicate_pairs(calibration, validation)}
     if reference_data is not None:
         reference = spread(board_poses(reference_data['samples'], calibration['transform']))
@@ -272,6 +275,8 @@ def markdown(report):
                if validation_audit['available'] else
                '验证数据没有完整源历史，无法完整复盘其输入质量。建议另采 5–10 组有原始记录的新姿态，仅用于验证。'), '',
               '计算与输入 SHA256 记录在同名 JSON 文件；原结果、原样本和旧报告未修改。', '']
+    if 'diagnostics' in current:
+        lines += diagnostic_lines(current['diagnostics'])
     return '\n'.join(lines)
 
 
@@ -288,6 +293,8 @@ def main():
     validation = dataset(args.validation)
     reference_data = calibration if args.same_board_pose else None
     current = evaluate(calibration, validation, reference_data)
+    if current['overlapping_validation_sample_numbers']:
+        parser.error(f"验证样本与训练集重复，不能独立验证：{current['overlapping_validation_sample_numbers']}")
     report = {'method': 'Fixed X; validation dispersion around its own mean; no refitting.',
               'validation_directory': str(validation['folder']),
               'validation_samples': len(validation['samples']), 'validation_input_sha256': input_hashes(validation),
@@ -305,6 +312,8 @@ def main():
     if args.baseline:
         baseline = dataset(args.baseline, require_result=True)
         report['baseline'] = evaluate(baseline, validation, reference_data)
+        if report['baseline']['overlapping_validation_sample_numbers']:
+            parser.error('验证样本与旧矩阵训练集重复。')
         report['improvement_percent'] = {key: 100 * (1 - current['validation'][key] / value)
                                          for key, value in report['baseline']['validation'].items()
                                          if key.endswith(('_mm', '_deg')) and isinstance(value, float) and value > 0}

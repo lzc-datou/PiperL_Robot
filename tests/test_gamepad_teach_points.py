@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from scripts.tools.gamepad_control.teach_points import TeachPoint, load_points, update_point
+from scripts.tools.gamepad_control.teach_points import TeachPoint, degree_fields, load_points, update_point
 
 
 class TeachPointsTests(unittest.TestCase):
@@ -28,3 +28,10 @@ class TeachPointsTests(unittest.TestCase):
         for angles in ([0.] * 5, [float('nan')] * 6):
             with self.assertRaises(ValueError):
                 TeachPoint('起点', angles, '2026-12-03')
+
+    def test_degree_paste_format(self):
+        self.assertEqual(degree_fields('[1, 2, 3, 4, 5, 6]'), list('123456'))
+        self.assertEqual(degree_fields('1 2 3\n4 5 6'), list('123456'))
+        for text in ('1 2 3', '1 2 NaN 4 5 6', '1 2 3 4 5 6 7', '1,,2,3,4,5,6'):
+            with self.assertRaises(ValueError):
+                degree_fields(text)

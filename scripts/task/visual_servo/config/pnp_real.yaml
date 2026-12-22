@@ -1,0 +1,11 @@
+# 单码 RGB 实机候选。未通过实机验收，手眼与 TCP 由命令行指定。
+qp_common: true
+joint_solver: unified
+joint_filter: bounded
+pose_source: rgb_pnp
+pnp_solver: ippe_lm
+normal_gain: 4.0
+metric_prediction_gain: 10.0
+mit_feedforward_gain: 1.0
+tracking_response_s: 0.055
+default_speed_scale: 0.10

@@ -2,6 +2,28 @@
 
 供 `multi_point`、`obstacle_avoidance` 等任务导入，不单独运行（多点操作见 [多点任务](../multi_point/README.md#启动)）。
 
+## 五维伺服
+
+[servo/](servo/) 提供不依赖 ROS 节点的控制数学。输入采用基座 `base_link`、米、弧度、单调秒和 xyzw 四元数。两项任务先完成来源相关的检查，随后交给公共层。
+
+| 模块 | 分工 |
+| --- | --- |
+| [target](servo/target.py)、[geometry](servo/geometry.py) | 保存获准目标的来源、版本、有效期、位置、法向与可选导数，检查时序 |
+| [motion](servo/motion.py)、[feedback](servo/feedback.py)、[cartesian_control](servo/cartesian_control.py) | 因果估计、同一时刻的误差反馈、前馈和制动 |
+| [kinematics](servo/kinematics.py)、[velocity](servo/velocity.py)、[qp](servo/qp.py) | FK、雅可比、制动包络和统一五维关节求解 |
+| [joint_qp](servo/joint_qp.py)、[roll_relief](servo/roll_relief.py)、[clearance](servo/clearance.py) | 约束求解、自由滚转与连接件间隙 |
+| [controller](servo/controller.py)、[executor](servo/executor.py) | 理想位置仿真的 200 Hz 闭环与零阶保持。仅用于仿真 |
+| [timing](servo/timing.py) | 理想仿真的单调时钟、整拍计算、控制线程 CPU 时间、唤醒延迟和连续超时 |
+| [joint_velocity](servo/joint_velocity.py) | MoveJ 角度量化、ROS Guard 使用的关节滤波与制动 |
+
+[servo_sim](servo_sim.py) 提供独立 MoveIt 复核。[servo_rviz](servo_rviz.py)、[sim_display](sim_display.py) 和 [servo_messages](servo_messages.py) 处理显示和消息转换。黄模只用于展示。旧任务导入路径重导出公共实现，修改控制数学请改公共模块。完整 ROS 链路保留 MoveIt Servo、Guard 和官方驱动。
+
+鼠标与视觉的五维任务共用自由滚转策略。位置与工具 +Z 的方向决定跟踪误差，QP 对当前工具轴上的角速度施加小权重，限制无效自转。参考姿态仅用于角度记录。关节避限和连接件避让产生的附加速度仍受速率、加速度与可行区间限制。完整姿态单点继续约束三个旋转自由度。
+
+理想仿真逐拍核验 MoveIt FK、自碰撞和工作空间，并记录相对滚转。连接件间隙用 URDF 碰撞体外接半径和 J4～J6 相对转角，计算距最近一次精确 FCL 查询的最大位移。只有保守下界达到 12 mm 才直接通过，否则同步精查。模型不支持该几何界时同样精查。已执行位置触发下一拍所需的距离和梯度预取，刷新时必须等到结果可用。自动验收在控制结束后用精确距离复核所有可能刷新最小值的候选点。见[自由滚转与实时性复测](../../../docs/视觉伺服任务进展与实时控制方案.md#自由滚转验证)。
+
+异频仿真先将 30 Hz 光学观测变换到基座系，再由 [FrameMotion](../visual_servo/frame_motion.py) 拟合运动。`TrackingTarget.stamp` 为预测时刻，`observed_at` 为原始曝光。预测不产生新版本或延长有效期。稀疏观测对应的 200 Hz 理想执行会给量化后的速度变化预留余量，逐拍复查关节、制动与视野。鼠标和原同步观测仍用既有控制参数。详见[异频视觉验证](../../../docs/视觉伺服任务进展与实时控制方案.md#异频视觉验证)。
+
 ## 模块清单
 
 | 文件 | 职责 |

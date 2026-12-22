@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Task entry: explicit mode selection, process ownership, and orderly shutdown."""
 import argparse
+from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
@@ -13,7 +14,22 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 from scripts.piperl.robot_model import PASSIVE_EFFECTORS
 from scripts.task.servo_tracking.core import load_config
+from scripts.task.servo_tracking.cartesian_control import TRACKING_MODES
 from scripts.task.common.process_cleanup import stop_process_group
+from scripts.tools.gamepad_control import panel_link
+
+
+@contextmanager
+def visual_panel_environment(can_lock):
+    env = os.environ.copy()
+    env.pop(panel_link.VISUAL_SESSION, None)
+    if can_lock is not None:
+        env[panel_link.VISUAL_SESSION] = panel_link.advertise(can_lock, visual=True)
+    try:
+        yield env
+    finally:
+        if can_lock is not None:
+            can_lock.truncate(0)
 
 
 def configure_tracking(parser, args, config, visual=None, visit=None):
@@ -25,12 +41,22 @@ def configure_tracking(parser, args, config, visual=None, visit=None):
                 and args.effector_type == 'd405_connector' and visual.get('visual_tcp_file')
                 and visual.get('handeye_dir') and not visual.get('trial_trajectory')):
             parser.error('实机预测仅开放 visual_servo 的 D405 联合跟踪，独立五维任务请使用 --mode sim')
+    movej = visual and visual.get('visual_executor') == 'movej'
+    if movej and (not args.predictive or config.get('fast_mode', True)):
+        parser.error('MoveJ 需要视觉预测和 fast_mode=false')
+    rate = getattr(args, 'movej_rate_hz', None)
+    if rate is not None:
+        if not movej or rate not in (100, 200):
+            parser.error('频率覆盖仅适用于明确选择的 MoveJ 跟踪')
+        config['rate'] = float(rate)
     if relief and not normal:
         parser.error('--nullspace 需要 --task-space position-normal')
     if normal or args.predictive:
         control = config['control']
-        if visit or control['joint_command_mode'] != 'mit_tracking' or control['algorithm'] != 'feedforward_p':
+        if visit or control['joint_command_mode'] not in TRACKING_MODES or control['algorithm'] != 'feedforward_p':
             parser.error('预测跟踪和五维任务需使用 --velocity-servo')
+        if movej:
+            control.update(joint_command_mode='movej_tracking', mit_kp=None, mit_kd=None)
         control.update(hierarchical_ik=True, independent_braking=True,
                        position_normal=normal, nullspace=relief)
         if args.predictive:
@@ -38,21 +64,35 @@ def configure_tracking(parser, args, config, visual=None, visit=None):
     return normal
 
 
+def marker_defaults(args, visual=None, visit=None):
+    """Explicit profiles, visit tasks, hardware and the camera keep their own policy."""
+    if visual is None and visit is None and args.mode == 'sim':
+        if args.task_space is None and args.control_config is None:
+            args.task_space = 'position-normal'
+            args.nullspace = True
+        if args.task_space == 'position-normal' and args.control_config is None:
+            args.velocity_servo = args.predictive = True
+
+
 def main(argv=None, *, visual=None, visit=None):
-    parser = argparse.ArgumentParser(description='RViz 六轴伺服；默认纯仿真，不自动使能实机')
+    parser = argparse.ArgumentParser(description='RViz 五维伺服与完整姿态单点，默认纯仿真，不自动使能实机')
+    parser.add_argument('--movej-rate-hz', type=int, choices=(100, 200), help=argparse.SUPPRESS)
     parser.add_argument('--mode', choices=['sim', 'real'], default='sim')
     parser.add_argument('--config', type=Path, default=Path(__file__).parent/'config/config.yaml')
     parser.add_argument('--effector-type', choices=PASSIVE_EFFECTORS, help='覆盖任务配置中的末端类型')
     parser.add_argument('--control-config', type=Path, help='独立笛卡尔控制参数文件')
     if visual is None and visit is None:
         parser.add_argument('--velocity-servo', action='store_true', help='目标速度前馈、位姿反馈和关节 jerk 限制，实机通过 MIT 发速度')
-        parser.add_argument('--task-space', choices=['pose', 'position-normal'], default='pose')
+        parser.add_argument('--task-space', choices=['pose', 'position-normal'], help='独立仿真连续控制默认 position-normal，单点保留完整姿态')
         parser.add_argument('--nullspace', action='store_true', help='五维任务下主动增加关节余量，D405 分层 MIT 仿真同时避让前臂')
         parser.add_argument('--tcp-file', type=Path, help='工作 TCP 的标定 profile.yaml')
     parser.add_argument('--predictive', action='store_true', help='启用预测前馈、独立制动和分层逆解')
     parser.add_argument('--no-rviz', action='store_true', help='自动化仿真验证使用；实机仍要求面板心跳')
     args = parser.parse_args(argv)
+    if visit and 'observation_q' not in visit[0]:
+        parser.error('访问模式仅接受四板任务配置')
     args.config = args.config.resolve()
+    marker_defaults(args, visual, visit)
     velocity_mode = getattr(args, 'velocity_servo', False)
     if velocity_mode:
         if args.control_config is not None:
@@ -90,12 +130,17 @@ def main(argv=None, *, visual=None, visit=None):
     if args.mode == 'real':
         names.append(f'piper_can_{os.getuid()}_{config["can_port"]}.lock')
     for name in names:
-        lock = (Path('/tmp')/name).open('a')
+        lock = open(Path('/tmp')/name, 'a',
+                    opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600))
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             parser.error('已有伺服任务或该 CAN 的控制任务运行')
         locks.append(lock)
+    if args.mode == 'real':
+        # An interrupted previous owner may have left a stale session marker.
+        panel_link.check_lease(locks[-1])
+        locks[-1].truncate(0)
     rclpy.init()
     node = rclpy.create_node('servo_task_launcher')
     deadline = time.monotonic()+1.5
@@ -148,9 +193,11 @@ def main(argv=None, *, visual=None, visit=None):
         import yaml
         args.control_config = logs/'control.yaml'
         args.control_config.write_text(yaml.safe_dump(config['control']))
-    if tcp_path or d405_sim:
+    if tcp_path or d405_sim or args.movej_rate_hz is not None:
         import yaml
         raw = yaml.safe_load(args.config.read_text())
+        if args.movej_rate_hz is not None:
+            raw['rate'] = config['rate']
         if d405_sim:
             raw['simulation_joint_coordinates'] = 'driver'
             print('D405 仿真使用驱动零位，TCP 偏移 (m, rad)', config['tcp_offset'], flush=True)
@@ -184,8 +231,11 @@ def main(argv=None, *, visual=None, visit=None):
         command.extend([f'visit_config:={logs/"effective_config.yaml"}', f'visit_log_dir:={logs}'])
     if args.control_config is not None:
         command.append(f'control_config:={args.control_config}')
-    with (logs/'stack.log').open('w') as stream:
-        process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True, cwd=ROOT)
+    panel_lock = (locks[-1] if args.mode == 'real' and visual and
+                  visual.get('visual_executor') == 'movej' and args.predictive else None)
+    with (logs/'stack.log').open('w') as stream, visual_panel_environment(panel_lock) as env:
+        process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
+                                   cwd=ROOT, env=env)
         try:
             while process.poll() is None and not exiting:
                 rclpy.spin_once(node, timeout_sec=.1)
@@ -210,7 +260,7 @@ def main(argv=None, *, visual=None, visit=None):
                     rclpy.spin_once(node, timeout_sec=.05)
             if ((normal and args.mode == 'sim' and not args.no_rviz or visual and args.predictive)
                     and process.poll() is None):
-                # Let launch notify RViz once. A simultaneous process-group
+                # Let launch notify child nodes once. A simultaneous process-group
                 # interrupt can otherwise race plugin teardown. Always check
                 # for leftovers with the existing process-group cleanup.
                 process.send_signal(signal.SIGINT)

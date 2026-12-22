@@ -1,0 +1,6 @@
+# D405 短曝光对照，采集和跟踪共用。实际曝光和增益以同帧 metadata 为准。
+enable_sync: false
+depth_module.global_time_enabled: false
+depth_module.enable_auto_exposure: false
+depth_module.exposure: 8000
+depth_module.gain: 64

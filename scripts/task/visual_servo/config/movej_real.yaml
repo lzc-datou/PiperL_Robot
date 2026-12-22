@@ -1,0 +1,21 @@
+# MoveJ 实机候选。没有辨识数据，暂不加入执行响应前瞻。
+qp_common: true
+joint_solver: unified
+joint_filter: bounded
+pose_source: rgb_pnp
+pnp_solver: ippe_lm
+pnp_roi: true
+normal_gain: 4.0
+metric_prediction_gain: 10.0
+mit_feedforward_gain: 1.0
+tracking_response_s: 0.0
+movej_candidate: true
+default_speed_scale: 0.10
+# 仅配置观测预测。执行周期、关节能力、跟随误差及制动参数仍由控制配置提供。
+prediction:
+  method: frame
+  camera_hz: 30
+  horizon_s: 0.10
+  smooth_rgb: true
+  center_speed_mps: 0.30
+  tilt_speed_deg_s: 86.0

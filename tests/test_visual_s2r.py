@@ -24,7 +24,19 @@ def test_simulation_isolation_and_shared_controller():
         with pytest.raises(ValueError):
             validate_control_mode(dict(real, sim_replay={}), mode, True)
     assert real['default_speed_scale'] == .1 and 'sim_replay' not in real
-    assert 'sim_replay' not in ideal and 'depth_trend' not in real
+    assert 'sim_replay' not in ideal and not real.get('square_motion')
+    candidate = settings(CONFIG/'low_latency_real.yaml')
+    validate_control_mode(candidate, 'real', True)
+    assert real['joint_filter'] == 'boxcar'
+    assert candidate['joint_filter'] == sim['joint_filter'] == 'bounded'
+    assert dict(candidate, joint_filter='boxcar') == real
+    assert 'depth_trend' not in real
+    with pytest.raises(ValueError):
+        validate_control_mode(dict(real, depth_trend=True), 'real', True)
+    with pytest.raises(ValueError):
+        validate_control_mode(dict(real, joint_filter='off'), 'real', True)
+    with pytest.raises(ValueError):
+        validate_control_mode(dict(real, square_motion=True), 'real', True)
     assert sim['tracking_response_s'] == real['tracking_response_s']
     for k in ('distance_m', 'angular_speed_deg_s', 'linear_speed_mps', 'workspace_min_m',
               'max_age_s', 'stationary_position_m', 'j4_brake_reserve_deg', 'view_margin_px'):
@@ -37,8 +49,7 @@ def test_profile_paths_and_trajectory(case, tmp_path):
     path.write_text(yaml.safe_dump(profile(case)))
     config = settings(path)
     validate_control_mode(config, 'sim', True)
-    if case != 'ideal':
-        assert Path(config['tcp_file']).name == 'profile.yaml'
+    assert not config.get('tcp_file')
     name = config['sim_scenario']
     start, moved = [demo_offset(t, dynamic=True, scenario=name) for t in (0., 2.)]
     for pose in (start, moved):
@@ -351,3 +362,41 @@ def test_stationary_refinement_preserves_release_anchor_and_standoff():
     raw.center = np.array([.01, 0., 0.])
     assert gate.update(75/30, raw, goal) is goal
     assert gate.anchor is None and not gate.lock_axes
+
+
+@pytest.mark.parametrize('gain', [False, 0, -1, 17, float('nan')])
+def test_reject_bad_prediction_gain(tmp_path, gain):
+    cfg = profile('combined')
+    path = tmp_path/'trial.yaml'
+    path.write_text(yaml.safe_dump(dict(cfg, sim_prediction_gain=gain)))
+    with pytest.raises(ValueError, match='sim_prediction_gain'):
+        settings(path)
+
+
+def test_delay_identification_requires_excitation_and_separates_feedback_age():
+    from scripts.task.visual_servo.response_report import prediction_timing
+    t = np.arange(0., 1., .01)
+    delays = dict(J1=None,
+                  J2=dict(interior_peak=False, similarity=.99, delay_ms=0),
+                  J3=dict(interior_peak=True, similarity=.7, delay_ms=130),
+                  J4=dict(interior_peak=True, similarity=.98, delay_ms=50),
+                  J5=dict(interior_peak=True, similarity=.98, delay_ms=55))
+    assert prediction_timing(delays, t, t+.021)['response_ms'] is None
+    delays['J6'] = dict(interior_peak=True, similarity=.98, delay_ms=65)
+    timing = prediction_timing(delays, t, t+.021)
+    assert timing['response_ms'] == 55 and timing['excited_joints'] == 3
+    np.testing.assert_allclose(timing['feedback_age_ms_p50_p95'], [21, 21])
+
+
+def test_three_mm_gate_includes_unshifted_feedback_and_independent_probe():
+    from tests.visual_acceptance import meets_three_mm
+    row = dict(scenario='sweep', coverage=True, normal_pass=True, solved_ticks=720, solver_p99_ms=1.4,
+               peak_roll_deg=4., solver_brakes=0, invalid_ticks=0, missing_solver_ticks=0,
+               servo_protection_ticks=0, joint_limited_ticks=0, interrupted_ticks=0,
+               position_max_mm=2., position_p95_mm=1., position_rms_mm=.5, turn_overshoot_mm=.1,
+               feedback_position_max_mm=2.5, probe_position_max_mm=3., probe_angle_max_deg=1.,
+               probe_coverage=True, probe_position_rms_mm=.6, probe_position_p95_mm=1.1)
+    assert meets_three_mm(row)
+    for change in (dict(probe_position_max_mm=3.01), dict(feedback_position_max_mm=3.01),
+                   dict(probe_coverage=False), dict(probe_angle_max_deg=2.1)):
+        assert not meets_three_mm(dict(row, **change))

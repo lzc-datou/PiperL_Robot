@@ -257,7 +257,7 @@ def run_preview(cfg, with_depth=False, tracking=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['check', 'camera', 'marker', 'view', 'preview', 'calibrate', 'board',
+    parser.add_argument('command', choices=['static', 'check', 'camera', 'marker', 'view', 'preview', 'calibrate', 'board',
                                           'offline-test', 'integration-test'])
     parser.add_argument('--color-only', action='store_true', help='camera 仅开彩色流，供棋盘跟踪使用')
     parser.add_argument('--camera-options', type=Path, help='传给 D405 驱动的 ROS 参数 YAML（camera）')
@@ -280,6 +280,10 @@ def main():
     name = cfg['camera_name']
     camera_frame = f'{name}_color_optical_frame'
     topic = f"/{cfg['camera_namespace']}/{name}/color"
+    if args.command == 'static':
+        from static_check import run
+        validate_target(cfg, kind)
+        return run(pose_topic, camera_frame, cfg)
     if args.command == 'preview':
         try:
             code = run_preview(cfg, args.with_depth, args.tracking)
@@ -308,6 +312,9 @@ def main():
             directory.mkdir(parents=True)
             args.camera_options = tracking_clock_options(directory)
         options = yaml.safe_load(args.camera_options.read_text()) or {} if args.camera_options else {}
+        auto_exposure = options.get('depth_module.enable_auto_exposure', True)
+        if not isinstance(auto_exposure, bool):
+            parser.exit(2, 'depth_module.enable_auto_exposure 应为布尔值。\n')
         profile = options.get('depth_module.color_profile', cfg['color_profile'])
         serial = cfg['camera_serial']
         if profile == 'auto':
@@ -324,7 +331,7 @@ def main():
                    'enable_infra1:=false',
                    'enable_infra2:=false', 'enable_gyro:=false', 'enable_accel:=false',
                    f'depth_module.color_profile:={profile}',
-                   'depth_module.color_format:=RGB8', 'depth_module.enable_auto_exposure:=true']
+                   'depth_module.color_format:=RGB8', f'depth_module.enable_auto_exposure:={str(auto_exposure).lower()}']
         if not args.color_only:
             command.append(f'depth_module.depth_profile:={options.get("depth_module.depth_profile", profile)}')
         if serial:
@@ -364,7 +371,7 @@ def main():
                     'capture_schema_version': 2,
                     'ros_domain_id': os.environ.get('ROS_DOMAIN_ID'),
                     'tool_sources_sha256': {file: hashlib.sha256((TOOL / file).read_bytes()).hexdigest()
-                                           for file in ('cli.py', 'collector.py', 'chessboard.py', 'quality.py', 'feedback.py',
+                                           for file in ('cli.py', 'collector.py', 'chessboard.py', 'quality.py', 'feedback.py', 'diagnostics.py',
                                                         'config/config.yaml', 'config/aruco_camera_info.patch')},
                     'dependencies': json.loads((TOOL / 'config/dependencies.json').read_text())}
         if args.resume:

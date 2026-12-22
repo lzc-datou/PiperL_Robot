@@ -17,6 +17,7 @@ from launch_ros.actions import Node
 from ament_index_python.packages import get_package_share_directory
 from moveit_configs_utils import MoveItConfigsBuilder
 from servo_tracking.clearance import SELF_THRESHOLD
+from servo_tracking.cartesian_control import TRACKING_MODES
 from servo_tracking.core import JOINTS, SERVO_MAX_EXPECTED_LATENCY_S, load_config, joint_speed_limits
 from scripts.piperl.robot_model import (
     PASSIVE_EFFECTORS, configure_robot_description, driver_effector_type, has_d405_collisions,
@@ -42,6 +43,11 @@ def build(context):
     vision = LaunchConfiguration('visual_config', default='').perform(context)
     visit = LaunchConfiguration('visit_config', default='').perform(context)
     predictive = LaunchConfiguration('visual_predictive', default='false').perform(context) == 'true'
+    movej = LaunchConfiguration('visual_executor', default='mit').perform(context) == 'movej'
+    if config['control']['joint_command_mode'] == 'movej_tracking' and not movej:
+        raise ValueError('MoveJ 执行必须明确选择 visual_executor=movej')
+    if movej and (not vision or not predictive or config['fast_mode']):
+        raise ValueError('MoveJ 跟踪仅支持视觉预测和 fast_mode=false')
     marker_display = (mode == 'sim' and not (vision or visit or gamepad_mode)
                       and config['control']['position_normal']
                       and LaunchConfiguration('rviz').perform(context) == 'true')
@@ -57,6 +63,8 @@ def build(context):
         raise ValueError('四板访问需要独占执行栈')
     if visit:
         visit_settings = yaml.safe_load(Path(visit).read_text(encoding='utf-8'))
+        if 'observation_q' not in visit_settings:
+            raise ValueError('访问模式仅接受四板任务配置')
         if visit_settings['mode'] != mode or visit_settings['tcp_offset'] != config['tcp_offset']:
             raise ValueError('四板访问的执行模式或工作 TCP 与启动配置不一致')
     replay = False
@@ -68,6 +76,11 @@ def build(context):
         if gamepad_mode:
             raise ValueError('视觉跟踪与手柄不能同时占用执行栈')
         visual = settings(vision)
+        predictor = LaunchConfiguration('visual_predictor', default='').perform(context)
+        if predictor and not visual.get('movej_candidate'):
+            raise ValueError('visual_predictor 仅用于 real-movej')
+        from scripts.task.visual_servo.movej_candidate import check_profile
+        check_profile(visual, mode, 'movej' if movej else 'mit', config['rate'])
         validate_control_mode(visual, 'live-sim' if live else mode, predictive)
         trial = LaunchConfiguration('trial_trajectory', default='').perform(context)
         if live and trial:
@@ -87,14 +100,26 @@ def build(context):
         aruco = aruco_settings(visual, sim=mode == 'sim' and not live)
         directory = LaunchConfiguration('handeye_dir', default='').perform(context)
         replay = 'sim_replay' in visual
-        if replay and (mode != 'sim' or live or trial or not directory or
-                       LaunchConfiguration('sim_input').perform(context) != 'image'):
-            raise ValueError('实机特性仿真需要独立 sim、image 和手眼标定')
-        calibration(visual, directory, mode == 'sim' and not live)
+        sim_source = 'pose' if visual.get('pose_source') == 'sim_current' else 'image'
+        if visual.get('pose_source') == 'rgb_pnp' and (trial or
+                (mode == 'sim' and LaunchConfiguration('sim_input').perform(context) != 'image')):
+            raise ValueError('PnP 仅支持彩色图像输入')
+        if replay and (mode != 'sim' or live or trial or
+                       LaunchConfiguration('sim_input').perform(context) != sim_source):
+            raise ValueError(f'实机特性仿真需要独立 sim、{sim_source}')
+        if mode != 'sim' or live:
+            calibration(visual, directory)
+        else:
+            directory = ''
         tcp_file = LaunchConfiguration('visual_tcp_file', default='').perform(context) or visual.get('tcp_file')
+        if mode == 'sim' and not live and not trial:
+            tcp_file = None
         logs = Path(LaunchConfiguration('visual_log_dir').perform(context)).resolve()
         logs.mkdir(parents=True, exist_ok=True)
         control = dict(config['control'])
+        if movej:
+            if not uses_joint_qp(visual) or control['joint_command_mode'] != 'movej_tracking':
+                raise ValueError('MoveJ 跟踪需要统一关节 QP 和对应执行配置')
         if uses_joint_qp(visual):
             # The persisted snapshot and Guard must see the backend's effective gain.
             control['gains']['feedforward_p']['orientation_gain'] = visual.get('normal_gain', visual.get('sim_normal_gain'))
@@ -126,7 +151,10 @@ def build(context):
                              record_control_trial=bool(acceleration_arg or trial or
                                  LaunchConfiguration('visual_record_trial').perform(context) == 'true'),
                              requested_linear_acceleration=float(visual['linear_acceleration_mps2']))
-        if mode == 'sim' and not live and vision_params['sim_image_input'] and visual.get('sim_local_rgbd'):
+        if predictor:
+            vision_params['visual_predictor'] = predictor
+        if (mode == 'sim' and not live and vision_params['sim_image_input'] and visual.get('sim_local_rgbd')
+                and visual.get('pose_source') != 'rgb_pnp'):
             vision_params['sim_image_history'] = True
         if live:
             from servo_tracking.core import vector
@@ -159,11 +187,11 @@ def build(context):
     effector_type = LaunchConfiguration('effector_type', default='').perform(context) or mode_effector
     if predictive:
         control = config['control']
-        if (live or trial or control['joint_command_mode'] != 'mit_tracking'
+        if (live or trial or control['joint_command_mode'] not in TRACKING_MODES
                 or control['algorithm'] != 'feedforward_p' or not control['joint_jerk_limit']
                 or not all(control[key] for key in ('hierarchical_ik', 'independent_braking',
                                                     'acceleration_feedforward', 'adaptive_estimator'))):
-            raise ValueError('视觉预测需要连续观测和完整 MIT 预测配置')
+            raise ValueError('视觉预测需要连续观测和完整连续预测配置')
         if mode == 'real':
             from scripts.task.visual_servo.geometry import validate_real_predictive
             validate_real_predictive(visual, effector_type, tcp_file)
@@ -179,9 +207,8 @@ def build(context):
     visual_tool = (vision and mode == 'sim' and not live and not trial and effector_type == 'd405_connector'
                    and coordinates != 'calibrated')
     if visual_tool:
-        if not tcp_file and not any(config['tcp_offset']):
-            from scripts.piperl.robot_model import d405_front_tcp
-            config['tcp_offset'] = d405_front_tcp()
+        from scripts.piperl.robot_model import d405_front_tcp
+        config['tcp_offset'] = d405_front_tcp()
         config['simulation_joint_coordinates'] = coordinates = 'driver'
         print('D405 视觉仿真使用驱动零位，工作 TCP (m, rad)', config['tcp_offset'], flush=True)
     driver_mount = coordinates == 'driver'
@@ -255,7 +282,7 @@ def build(context):
         return action
     # MoveGroup plans only; the watchdog owns the controller's action executor.
     group_env = {}
-    if vision and predictive and uses_joint_qp(visual):
+    if marker_display or (vision and predictive and uses_joint_qp(visual)):
         # Keep the action client's callback types loaded through rclcpp teardown.
         from ament_index_python.packages import get_package_prefix
         manager = Path(get_package_prefix('moveit_simple_controller_manager'))/'lib/libmoveit_simple_controller_manager.so'
@@ -303,16 +330,21 @@ def build(context):
         # Native JOINT_JOG skips Cartesian condition-number scaling while the
         # shared official output path retains collisions and joint constraints.
         'publish_joint_positions': True, 'publish_joint_velocities': True,
-        # MIT shapes the final dispatched velocity; stacking both filters delays reversals.
+        # Guard shapes the final velocity; stacking both filters delays reversals.
         'use_smoothing': jerk_limit is None, 'smoothing_filter_plugin_name': 'online_signal_smoothing::AccelerationLimitedPlugin',
         'apply_twist_commands_about_ee_frame': True,
     }
     if jerk_limit is not None:
         # MultiArray mode seeds each Servo update from the monitored robot state.
         servo.update(command_out_type='std_msgs/Float64MultiArray',
-                     command_out_topic=ns+'/servo/mit_velocity', publish_joint_positions=False)
+                     command_out_topic=ns+('/servo/movej_velocity' if movej else '/servo/mit_velocity'),
+                     publish_joint_positions=False)
     servo_process = node('moveit_servo', 'servo_node', 'servo_node', model_parameters + [
         {'moveit_servo': servo, 'update_period': 1./config['rate'], 'planning_group_name': 'arm'}])
+    mit_only = bool(not movej and mode == 'real' and vision and visual.get('pose_source') == 'rgb_pnp')
+    if mit_only and (jerk_limit is None or not predictive or not uses_joint_qp(visual)
+                     or config['control']['joint_command_mode'] != 'mit_tracking'):
+        raise ValueError('实机 PnP 必须使用独占 MIT 跟踪')
     if gamepad_mode:
         guard_params = {'config_file': config_file, 'control_config_file': control_file, 'mode': mode,
                         'gamepad_mode': True, 'gamepad_input_timeout_s': gp['input_timeout_s'],
@@ -338,8 +370,10 @@ def build(context):
                 and config['control']['hierarchical_ik'] and config['control']['joint_command_mode'] == 'mit_tracking'):
             common.update(moveit.robot_description_semantic)
         preview = bool(visit and visit_settings['preview'])
+        filter_kind = visual.get('joint_filter', 'boxcar') if vision and uses_joint_qp(visual) else 'boxcar'
         node('piper_servo_tracking', 'servo_guard', 'servo_guard',
              [moveit.robot_description, dict(common, visual_mode=bool(vision or visit),
+                                           visual_joint_filter=filter_kind, mit_only=mit_only,
                                            visit_mode=bool(visit) and not preview, visit_preview=preview)])
         if visit:
             node(None, sys.executable, 'servo_backend', [moveit.robot_description, common, {
@@ -361,6 +395,7 @@ def build(context):
             if not trial and not local_rgbd and aruco[0] and (mode == 'real' or live or source == 'image'):
                 node(None, sys.executable, 'visual_aruco', [{
                     'visual_config': vision, 'simulated_camera': mode == 'sim' and not live,
+                    **({'pnp_log_dir': str(logs)} if mode == 'real' and visual.get('pose_source') == 'rgb_pnp' else {}),
                 }], arguments=['-m', 'scripts.task.visual_servo.aruco_detector'])
         else:
             node('piper_servo_tracking', 'servo_backend', 'servo_backend',
@@ -372,7 +407,7 @@ def build(context):
             'auto_enable': False, 'control_enabled': False, 'fast_mode': bool(config['fast_mode']),
             'pub_rate': 200, 'tcp_offset': list(map(float, tcp)), 'speed_percent': 0,
         }]
-        if jerk_limit is None:
+        if jerk_limit is None or movej:
             node('agx_arm_ctrl', 'agx_arm_ctrl_single', 'agx_arm_ctrl_single_node', driver_params)
         else:
             gains = config['control']
@@ -380,7 +415,7 @@ def build(context):
                 raise ValueError('实机 MIT 需要在控制配置填写六轴 mit_kp 和 mit_kd')
             from servo_tracking.core import RobotModel
             model = RobotModel(moveit.robot_description['robot_description'])
-            driver_params[0].update(visual_zero_start=bool(vision and not visit), mit_kp=gains['mit_kp'], mit_kd=gains['mit_kd'],
+            driver_params[0].update(mit_only=mit_only, visual_zero_start=bool(vision and not visit), mit_kp=gains['mit_kp'], mit_kd=gains['mit_kd'],
                                     mit_lower=model.lower.tolist(), mit_upper=model.upper.tolist(),
                                     mit_acceleration=float(config['joint_acceleration']), mit_jerk=float(jerk_limit),
                                     mit_following_error_rad=gains['mit_following_error_rad'])
@@ -396,6 +431,7 @@ def build(context):
             display = yaml.safe_load(rviz_path.read_text())
             displays = display['Visualization Manager']['Displays'][0]['Displays']
             if marker_display:
+                display['Panels'][0]['Name'] = '五维伺服与单点'
                 logs = Path(LaunchConfiguration('servo_log_dir').perform(context))
                 logs.mkdir(parents=True, exist_ok=True)
             else:
@@ -410,7 +446,7 @@ def build(context):
                 logs = Path(LaunchConfiguration('visit_log_dir').perform(context))
                 display['Panels'][0]['Name'] = '四板模拟采摘'
             if vision and not visit and not trial and local_rgbd:
-                from scripts.task.visual_servo.sim_display import software_renderer
+                from scripts.task.common.sim_display import software_renderer, tracking_camera
                 if software_renderer():
                     rviz_env.update(LIBGL_ALWAYS_SOFTWARE='1',
                                     LP_NUM_THREADS=os.environ.get('LP_NUM_THREADS', '3'),
@@ -420,13 +456,11 @@ def build(context):
                 if not os.access(settings_dir if settings_dir.exists() else Path.home(), os.W_OK):
                     (logs/'rviz_home'/'.rviz2').mkdir(parents=True, exist_ok=True)
                     rviz_env['HOME'] = str(logs/'rviz_home')
-                display['Visualization Manager']['Views']['Current'].update(
-                    {'Distance': 1.1, 'Focal Point': {'X': .235, 'Y': 0., 'Z': .27}, 'Pitch': .22, 'Yaw': 1.32})
+                tracking_camera(display)
             if marker_display or (vision and not visit and not trial and local_rgbd):
                 # One render update for both robots. TF and approved IK advance on different clocks.
-                displays[:] = [item for item in displays if not item['Class'].endswith(('/RobotModel', '/TargetGhostDisplay'))]
-                displays.append({'Class': 'piper_servo_tracking/SimTrackingDisplay',
-                                 'Name': '仿真目标与同刻反馈', 'Enabled': True, 'Value': True})
+                from scripts.task.common.sim_display import paired_robots
+                paired_robots(display)
             else:
                 marker_topic = 'visit' if visit else 'vision'
                 displays.append({'Class': 'rviz_default_plugins/MarkerArray', 'Name': '工具轴与板面法向',
@@ -447,17 +481,16 @@ def build(context):
     if config['control_legacy_overrides']:
         control_log += f'; legacy flat overrides applied, effective snapshot: {control_file}'
     if replay:
-        # Replay adds a joint-state relay. Avoid starting the MoveIt state
-        # monitor before the mock joint source is active. Preserve its exit handler.
+        # Replay requires the mock joint source before MoveIt's state monitor starts.
         nodes.remove(servo_process)
 
-        def start_replay_servo(event, context):
+        def start_mock_servo(event, context):
             if event.returncode != 0:
                 return [EmitEvent(event=Shutdown(reason='Mock joint state broadcaster failed'))]
             return [servo_process]
 
         handlers.append(RegisterEventHandler(OnProcessExit(
-            target_action=spawners[0], on_exit=start_replay_servo)))
+            target_action=spawners[0], on_exit=start_mock_servo)))
     actions = [LogInfo(msg=control_log)]+handlers+nodes+spawners
     timing_file = LaunchConfiguration('gamepad_can_timing_file', default='').perform(context)
     if gamepad_mode and mode == 'real' and timing_file:
@@ -483,6 +516,8 @@ def generate_launch_description():
         DeclareLaunchArgument('config', default_value=str(share/'config/config.yaml')),
         DeclareLaunchArgument('effector_type', default_value='', choices=['', *PASSIVE_EFFECTORS]),
         DeclareLaunchArgument('control_config', default_value=''),
+        DeclareLaunchArgument('visual_executor', default_value='mit', choices=['mit', 'movej']),
+        DeclareLaunchArgument('visual_predictor', default_value='', choices=['', 'frame', 'metric']),
         DeclareLaunchArgument('visual_predictive', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('visual_record_trial', default_value='false'),
         DeclareLaunchArgument('trial_trajectory', default_value=''),

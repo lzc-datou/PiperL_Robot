@@ -23,7 +23,7 @@
 
 ## 手柄回零
 
-停稳且输入中立时持续按住 `Y + LB` 满 1 秒进入规划回零，全过程经历 `HOME_ARMING` → `HOME_PLANNING`（MoveIt 碰撞检查）→ `HOMING`（固定 10% 速度），松开任一键或偏转输入立即取消，按 `B` 或心跳/反馈异常立即锁定。
+停稳且输入中立时持续按住 `Y + LB` 满 1 秒进入规划回零，全过程经历 `HOME_ARMING` → `HOME_PLANNING`（MoveIt 碰撞检查）→ `HOMING`（固定 10% 速度），松开任一键或偏转输入立即取消，按 `B` 停止并清空旧指令。心跳或反馈异常仍会锁定。
 
 - 映射：`GamepadInput.home` 对应实体 `Y`（USB 默认 `LB/B/Y = BTN_TL / BTN_EAST / BTN_WEST`；蓝牙 `045e:02e0` 为 `BTN_WEST / BTN_EAST / BTN_NORTH`），换连接方式后须先在 `--mode input` 核对。
 - 复用 `/piper_servo/guard/plan_joint_target`（`purpose=home`），附带 `guard_epoch` 防止停止后迟到请求被执行。
@@ -77,15 +77,16 @@
 
 | 现象 | 处理 |
 | --- | --- |
-| 等待中立 / 等待 LB | 松开 `LB/B/Y`、摇杆回中，停稳后重按 `LB` |
+| 等待中立 / 等待 LB | 松开 `LB/B/Y`、摇杆回中，停稳后重新按住 `LB` 使能 |
 | 方向受限 | 保持 `LB` 向反方向推，或切单轴把受限关节退回安全区 |
-| 机械臂模式未就绪（`teach_status`） | 仅允许 `ctrl_mode=0\|1`、`arm_status=0`、`teach_status=0\|2\|6`（退出拖动示教后固件常驻 `2` 已放行）；各枚举值见 [实机操作](REAL_MACHINE.md#拖动示教切换与-teach_status-状态说明) |
-| B / 断线 / 异常锁定 | 排除原因并确认停稳后，点 **恢复控制** |
+| 机械臂模式未就绪（`teach_status`） | 仅允许 `ctrl_mode=0\|1`、`arm_status=0`、`teach_status=0\|2\|6`（退出拖动示教若仍为 2/2，先保持当前位置并验证切回 CAN）；各枚举值见 [实机操作](REAL_MACHINE.md#拖动示教切换与-teach_status-状态说明) |
+| B 停止 | 确认停稳、松键回中后重新按住 LB 使能 |
+| 断线 / 异常锁定 | 排除原因并确认停稳后，点 **恢复控制** |
 | 轻微抖动 | 用 [监控工具 gamepad_trace.py](../monitoring/README.md) 同域只读采样定位 |
 
 ## 文件与输出
 
-- **主要模块**：`run.py` / `stack_supervisor.py`（启动与进程组清理）、`app.py` / `ros_bridge.py`（界面与桥接）、`input_adapter.py` / `ros_input.py`（evdev 读取）、`core.py` / `settings.py` / `motion.py` / `jog_constraints.py`（速度映射与边界限速）、`workframes.py`（工件坐标系）、[gamepad_backend.py](../../task/servo_tracking/gamepad_backend.py)（三模式后端）。
+- **主要模块**：`run.py` / `stack_supervisor.py`（启动与进程组清理）、[panel_link.py](panel_link.py)（面板本机通信与心跳）、`app.py` / `ros_bridge.py`（界面与桥接）、`input_adapter.py` / `ros_input.py`（evdev 读取）、`core.py` / `settings.py` / `motion.py` / `jog_constraints.py`（速度映射与边界限速）、`workframes.py`（工件坐标系）、[gamepad_backend.py](../../task/servo_tracking/gamepad_backend.py)（三模式后端）。
 - **ROS 服务**：切换模式/选轴走 `/piper_servo/gamepad/select_control`（[SelectGamepadControl.srv](../../task/servo_tracking/srv/SelectGamepadControl.srv)）；示教点回位走 `/piper_servo/gamepad/teach_return`。
 - **运行日志**：保存在 `outputs/gamepad_control/<时间>_<环境>_d<Domain>_<PID>/`（含 `stack.log`、`cleanup.json`、`joint_feedback_can.log`）。停机、首次受限或故障时保存事件前 2 s、后 1 s 的 `jog_event_*.json`：
 

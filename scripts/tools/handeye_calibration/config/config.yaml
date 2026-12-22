@@ -1,5 +1,5 @@
 # 眼在手上：相机随末端运动，标定板固定在桌面。
-target: aruco  # chessboard 或 aruco
+target: chessboard  # chessboard 或 aruco
 chessboard:
   columns: 8  # 一行内角点数（不是格子数）
   rows: 11    # 一列内角点数

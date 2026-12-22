@@ -25,20 +25,35 @@ class PanelUITests(unittest.TestCase):
 
     def test_five_buttons_auto_connection_and_direct_actions(self):
         with patch('socket.socket',side_effect=AssertionError('real socket forbidden')):
-            backend=Backend('can0',demo=True)
+            backend=Backend('can0', demo=True, home_speed=5)
             panel=Panel(backend)
             panel.show()
             try:
                 self.assertFalse(panel.art.image.isNull())
                 self.assertTrue(panel.art.image.hasAlphaChannel())
                 self.assertEqual(len(panel.findChildren(QtWidgets.QPushButton)),5)
+                self.assertEqual(panel.home.text(), '回零')
+                self.assertIn('5%', panel.home.toolTip())
+                with patch.object(backend, 'snapshot', return_value=dict(backend.snapshot(), connected=True, coordinated=True)):
+                    panel.refresh()
+                    self.assertEqual(panel.home.text(), '协同回零')
+                    self.assertFalse(panel.reset.isEnabled())
+                    self.assertTrue(panel.stop.isEnabled())
                 self.assertFalse(panel.findChildren(QtWidgets.QTableWidget))
                 self.assertFalse(panel.findChildren(QtWidgets.QTabWidget))
                 self.until(lambda: panel.reset.isEnabled())
                 # Reset is a direct command, including before the first stop.
-                for button,frame in ((panel.reset,'重置指令已发送'),(panel.enable,'模拟确认'),(panel.stop,'150#01'),(panel.home,'MoveJ 回零模拟完成')):
+                for button, name, frames in (
+                    (panel.reset, '重置', ['150#0200000000000000']),
+                    (panel.enable, '使能', ['471#0702000000000000']),
+                    (panel.stop, '阻尼急停', ['150#0100000000000000']),
+                    (panel.home, '回零', ['151#0101050000000000', '155#0000000000000000',
+                                          '156#0000000000000000', '157#0000000000000000']),
+                ):
                     QtTest.QTest.mouseClick(button,QtCore.Qt.LeftButton)
-                    self.until(lambda: frame in panel.status.text())
+                    self.until(lambda: panel.status.text() == f'{name}指令模拟发送')
+                    self.assertTrue(panel.frames.isVisible())
+                    self.assertEqual(panel.frames.text().splitlines(), frames)
                     self.until(lambda: not backend.busy)
                     panel.refresh()
                     self.assertEqual(len(panel.findChildren(QtWidgets.QPushButton)),5)
@@ -53,6 +68,46 @@ class PanelUITests(unittest.TestCase):
                     rect = QtCore.QRect(button.mapTo(panel, QtCore.QPoint()), button.size())
                     self.assertTrue(panel.rect().contains(rect), (button.text(), rect))
                 self.assertFalse(panel.body_scroll.isAncestorOf(panel.stop))
+                for width, height in ((900, 720), (720, 640), (752, 552), (520, 480)):
+                    with self.subTest(size=(width, height)):
+                        panel.resize(width, height)
+                        self.app.processEvents()
+                        self.assertFalse(panel.body_scroll.verticalScrollBar().isVisible())
+                        self.assertGreaterEqual(panel.status.font().pixelSize(), 28)
+                        self.assertGreaterEqual(panel.frames.font().pixelSize(), 21)
+                        self.assertGreaterEqual(panel.frames.width(), panel.frames.sizeHint().width())
+                        self.assertGreaterEqual(panel.frames.height(), panel.frames.sizeHint().height())
+                backend.note('发送失败，CAN 端口已被占用')
+                panel.refresh()
+                self.assertTrue(panel.status.property('error'))
+                self.assertFalse(panel.frames.isVisible())
+                self.assertEqual(panel.frames.text(), '')
+            finally:
+                panel.close()
+                self.app.processEvents()
+
+    def test_enable_after_stop_shows_reminder_in_place_of_can_frames(self):
+        with patch('socket.socket', side_effect=AssertionError('real socket forbidden')):
+            backend = Backend('can0', demo=True)
+            panel = Panel(backend)
+            panel.show()
+            try:
+                self.until(panel.enable.isEnabled)
+                QtTest.QTest.mouseClick(panel.stop, QtCore.Qt.LeftButton)
+                self.until(lambda: '150#01' in panel.frames.text())
+                QtTest.QTest.mouseClick(panel.enable, QtCore.Qt.LeftButton)
+                self.until(lambda: '先重置，再使能' in panel.status.text())
+                self.assertIn('放稳', panel.status.text())
+                self.assertTrue(panel.status.property('error'))
+                self.assertFalse(panel.frames.isVisible())
+                self.assertEqual(panel.frames.text(), '')
+                self.assertTrue(panel.stop.isEnabled())
+                self.assertTrue(panel.reset.isEnabled())
+                QtTest.QTest.mouseClick(panel.reset, QtCore.Qt.LeftButton)
+                self.until(lambda: '150#02' in panel.frames.text() and panel.enable.isEnabled())
+                self.assertFalse(panel.status.property('error'))
+                QtTest.QTest.mouseClick(panel.enable, QtCore.Qt.LeftButton)
+                self.until(lambda: '471#07' in panel.frames.text())
             finally:
                 panel.close()
                 self.app.processEvents()
@@ -66,6 +121,7 @@ class PanelUITests(unittest.TestCase):
             panel.show()
             try:
                 self.until(lambda: panel.ports.count() == 3)
+                self.assertIn('10%', panel.home.toolTip())
                 self.assertFalse(panel.connect_button.isEnabled())
                 self.assertFalse(panel.home.isEnabled())
                 index = panel.ports.findData('can1')

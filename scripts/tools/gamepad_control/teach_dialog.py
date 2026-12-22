@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from PyQt5 import QtCore, QtGui, QtWidgets as W
 from .window_scale import NameDialog, confirm_point
+from .point_editor import PointEditor
 from .teach_points import load_points, update_point
 
 
@@ -52,6 +53,13 @@ class TeachDialog(W.QDialog):
         heading.addStretch()
         self.count = W.QLabel()
         heading.addWidget(self.count)
+        self.new_button = W.QPushButton('新建示教点')
+        self.modify_button = W.QPushButton('修改示教点')
+        for button in (self.new_button, self.modify_button):
+            button.setAutoDefault(False)
+            heading.addWidget(button)
+        self.new_button.clicked.connect(lambda: self.open_editor())
+        self.modify_button.clicked.connect(lambda: self.open_editor(modify=True))
         layout.addLayout(heading)
         self.table = W.QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels(['点位名称', *[f'J{i} (°)' for i in range(1, 7)], '记录时间'])
@@ -90,6 +98,7 @@ class TeachDialog(W.QDialog):
             self.buttons.append(button)
         self.notice = W.QLabel()
         layout.addWidget(self.notice)
+        self.table.cellDoubleClicked.connect(lambda *_: self.open_editor(modify=True))
         self.table.itemSelectionChanged.connect(self.refresh)
         self.body_px = None
         self._scale_text()
@@ -145,6 +154,22 @@ class TeachDialog(W.QDialog):
         except (ValueError, OSError) as exc:
             self.notice.setText(str(exc))
         self.reload()
+
+    def open_editor(self, modify=False):
+        row = self.table.currentRow()
+        if self.owner or (modify and row not in range(len(self.rows))):
+            return
+        editor = PointEditor(self, self.rows[row] if modify else None)
+        try:
+            if editor.exec_() == W.QDialog.Accepted:
+                self.reload()
+                for index, point in enumerate(self.rows):
+                    if point == editor.saved:
+                        self.table.selectRow(index)
+                        self.notice.setText(f'已保存示教点 {point.name}，未发起回位')
+                        break
+        finally:
+            editor.deleteLater()
 
     def rename(self):
         point = self.rows[self.table.currentRow()]
@@ -206,6 +231,8 @@ class TeachDialog(W.QDialog):
                 self.cancel()
                 self.notice.setText('未收到当前回位状态，已撤销许可')
         selected = self.table.currentRow() in range(len(self.rows))
+        self.new_button.setEnabled(not self.owner)
+        self.modify_button.setEnabled(selected and not self.owner)
         for b in self.buttons[:2]:
             b.setEnabled(selected and not self.owner)
         self.buttons[2].setEnabled(selected and not self.owner and self.window.teach_ready())

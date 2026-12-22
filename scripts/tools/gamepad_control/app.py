@@ -39,7 +39,7 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
         self.mode, self.input_adapter, self.bridge = mode, input_adapter, bridge
         self.search_text = {'bluetooth': '正在查找蓝牙手柄', 'usb': '正在查找 USB 手柄'}.get(device_selector, '正在查找手柄')
         self.config=load_tool_config() if config is None else config
-        self.state='WAITING'; self.last_frame=None; self.close_requested_at=None; self.allow_close=False
+        self.state='ARMED' if mode=='demo' else 'WAITING'; self.last_frame=None; self.close_requested_at=None; self.allow_close=False
         self.close_stop_requested=False
         self.close_stop_generation_required=None
         self.real_fallback_sent=False
@@ -368,15 +368,13 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
         layout.addLayout(speed_row, 4)
         actions = QtWidgets.QHBoxLayout()
         actions.addWidget(self.status_area, 1)
-        self.start = action_button('开始控制', 'primary')
-        self.end = QtWidgets.QPushButton('结束控制')
         self.recover = action_button('恢复控制', 'primary')
-        for button, callback in ((self.start, self._start), (self.end, self._end),
-                                 (self.recover, self._recover)):
-            button.setFixedWidth(124)
-            button.setMinimumHeight(44)
-            button.clicked.connect(callback)
-            actions.addWidget(button)
+        self.recover.setMinimumHeight(44)
+        policy = self.recover.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.recover.setSizePolicy(policy)
+        self.recover.clicked.connect(self._recover)
+        actions.addWidget(self.recover)
         layout.addLayout(actions, 5)
         self.speed.valueChanged.connect(self._speed_changed)
         return strip
@@ -387,8 +385,7 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
         row, column = QtWidgets.QBoxLayout.LeftToRight, QtWidgets.QBoxLayout.TopToBottom
         for button in self.mode_buttons.values():
             button.setFixedWidth(max(112 if width < 690 else 132, button.sizeHint().width()))
-        for button in (self.start, self.end, self.recover):
-            button.setFixedWidth(max(124, button.sizeHint().width()))
+        self.recover.setFixedWidth(max(124, self.recover.sizeHint().width()))
         self.mapping.key.setFixedHeight(self.mapping.key.sizeHint().height() + 4)
         self.diag.verticalHeader().setDefaultSectionSize(max(32, self.diag.fontMetrics().height() + 6))
         self.diag.setColumnWidth(0, max(144, max(self.diag.fontMetrics().horizontalAdvance(name) for name in self.diag.cells) + 12))
@@ -412,7 +409,7 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
             self.status_area.set_message(text, hint, tone)
 
     def report_stack_exit(self, returncode, log):
-        self.stack_failure = f'退出码 {returncode}。请结束控制并检查日志：{log}'
+        self.stack_failure = f'退出码 {returncode}。请关闭窗口并检查日志：{log}'
         self._set_status('后端已退出')
 
     def _refresh_diagnostics(self, frame):
@@ -497,10 +494,11 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
         self.jog_slider.setVisible(not homing)
         if homing:
             returning = status.get('calibration_return', {}).get('state') in ('waiting', 'moving')
-            self.speed_caption.setText('回位速度' if returning else '回零速度')
+            point = returning and status['calibration_return'].get('purpose') != 'panel_home'
+            self.speed_caption.setText('回位速度' if point else '回零速度')
             scale = status.get('calibration_return', {}).get('speed_scale', .1) if returning else .1
             self.speed_label.setText(f'{scale:.0%}')
-            self.speed_label.setToolTip('本次回位的规划速度比例。' if returning else '回零使用独立的规划速度比例。')
+            self.speed_label.setToolTip('本次回位的规划速度比例。' if point else '回零使用独立的规划速度比例。')
             return
         limits=status.get('speed_limits',{})
         linear=limits.get('linear_m_s',self.config['linear_speed_max'])*1000*value/100
@@ -844,25 +842,18 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
             self.reply_error=(self.bridge.status.get('state','WAITING'), message)
             self._set_status(self.status.text(), self.status.property('tone'), message)
 
-    def _start(self):
-        if self.bridge: self._request('start')
-        else: self.state='ARMED'; self._set_status('按住 LB 操作')
-        self._refresh_controls()
-    def _end(self):
-        if self.bridge: self._request('end')
-        else: self.state='WAITING'; self._set_status('会话已结束')
-        self._refresh_controls()
     def _recover(self):
         if self.bridge: self._request('recover')
-        else: self.state='ARMED'; self._set_status('按住 LB 操作')
+        else: self.state='ARMED'; self._set_status('按住 LB 使能')
         self._refresh_controls()
     def _stop(self):
         if self.bridge: self._request('stop')
-        else: self.state='LOCKED'; self._set_status('已锁定', 'danger', '可点击“恢复控制”。')
+        else: self.state='ARMED'; self._set_status('已停止', hint='松键回中后，按住 LB 使能。')
         self._refresh_controls()
     def _refresh_controls(self):
         if self.mode == 'input':
-            for button in (self.start, self.end, self.recover, self.stop):
+            self.recover.hide()
+            for button in (self.recover, self.stop):
                 button.setEnabled(False)
             self.speed.setEnabled(False)
             return
@@ -871,13 +862,7 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
         return_pending = status.get('calibration_return', {}).get('state') in ('waiting', 'moving')
         ready = (status_ready(self.bridge) and not self.selection_request_pending and
                  (not self.bridge or self._fresh_feedback(status.get('feedback'))))
-        self.start.setVisible(state=='WAITING')
         self.recover.setVisible(state in ('LOCKED','STOP_UNKNOWN'))
-        self.end.setVisible(state not in ('WAITING','LOCKED','STOP_UNKNOWN'))
-        self.start.setEnabled(ready and state=='WAITING' and not return_pending and
-                              (not self.bridge or (status.get('servo_switched') is True and self._input_connected())))
-        self.end.setText('结束控制')
-        self.end.setEnabled(state in ('ARMED','ACTIVE','PREPARING','STOPPING','STOP_UNKNOWN')+HOME_STATES)
         stopped = (self.mode == 'demo' and self.bridge is None) or bool(status.get('stop_confirmed'))
         self.recover.setEnabled(ready and state in ('LOCKED','STOP_UNKNOWN') and stopped and self._input_released(neutral=True)
                                 and (not self.bridge or status.get('servo_switched') is True))
@@ -902,7 +887,7 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
                 ready and state in ('WAITING', 'ARMED'))
         self.stop.setEnabled(state!='WAITING' or bool(self.bridge))
         if self.close_requested_at is not None:
-            for widget in (self.start,self.end,self.recover,self.speed): widget.setEnabled(False)
+            for widget in (self.recover,self.speed): widget.setEnabled(False)
             for button in selection_buttons: button.setEnabled(False)
             self.tcp_picker.setEnabled(False)
             self.axes_picker.setEnabled(False)
@@ -953,9 +938,10 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
         state=status.get('state','WAITING')
         return_info = status.get('calibration_return', {})
         returning = return_info.get('state') in ('waiting', 'moving')
-        action = ('示教点回位' if return_info.get('purpose') == 'teach_return' else '标定回位') if returning else '回零'
-        titles={'WAITING':'等待开始','ARMED':'按住 LB 操作','PREPARING':'正在准备',
-                'ACTIVE':'控制中','STOPPING':'正在停止','LOCKED':'已锁定','STOP_UNKNOWN':'停稳未知',
+        action = {'teach_return':'示教点回位', 'panel_home':'面板回零'}.get(
+            return_info.get('purpose'), '标定回位') if returning else '回零'
+        titles={'TAKEOVER':'正在接管 CAN','ENABLING':'机械臂使能中','WAITING':'等待就绪','ARMED':'按住 LB 使能','PREPARING':'正在准备',
+                'ACTIVE':'手柄已使能','STOPPING':'正在停止','LOCKED':'已锁定','STOP_UNKNOWN':'停稳未知',
                 'HOME_ARMING':f'正在确认{action}','HOME_PLANNING':f'正在规划{action}','HOMING':f'{action}中'}
         tone='active' if state in ('ACTIVE','HOMING') else 'danger' if state in ('LOCKED','STOP_UNKNOWN') else 'normal'
         title=titles.get(state,'等待状态'); hint=''
@@ -973,15 +959,15 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
             if not status.get('neutral_seen'):
                 title, hint = '等待回中', status.get('permit_hint') or '松键并让摇杆和方向键回中。'
                 if status.get('input_lb'):
-                    title, hint = '等待松开 LB', '松开 LB 后可重新点动。'
+                    title, hint = '等待松开 LB', '松开按键并回中后，重新按住 LB 使能。'
             last_stop = status.get('last_stop_reason', '')
             if last_stop.startswith('实测 TCP 位置锁定偏差'):
                 hint = '上次暂停 · ' + last_stop + ('。' + hint if hint else '')
             if status.get('reason','').startswith(('回零', '已回零', '保持 Y', '请先松开 LB/Y')):
                 hint=status['reason']
             if status.get('prepare_rejection'):
-                title, tone = '上次点动未获许可', 'warning'
-                hint = status['prepare_rejection'] + '。排除原因后，松键回中再按 LB。'
+                title, tone = '上次使能未完成', 'warning'
+                hint = status['prepare_rejection'] + '。排除原因后，松键回中再按住 LB 使能。'
         elif state=='ACTIVE' and step_hint:
             title, hint = step['status'], step_hint
         elif state=='ACTIVE' and (status.get('joint_bound_limited') or status.get('joint_limit_direction')):
@@ -1007,6 +993,8 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
             title=f'{action}确认 {progress:.0%}'
         elif state in ('LOCKED','STOP_UNKNOWN','STOPPING'):
             hint=status.get('reason','')
+        if state in ('TAKEOVER', 'ENABLING'):
+            hint = status.get('reason', '')
         if returning and state in ('WAITING', 'ARMED'):
             title, hint = f'等待{action}', return_info['message']
         speed = (status.get('measured_tcp_speed') or {}).get('angular_rad_s')
@@ -1027,6 +1015,8 @@ class GamepadWindow(WindowScale, QtWidgets.QWidget):
                 hint = '等待后台确认可切换模式。'
         if state in HOME_STATES:
             hint=(f"回位窗口可取消，B 停止 · 速度 {return_info.get('speed_scale', .1):.0%}" if returning else '保持 Y + LB · 松开取消 · 回零 10%')
+        if state in HOME_STATES and action == '面板回零':
+            hint = f"面板回零 · 速度 {return_info.get('speed_scale', .1):.0%} · B 停止"
         if self.reply_error is not None:
             if self.reply_error[0]==state: hint=self.reply_error[1]
             else: self.reply_error=None

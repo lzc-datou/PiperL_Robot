@@ -1,14 +1,202 @@
 # 棋盘格与 ArUco 视觉伺服
 
-点击“开启跟踪”后从当前实测关节姿态开始，清除上一次的视觉目标，等待新的观测通过校验。画面中没有可用目标时，机械臂留在原位等待。停止后再次开始也按此流程。
+点击“开启跟踪”后清除上一次的视觉目标，等待新的观测通过校验。首次接管从实测关节姿态开始。没有可用目标时不发起新的跟踪运动。
 
-## 3 mm 仿真验收与性能参数
+**MIT 实机出现反复下坠，暂停运动验收。** 默认 `real-pnp` 只接管已处于 CAN MIT 的机械臂，禁止从 MoveJ 自动切入。正常停止时用 MIT 制动并持续发送固定的位置参考和零速度。同一驱动会话内再次跟踪，沿用驱动锁存的参考，避免把保持期间的下沉累加到目标中。首次接管前、故障及进程退出后不能依靠该任务承托负载。详见[实测偏移和保持边界](PNP.md#mit-保持与恢复)。
+
+## 异频视觉与 MoveJ 候选
+
+[目标与进度](../../../docs/MoveJ视觉伺服Goal方案.md) · [十二组仿真与墙钟实测](../../../docs/视觉伺服任务进展与实时控制方案.md#异频视觉验证) · [操作员响应试验和闭环验收](../../../docs/MoveJ实机验收.md)
+
+保留原 RViz 黄色目标和原色反馈。下面是从模型孔心出发的纯仿真，不加载实机手眼档案。默认显示窗口，`--headless` 关闭窗口。把 `sampled` 改成 `rgb` 会从模拟图像检出 60 mm 单码并进行 PnP。同步图像计算可能拖慢显示。只比较无处理延迟的精度时用无窗口批处理。
+
+```bash
+PIPERL_ROS_DOMAIN_ID=96 bash scripts/task/visual_servo/run_local.sh ideal-movej \
+  --source sampled --sim-path combined --target-speed-mm-s 150 --cycles 10
+PIPERL_ROS_DOMAIN_ID=96 bash scripts/task/visual_servo/run_local.sh ideal-movej \
+  --headless --source rgb --realtime --async-rgb --cycles 10
+```
+
+第二条将仿真图像交给独立线程。首帧在启动计时前取好，之后只消费已完成的观测。曝光间的关节姿态按理想保持模型恢复。观测超过 50 ms 或处理跨越下一帧时中止该轮。查看 `summary.json` 的 `age_max_ms`、`exposure_to_ready_ms_p50_p99_max` 和 `timing.response`，失败查看 `failure.json`。墙钟实验包括渲染开销，不能代表 D405 实测延迟。
+
+独立的 `real-movej` 使用 [movej_real.yaml](config/movej_real.yaml) 和现有 ROS 视觉链，显式设置 MoveJ、200 Hz、10% 起始倍率。启动脚本和启动图均核对模式。手眼样本与 CameraInfo 不一致时禁止启动跟踪或停止当前跟踪。默认使用 `FrameMotion`，可在实机命令末尾加 `--predictor metric` 对照原预测器。切换只在启动时生效。参数、分段纠倾原因和对照结果见[实机验收记录](../../../docs/MoveJ实机验收.md)。实机操作和验收留给操作员。
+
+实机 MoveJ 跟踪中，唯一锁定目标位姿无效时会撤销运动授权，持续发零速请求，由 Guard 限制减速度和加加速度。在原审批期限内获得有效新观测时需重新审批。超期后按参考和实测关节速度完成减速再请求保持。失联、状态异常、目标歧义及安全保护优先处理。默认不设额外 TCP 包围盒，启动前确认现场允许的运动范围和减速净空。详见[保持逻辑与验证](../../../docs/MoveJ实机验收.md#1122-视觉保持与-movej-减速)。
+
+实机 MoveJ 短曝光跟踪启用 [局部搜索与全图复核](../../../docs/视觉感知延迟优化_20261222.md)。RViz 预览独立绘制，目标 30 Hz。运行目录中 `pnp_timing.jsonl` 按识别和预览分组，每 150 条汇总一次。详见[日志字段](PNP_FRONTEND.md#实机跟踪计时)。
+
+### D405 曝光和增益
+
+先停止跟踪并退出旧相机进程，再从仓库根目录启动彩色流。下面的示例请求 6 ms 曝光、增益 64。加 `--dry-run` 可只打印配置，不访问设备。
+
+```bash
+PIPERL_ROS_DOMAIN_ID=43 bash scripts/task/visual_servo/run_local.sh camera-pnp --exposure-ms 6 --gain 64
+```
+
+不传参数时使用自动曝光。设置 `--exposure-ms` 后关闭自动曝光，允许能换算为整数微秒的小数，例如 `4.5`。手动增益 `--gain` 为整数，默认为 64，需同时指定曝光。原有 `--exposure-2ms`、`--exposure-4ms`、`--short-exposure` 分别对应 2、4、8 ms，均可配合 `--gain`。每次手动启动的请求配置保存在 `outputs/tasks/visual_servo/camera_options/`，原配置文件保持不变。
+
+取值范围与实际生效值受设备和当前档位影响。跟踪端每 150 帧打印曝光中位数和有效位姿数，实机日志 `pnp_frames.jsonl` 的 `exposure_us` 和 `gain` 可用于逐帧核对，详见[实机两轮对照](../../../docs/MoveJ实机验收.md#1138-和-1141-的跟踪卡顿)。
+
+## MoveJ 200 Hz 理想位置执行
+
+五维跟踪只要求工作点与法向对齐，工具绕 +Z 的角度自由优化。相机视野仍按板角点预测和复核，关节、制动和碰撞约束继续生效。滚转峰值保留在日志中。转动范围增大后，实机前须独立确认线缆余量。详见[自由滚转验证](../../../docs/视觉伺服任务进展与实时控制方案.md#自由滚转验证)。
+
+`--sim-path combined|sweep` 切换轨迹。`--source camera` 为默认，使用当前精确相对位姿。`--source marker` 将同一工作点和法向按 200 Hz 送入鼠标适配器作对照，使用相同的视野约束。两者均保留板面显示。需要在 RViz 中拖动时运行[鼠标仿真入口](../servo_tracking/README.md#鼠标控制入口)。参见[整合验收](../../../docs/视觉伺服任务进展与实时控制方案.md#五维伺服整合验收)。
+
+在仓库根目录运行以下离线仿真。板中心峰速可选 50～150 mm/s，默认 150。起步后执行两个完整的 `combined` 周期，`--cycles` 可调整周期数。加 `--baseline` 关闭半拍修正。
+
+```bash
+PIPERL_ROS_DOMAIN_ID=95 bash scripts/task/visual_servo/run_local.sh ideal-movej --target-speed-mm-s 150 --cycles 10
+```
+
+启动后自动打开原视觉伺服 RViz 面板。**黄色半透明机械臂**表示当前目标，原色机械臂表示同一仿真时刻执行后的关节位置。绿框标记板面，黄环中心表示沿板法向退回 150 mm 的目标工作点，蓝点表示实际 TCP。跟踪误差很小时，两台机械臂会接近重合。面板显示同帧位置和法向误差，终端给出完整验收结果。
+
+仿真等 RViz 首次成功解算黄模后自动起步。点击“停止”暂停仿真时钟，“开启跟踪”继续。“重置目标”暂停并清除目标显示，继续后恢复。速度滑块只改变仿真时钟倍率，原始板速和 200 Hz 逻辑步长保持不变。完成后保留最终画面，关闭 RViz 退出。中途关闭会停止本次仿真。
+
+复用 `SimTrackingDisplay` 和原视角。黄模逆解只用于绘制，不参与控制。显示端刷新时取最新一对关节反馈和板位姿，验收仍使用全部 5 ms 控制采样。理想模式没有 RGB 识别预览。使用独立 ROS 域，默认 95。加 `--headless` 可关闭窗口并取消墙钟等待。
+
+要测本机能否赶上每拍 5 ms 截止时间，使用下方命令。改为 `--source marker` 可测程序化鼠标输入。窗口模式自动计时，测量时保持 100% 倍率。
+
+```bash
+PIPERL_ROS_DOMAIN_ID=95 bash scripts/task/visual_servo/run_local.sh ideal-movej \
+  --headless --realtime --sim-path combined --source camera --target-speed-mm-s 150 --cycles 10
+```
+
+`summary.json` 的 `timing.cycle` 包含场景、目标、控制、命令检查与视野复核，`timing.response` 再包含唤醒推迟和前拍积压。旧版顶层 `over_5ms` 只统计 `control` 段。显式指定 `--realtime` 时，只要有一拍错过截止时间，返回码为 2。精度由 `meets_goal` 单独判定。未按墙钟调度时 `meets_5ms` 为空。详见[自由滚转与实时性复测](../../../docs/视觉伺服任务进展与实时控制方案.md#自由滚转验证)。
+
+观测和关节位置每 5 ms 同步更新，使用精确相对位姿、模型孔口 TCP 与 150 mm 停距，无 RGB、ROS 控制栈、人工延迟、固件重规划和 CAN。运行结束后检查全程位置与法向误差上界，结果保存在 `outputs/tasks/visual_servo/ideal_200hz/`。详见[任务进展、验收结果和厂家答复](../../../docs/视觉伺服任务进展与实时控制方案.md)。
+
+## 高速板跟踪对照
+
+在独立 ROS 域运行，使用模型孔口中心、30 Hz RGB PnP、逐轴延迟和 150 mm 停距。以下命令均只运行仿真，同一时间启动一条。
+
+```bash
+# 原组合轨迹。峰速可在 50～150 mm/s 之间选择。
+PIPERL_ROS_DOMAIN_ID=92 bash scripts/task/visual_servo/run_local.sh sim-pnp --executor movej --target-speed-mm-s 100 --sim-path combined
+
+# 宽幅往返。将 movej 换成 mit 可运行原算法对照。
+PIPERL_ROS_DOMAIN_ID=92 bash scripts/task/visual_servo/run_local.sh sim-pnp --executor movej --target-speed-mm-s 150 --sim-path sweep
+
+# 两个周期的无界面复现，包含起步和换向
+PIPERL_ROS_DOMAIN_ID=92 bash scripts/task/visual_servo/run_local.sh check-pnp --executor movej --cases combined sweep --sources rgb --speed-scale 1 --target-speed-mm-s 150 --cycles 2 --seed 1217
+```
+
+`--target-speed-mm-s` 设置板中心平移合速度的峰值。三个平移轴是同相起始的正弦曲线，峰值由各轴的振幅与频率求得。按同一倍率缩放六个分量的时间轴，保留空间路径。目标板有起步和换向，速度会变化。TCP 目标随板面法向转动，因此其峰速与板中心不同。两条路径见 [sim_trajectory.yaml](config/sim_trajectory.yaml)。
+
+指定峰速时，交互仿真的机械臂初始倍率为 100%。MoveJ 高速仿真从曝光历史估计运动，对快速转弯采用较短的有效观测窗口，并按剩余加速度预算压低追赶修正。位置和法向仍由同一个 QP 求解，滚转优化保留。运动跟踪指令在 QP 中按各关节角速度限制，不再额外裁剪 TCP 速度和每拍速度变化。关节加速度和 Jerk、关节制动、观测有效期、碰撞和视野约束仍生效。配置里的 TCP 加速度仍用于预测和制动预算。MIT、实机和实景预演沿用原配置。
+
+批量命令可加 `--baseline` 对照旧 MoveJ，或加 `--tcp-limits` 单独恢复 TCP 指令限幅。后者可配合 `--linear-acceleration-mps2 0.9` 做平动加速度对照。普通高速批次以原时间轴上的 3 mm 验收为退出条件，同时记录 1 mm 指标。启用下方运动预测实验时按 1 mm 验收。更改目标轨迹或控制参数时应重新比较。仿真执行器使用 ROS 关节轨迹控制器与逐轴延迟，无法验证真实固件的限速、跟随或换向特性。
+
+### MoveJ 运动预测实验
+
+仅在纯仿真中显式加 `--motion-preview`。默认入口和原有 `sweep` 命令不受影响。交互入口会单独生成本次的 12 rad/s²、180 rad/s³ 配置，批量测试在命令行指定两项值。运动预测与高加速度组合尚未通过 150 mm/s 的全程 1 mm 验收。
+
+```bash
+# RViz 观察，模型孔口 TCP
+PIPERL_ROS_DOMAIN_ID=92 bash scripts/task/visual_servo/run_local.sh sim-pnp \
+  --executor movej --target-speed-mm-s 150 --sim-path combined --motion-preview
+
+# 独立 FK 评分，三个噪声种子，包含起步
+PIPERL_ROS_DOMAIN_ID=94 bash scripts/task/visual_servo/run_local.sh check-pnp \
+  --executor movej --sources rgb --cases combined --target-speed-mm-s 150 \
+  --cycles 2 --seed 1217 --repeats 3 --joint-acceleration 12 --joint-jerk 180 --motion-preview
+```
+
+预测器只使用已观测的板中心和停距向量，按曝光时间做正则化核回归。在预计执行时刻同时计算工作点、法向及其速度，结合已发出的关节速度对应的 TCP 位移做反馈。响应时间取 60 ms，法向增益取 8，联合 QP 的倾斜权重取 0.12 m/rad。保留滚转优化、Guard、碰撞和关节约束。历史过短、近期位移不足或观测不再新鲜时停用新预测，原来的过期和制动处理继续生效。算法不接收场景时钟或未来轨迹。
+
+带 `--motion-preview` 的批次检查 `pass_1mm`，任一用例未通过即返回非零。单独排查图像等待时，可在 RGB 批次加 `--replay-trim-ms 45`，最多扣除 45 ms 模拟等待，保留渲染、识别和执行延迟。该对照不能代替原时延验收。
+
+### 关节角加速度对照
+
+无界面 `check-pnp` 可将关节角加速度和 Jerk 写入本次仿真的独立配置。两项单位分别为 rad/s²、rad/s³。省略参数时沿用项目配置。每次运行核对实际加载值，记录在批次的 `summary.json` 和会话的 `configuration.json`。示例只测仿真，不改变 SDK、控制器或共享配置。
+
+```bash
+PIPERL_ROS_DOMAIN_ID=94 bash scripts/task/visual_servo/run_local.sh check-pnp \
+  --executor movej --sources rgb --cases combined --speed-scale 1 \
+  --target-speed-mm-s 150 --cycles 2 --seed 1217 \
+  --joint-acceleration 12 --joint-jerk 45
+```
+
+单独改变角加速度时固定 Jerk，比较 `acceleration_limited_fraction`、位置峰值、法向峰值及是否制动。控制链中的制动前瞻也使用角加速度与 Jerk 的比值，调高角加速度不保证误差单调降低。
+
+## MoveJ 和 MIT 仿真对照
+
+使用 `--executor movej` 选择连续关节位置跟踪。省略参数或指定 `--executor mit` 保留原 MIT 对照。任务不会在运行时切换这两种模式。以下命令只启动模拟机械臂，不连接 CAN。运行前先退出同域旧仿真。
+
+```bash
+# 交互演示，控制倍率 10%，目标速度为原速的 15%
+PIPERL_ROS_DOMAIN_ID=92 bash scripts/task/visual_servo/run_local.sh sim-pnp-slow \
+  --executor movej
+
+# 无界面六项验收，分别保存两次批量结果
+PIPERL_ROS_DOMAIN_ID=92 bash scripts/task/visual_servo/run_local.sh check-pnp \
+  --executor movej --sources rgb --cases combined translate reversal tilt micro still \
+  --speed-scale 0.1 --target-rate 0.15 --seed 1217
+PIPERL_ROS_DOMAIN_ID=94 bash scripts/task/visual_servo/run_local.sh check-pnp \
+  --executor mit --sources rgb --cases combined translate reversal tilt micro still \
+  --speed-scale 0.1 --target-rate 0.15 --seed 1217
+```
+
+纯仿真直接使用模型前端孔口中心，法兰系坐标为 (0, −60, 82) mm，工具 +Z 沿孔口轴线。D405 外壳前表面中心近似虚拟光心，光轴沿外壳 +Z。渲染、控制和验收从同一份 URDF 取几何信息，不读取手眼目录或实测 TCP 档案。
+
+两种执行方式共用曝光时间对齐、目标预测、位置与法向统一 QP、滚转优化、连接件避碰、速度滤波及加速度和 Jerk 约束。MoveJ 保留高精度关节积分状态，按 SDK 的 0.001° 网格量化输出，限位处向内取整。速度只用于内部预测、约束和制动。仿真记录 `control/movej_reference` 的位置和空速度，MIT 记录 `control/mit_reference` 的位置与速度。参见 [Guard](../servo_tracking/guard.py) 和 [批处理验收](../../../tests/visual_pnp_batch.py)。
+
+仿真共用 ROS 关节轨迹控制器和逐轴延迟模型。每次更新用最新位置目标替换上个目标。没有模拟 MoveJ 固件内部重规划或 MIT 力矩环。批处理可增加 `--movej-lag-ms 20` 让 MoveJ 反馈额外延迟 20 ms，仅作压力测试。结果位于 `outputs/tasks/visual_servo/pnp/<时间>/summary.json`。查看 `probe_position_max_mm`、`probe_angle_max_deg`、`pass_1mm` 和会话中的 `execution_endpoint.jsonl`。原速对照改用 `--speed-scale 0.5 --target-rate 1`，单独记录。
+
+完整 ROS 入口显式选 `--executor movej` 后可加 `--movej-rate-hz 200`，将后端和 Servo 发布周期设为 5 ms，不改变相机帧率、实机加速度或控制器固件。未指定时沿用伺服配置的 100 Hz。仅以离线假驱动测试过此选项，实际命令间隔需实测。
+
+**实机尚未验收。** MoveJ 实机分支要求 `fast_mode=false`，运动前必须确认 CAN MoveJ。示教结束仍停留在 `ctrl_mode=2`、`teach_status=2` 时，按[示教后接管与面板使能](../../../docs/MoveJ实机验收.md#示教后接管与面板使能)处理。任务不自动使能、不从 MIT 接管。运行中通过 `control/joint_states` 传递六轴位置。继续保留原有反馈时效、跟随偏差、限位、预测制动、碰撞及停止检查。实机跟随延迟、制动距离、失联保持以及运动中的目标替换仍需独立验证。以下旧章节中的 MIT 接管和恢复说明仅适用于 MIT。
+
+## 60 mm 单码 RGB PnP
+
+**采集丢码样本，只开一个终端。** 先退出原相机、仿真和实机任务，保持机械臂与相机静止。新命令自行打开 D405 和实时彩色窗口，不需要另开 RViz。看到完整黑框和白边后，点击「开始采集」或按空格。按中文倒计时只移动手中的板子。20 秒后自动保存并退出，Esc 提前结束。详见[操作步骤、逐帧诊断与回放](PNP_FRONTEND.md)。
+
+```bash
+cd /home/lzc/ROS2_Workspace/PiperL_Robot
+PIPERL_ROS_DOMAIN_ID=43 bash scripts/task/visual_servo/run_local.sh record-pnp
+```
+
+**2026-12-16，实机仍暂停验收。** [时钟跳变会影响哪些环节](LATENCY.md#为什么单调计时仍会受系统跳时影响) · [单码实验和人工验收步骤](PNP.md) · [各轴误差与逐时刻曲线](../../../outputs/tasks/visual_servo/pnp_20261216/index.html)。只想看效果时在仓库根目录任选一条，进入 RViz 后点击“开启跟踪”。两条都是纯仿真。
+
+```bash
+# 10% 控制倍率，目标原速的 15%，完整组合路径约 53.33 秒
+PIPERL_ROS_DOMAIN_ID=92 bash scripts/task/visual_servo/run_local.sh sim-pnp-slow
+
+# 50% 控制倍率，目标原速，同一组合路径 8 秒
+PIPERL_ROS_DOMAIN_ID=92 bash scripts/task/visual_servo/run_local.sh sim-pnp
+```
+
+**慢速组和原速组分开验收。** [慢速六项](PNP.md#当前结果)在种子 1217 的同一批次全部通过。该批折线平移峰值 0.745 mm，组合 0.372 mm。默认种子 1213 的复测中，往返达到 0.986 mm，静止和倾斜在跳时后中断。两批合计通过 10/12。相同倍率下的四项附加轨迹也通过。双倍扰动加随机丢帧时，组合一次超过 1 mm。[RViz 同帧核对和压力对照](PNP.md#丢帧执行和显示验证)独立列出。
+
+只把目标速度提至 20% 时，折线平移曾达到 1.084 mm。控制和目标均为 20% 时，六项分批通过，折线峰值最高 0.892 mm，关节参考 Jerk 较高。[倍率对照](PNP.md#折线平移的三组对照)保留了每次独立运行数据。原速组保留 50% 控制倍率、原路径和 8 秒计分。首轮六项通过四项，折线平移 4.048 mm、组合 1.232 mm。仅把机械臂倍率降至 10% 并让目标继续按原速运动，早期测试的组合峰值为 45.751 mm。
+
+仿真只画一张 `DICT_ARUCO_ORIGINAL` 码，黑框外边长 60 mm。从模型孔口中心沿工具 +Z 量取 150 mm 停距。实机候选初始倍率仍为 10%。两者按同一套 RGB 角点、位姿估计、速度前馈、三维位置与二维法向联合 QP 和自由滚转优化运行。手眼标定时的标记尺寸只属于标定会话。
+
+| 用途 | RGB 单码 PnP | 原 RGB-D 对照 |
+| --- | --- | --- |
+| 实机特性仿真 | `sim-pnp-slow` 或 `sim-pnp` | `sim-realistic` |
+| 单终端采集 | `record-pnp` | — |
+| 相机 | `camera-pnp` | `camera` |
+| 只读识别 | `observe-pnp` | 见下文通用预览 |
+| 操作者手动验收 | [`real-pnp`](PNP.md#p7-人工验收) | `real` 或 `real-low-latency` |
+
+上表均为 [run_local.sh](run_local.sh) 子命令。原 `real` 入口仍用深度估计。请勿混用相机入口，切换前先停止原任务和相机。
+
+## RGB-D 对照的 3 mm 仿真验收与性能参数
+
+**12 月 16 日第二轮**的[执行预测与增益复现命令](LATENCY.md#复现候选)仅用于仿真。静止和微动达到 3 mm 门槛，动态组未通过，压力组峰值退化。默认入口不加载该候选。实机统一 QP 使用最新一帧图像队列，每 150 帧记录采集配对和处理耗时。
+
+**12 月 16 日延迟对照**见[厂家报告、分段实测与滤波实验](LATENCY.md)。实机 `real` 保留原滑动平均，使用光学射线缓存和新增分段诊断。独立的 `real-low-latency` 使用有界加速度和 Jerk 滤波器，尚未实机验收。10% 仿真走停误差有退化，原有实机暂停说明继续适用。常规 `sim-realistic` 启用新滤波，但有额外的仿真估计器。与实机配置对照请用下文批量仿真命令加 `--native-estimator --filter bounded`，旧版用 `--native-estimator --filter boxcar`。
+
+**2026-12-14 关节参考更新。** 常规仿真与实机共用 [关节配置](../servo_tracking/config/config.yaml)。100% 时 J1–J6 速度上限依次为 180、195、180、225、225、225 °/s。实机初始 10% 时依次为 18、19.5、18、22.5、22.5、22.5 °/s。视觉 QP 与 MIT Guard 的关节加速度上限为 3 rad/s²，不随该倍率缩放。该值来自厂家所述上位机默认设置，尚未验证带载持续能力。
+
+[原 MIT 滑动平均滤波器](../servo_tracking/joint_velocity.py)先逐轴限制速度变化，再对最近 `2 × 加速度上限 / Jerk 上限` 秒的分段线性速度按时间积分取均值。Jerk 仍为 45 rad/s³，窗口从 66.7 增至 133.3 ms，滑动平均本身的低频群延迟从 33.3 增至 66.7 ms。实机执行预测仍为 65 ms。新滤波器的动态仿真辨识中位数约为 55 ms，实机仍待手动验证。历史 A–H 脚本固定使用原始 2.4 rad/s 和 1.5 rad/s² 基线，不能用其结果直接代表新默认配置。
 
 [12 月 14 日 A–H 速度和加速度消融](LIMITS_ABLATION.md)包含七工况误差、关节平滑性、滤波时延及复现命令。所有倍率仅用于仿真。
 
 **当前实机特性仿真尚未全项通过。** [本轮实测、时延预算与消融结果](P0_P7.md) · [可直接转给厂家的参数确认单](VENDOR_PARAMETERS.md)。实机验收由操作者手动进行。
 
-本轮方法保留三维位置、二维法向和有限滚转的联合关节 QP。新的方形轮廓辅助估计、静动切换与关节制动前瞻仅在实机特性仿真中启用。运行原有的 `run_local.sh real` 不会加载这些实验功能。以下是无界面、无实机的完整七组验收命令，使用独立域 94。全部通过才返回 0，结果保存在 `outputs/tasks/visual_servo/s2r/<批次>/summary.json`。
+本轮方法保留三维位置、二维法向和自由滚转的联合关节 QP。新的方形轮廓辅助估计、静动切换与关节制动前瞻仅在实机特性仿真中启用。运行原有的 `run_local.sh real` 不会加载这些实验功能。以下是无界面、无实机的完整七组验收命令，使用独立域 94。全部通过才返回 0，结果保存在 `outputs/tasks/visual_servo/s2r/<批次>/summary.json`。
 
 ```bash
 cd /home/lzc/ROS2_Workspace/PiperL_Robot
@@ -25,7 +213,7 @@ PIPERL_ROS_DOMAIN_ID=94 bash scripts/piperl/run.sh env \
 
 ### 默认实机入口（D405 + ArUco + 标定工具 TCP）
 
-需要使用速度前馈和有限滚转优化时，直接使用下面的两个终端。每个终端先进入仓库根目录。域号 43 只用于 ROS 通信。手眼目录指定相机外参，TCP 档案指定工具工作点。
+需要使用速度前馈和自由滚转优化时，直接使用下面的两个终端。每个终端先进入仓库根目录。域号 43 只用于 ROS 通信。手眼目录指定相机外参，TCP 档案指定工具工作点。
 
 下列命令使用 [combined_qp_real.yaml](config/combined_qp_real.yaml)。旧的 `combined_follow.yaml` 保留分层逆解。仿真专用的 `combined_qp_sim.yaml` 含模拟输入选项，不能用于实机。
 
@@ -57,13 +245,13 @@ PIPERL_ROS_DOMAIN_ID=43 bash scripts/task/visual_servo/run_local.sh real \
 | 功能               | 默认行为                                                                                                                         | 退出后核对 `control_ticks.jsonl`                                                                 |
 | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | 速度前馈           | 曝光预测与 P 反馈，前馈增益 0.98，线速度前馈上限 120 mm/s。`workpoint_feedforward: false` 关闭另一条估计路径，当前路径仍计算前馈 | `feedforward_state` 为 `active` 时检查 `linear_feedforward_mps` 的模长。静止或估计不足时允许为零 |
-| 位置和姿态联合控制 | 统一 QP 同时跟踪三维位置和二维工具轴方向，允许绕工具轴有限滚转                                                                   | `task_priority.solver` 为 `joint_qp`，查看 `task_priority.state` 和 `task_priority.reason`       |
+| 位置和姿态联合控制 | 统一 QP 同时跟踪三维位置和二维工具轴方向，允许绕工具轴自由滚转                                                                   | `task_priority.solver` 为 `joint_qp`，查看 `task_priority.state` 和 `task_priority.reason`       |
 | 零空间滚转优化     | `roll_relief: true`，满足条件时向同一个 QP 提交滚转偏好                                                                          | `roll_relief_state=active` 表示提出调整，`clear` 表示无需调整。滚转角变化本身不能证明优化器介入  |
 
 ### 启动核对与停止
 
 1. 确认终端显示 `real · joint_qp`，RViz 速度为 **10%**（TCP 线速度上限 30 mm/s）。先确认目标 ID、法向和 150 mm 停距对应的目标位姿可达，板面保持静止，再点“开启跟踪”。首轮只做静止接近、停止保持与退出，留出制动空间。出现下沉、异常运动或保护时中止试验，按现场急停流程处理。
-2. 脚本传入 `--velocity-servo --predictive --record-trial`。要求 D405、有效标定、RViz、反馈来源和连接件碰撞模型。使用实测 TCP，工具 +Z 对齐板法向，允许有限滚转。原生深度拟合与相机曝光时间同步保持开启。QP 在法向有效的连续跟踪周期工作，首次接近、丢失、停止和保护仍走各自的控制分支。
+2. 脚本传入 `--velocity-servo --predictive --record-trial`。要求 D405、有效标定、RViz、反馈来源和连接件碰撞模型。使用实测 TCP，工具 +Z 对齐板法向，允许自由滚转。原生深度拟合与相机曝光时间同步保持开启。QP 在法向有效的连续跟踪周期工作，首次接近、丢失、停止和保护仍走各自的控制分支。
 3. 保持板静止，确认接近后不再走停。停止跟踪后在现场监护下观察保持至少 20 s，覆盖原故障出现时间。核对实际关节反馈、终端和退出后的 `stack.log`、`cleanup.json`。记录 `MIT 静止保持补发次数` 及任何故障，清理完成不能证明保持正常。通过后才考虑 10% 小幅横移，随后单独测试换向。
 
 ### 离线检查最近一次实机记录
@@ -105,9 +293,11 @@ PYTHON
 
 ### 时钟故障背景与复测注意事项
 
+**2026-12-16 仿真反复遇到时钟异常。** 早期批次三次跟踪分别在时钟偏移变化 +444.8、+484.3 和 −477.1 ms 后因反馈超时或时间戳倒退停止。随后还记录到约 1.708 s 的回跳。实机入口的预检也识别出近期跳时。参见[时钟与停止事件对照](PNP.md#主机跳时与中断)。即使系统显示已同步，也要先排查校时路径及急停后关节位移。
+
 会话 `20261213_190606_real_d43_2413589` 中，系统日志的实时时钟与单调时钟之差在 19:07:11 增加 457.794 ms。Guard 于 19:07:11.834 报关节反馈超时，驱动随后报控制许可失效并调用阻尼急停。看门狗当时距上一条已接受的命令仅 7.6 ms。Guard 和 SDK 都会拒绝源时间年龄超过 250 ms 的反馈。系统时间跳变足以造成两处拒绝，现有日志不能独立证明 CAN 断流，也不能确认急停后关节位移的原因。
 
-实机入口在启动 ROS 控制栈前读取本次开机的 systemd-resolved 时钟变化事件。按单调时间排序，若相邻事件间两种时钟的偏移变化达到 100 ms 且后一事件在近 30 分钟内，拒绝启动。日志读取失败时提示无法核验。该检查依赖历史记录，缺少相邻事件时可能漏检。任务启动后、点击跟踪前还检查与启动时的时钟偏移，异常时锁定启动。运行中的保护逻辑、反馈时限与急停保持不变。检查不能预防未来的校时，也不代表系统已恢复稳定。
+实机入口只检查本次启动。历史跳时日志保留供排障，不参与放行，无需清日志或等待 30 分钟。每次[预检](LATENCY.md#为什么单调计时仍会受系统跳时影响)采样约 3 秒，前后须确认系统时钟同步，系统时间与单调时间的偏移波动须小于 50 ms。无法可靠采样也会中止。进入任务后、点击跟踪前仍会对照启动时的时钟偏移，异常时锁定本次会话。反馈时限、Guard 和急停保持不变。
 
 可只读运行 `journalctl -b -u systemd-resolved --grep='Clock change detected' -n 16 --no-pager` 核对跳时记录。结合时间同步服务的日志排查校时来源。新故障信息分别记录单调时钟接收间隔、反馈源时间年龄，以及 MIT 驱动两种时钟的增量差。不要通过延长超时或重写旧反馈时间来规避急停。
 
@@ -122,11 +312,10 @@ PYTHON
 在项目根目录运行。先退出同一域的其他仿真，保留默认 ArUco，选择 100 号板后点击“开启跟踪”。不启动相机或硬件驱动。
 
 ```bash
-PIPERL_ROS_DOMAIN_ID=92 bash scripts/task/visual_servo/run_local.sh sim-realistic \
-  --handeye-dir scripts/tools/handeye_calibration/results/20261206_210625_540379
+PIPERL_ROS_DOMAIN_ID=92 bash scripts/task/visual_servo/run_local.sh sim-realistic
 ```
 
-[实机特性配置](config/sim_realistic.yaml) 使用实测 TCP、30 Hz 图像、实测观测残差和六轴附加延迟，默认倍率 50%。`depth_trend` 和 `square_motion` 为仿真候选。对照理想模型时把命令中的 `sim-realistic` 换成 `sim`。两者的工具几何、时延与静止处理也有差异。此项测试不代表实机通过 1 mm 验收。见[数据来源](QP_SIM.md#实机特性回放)与[本轮复测](P0_P7.md)。候选在静止、快速换向和复合运动中的效果不同，不能作为实机放行依据。
+[实机特性配置](config/sim_realistic.yaml) 使用模型孔口 TCP、30 Hz 图像、实测观测残差和六轴附加延迟，默认倍率 50%。`depth_trend` 和 `square_motion` 为仿真候选。对照理想模型时把命令中的 `sim-realistic` 换成 `sim`。两者共用同一工具几何，时延与静止处理有差异。此项测试不代表实机通过 1 mm 验收。见[数据来源](QP_SIM.md#实机特性回放)与[本轮复测](P0_P7.md)。候选在静止、快速换向和复合运动中的效果不同，不能作为实机放行依据。
 
 ### 理想图像仿真
 
@@ -137,8 +326,7 @@ cd /home/lzc/ROS2_Workspace/PiperL_Robot
 PIPERL_ROS_DOMAIN_ID=92 bash scripts/piperl/run.sh python scripts/task/visual_servo/run.py \
   --mode sim --sim-input image --effector-type d405_connector \
   --velocity-servo --predictive --record-trial \
-  --config scripts/task/visual_servo/config/combined_qp_sim.yaml \
-  --handeye-dir scripts/tools/handeye_calibration/results/20261206_210625_540379
+  --config scripts/task/visual_servo/config/combined_qp_sim.yaml
 ```
 
 **工具口和零位已与 `servo_tracking` 对齐。** 上面的纯仿真命令请省略旧的 `--tcp-file`。D405 默认采用模型前端圆孔中心，在法兰系为 (0, −60, 82) mm。工具 +Z 沿吸口轴线。准备位保留 J1–J5，J6 为 0°。六轴全零时连接杆向上。实机和实景预演继续使用各自的标定参数。
@@ -163,7 +351,7 @@ PIPERL_ROS_DOMAIN_ID=92 bash scripts/piperl/run.sh python scripts/task/visual_se
 - 外部连续波和手动位姿沿用原有优先级。自动演示时，任务中显式指定的 `sim_scenario` 优先；否则 `sim_dynamic_board: true` 使用 `active`，未开启时使用 `legacy`。实机不使用虚拟板。独立的 `--trial-trajectory` 试验不受此文件控制。
 - `tests/visual_demo.py` 会保存所选轨迹参数。其 `--cycles` 沿用每单位 8 秒的评估窗口，自定义周期时按所需时长选择窗口。
 
-默认以 30 Hz 生成 640×480 图像，在相机进程内直接运行所选的像素检测和深度拟合。图像预览直接发布给 RViz。无需指定 DDS 共享内存配置。图像来自仿真。手眼结果会换算到工具口坐标系。无需打开实体相机或使能机械臂。请在独立 Domain 内串行测试。若要在相同场景比较原预测控制，换用 `config/combined_follow.yaml`。其旧启动时刻也会恢复。详见[消融结果、重复测试与验收限制](QP_SIM.md)。
+默认以 30 Hz 生成 640×480 图像，在相机进程内直接运行所选的像素检测和深度拟合。图像预览直接发布给 RViz。无需指定 DDS 共享内存配置。仿真相机相对工具口的位姿由模型给出。无需打开实体相机或使能机械臂。请在独立 Domain 内串行测试。若要在相同场景比较原预测控制，换用 `config/combined_follow.yaml`。其旧启动时刻也会恢复。详见[消融结果、重复测试与验收限制](QP_SIM.md)。
 
 当前工具口版本在默认动态板上各测 16 s。50% 倍率位置误差 P95 为 0.487 mm，峰值 1.654 mm。100% 倍率 P95 为 0.428 mm，峰值 0.996 mm。两轮均无 Servo 保护，仍未满足多轮全程 1 mm 判据。此前的对照测试使用不同的 TCP 和 J6 零位，不能直接作为当前工具口版本的验收结果。
 
@@ -219,8 +407,7 @@ bash scripts/piperl/run.sh python -m scripts.task.visual_servo.combined_report "
 ```bash
 PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/task/visual_servo/run.py \
   --mode sim --sim-input image --effector-type d405_connector --velocity-servo --predictive \
-  --config scripts/task/visual_servo/config/combined_follow.yaml --record-trial \
-  --handeye-dir scripts/tools/handeye_calibration/results/20261206_210625_540379
+  --config scripts/task/visual_servo/config/combined_follow.yaml --record-trial
 ```
 
 连续目标模式下，在曝光时间上拟合工作点 `p = center − distance × normal`，自适应选择局部曲率估计。往返运动有足够历史后拟合频率、方向、幅值及偏置，最近三帧留作检验，失配回到局部估计。法向角速度和角加速度由同一工作点方向求得。目标突变或超时重建估计，前馈只使用审批版本对应的样本。跳变重置不会替代上游异常目标检查。
@@ -237,8 +424,7 @@ PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/task/visual_se
 
 ```bash
 PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/task/visual_servo/run.py \
-  --mode sim --sim-input image --effector-type d405_connector --velocity-servo \
-  --handeye-dir scripts/tools/handeye_calibration/results/20261206_210625_540379
+  --mode sim --sim-input image --effector-type d405_connector --velocity-servo
 ```
 
 要观察零空间避限，在上面的交互仿真命令末尾追加 `--config scripts/task/visual_servo/config/combined_follow.yaml --record-trial`。选择 ArUco 100，点击“开启跟踪”。模拟板在 1 秒内平滑加速，随后每 8 秒重复一次，沿初始工具 XYZ 轴分别摆动 ±36、±28、±12 mm，绕 XYZ 轴分别转动 ±12°、±7°、±25°。打开“显示与诊断”，实际施加二次调整时状态显示“零空间避限中”。也可查看 `control_ticks.jsonl` 中的 `roll_relief_state`。将联合配置的 `sim_dynamic_board` 设为 `false` 可恢复慢速演示。外部发布的 `sim/board_offset` 优先于自动演示。
@@ -272,7 +458,7 @@ MIT 的默认平移前馈在基座系中组合原始板中心与经过限速的 
 - `adaptive_timing` 按曝光同刻沿运动方向的误差微调预测时间。只在速度至少 12 mm/s 且三维残差不超过 3 mm 时生效。修正时间限制在 ±15 ms，按当前估计速度折算的位移限制在 ±0.5 mm。审批等待和过期判定保持原有时钟。
 - `limit_pursuit` 估算加减速需求，接近当前倍率的加速度上限时限制额外位置纠偏，衰减期间逐步恢复。速度前馈、速度上限和制动检查继续生效。
 - `motion_normal_fit` 使用最近 6–10 帧一致的深度法向拟合曝光时刻的方向。变化量与拟合残差相近时沿用滤波值。目标仍为 TCP +Z 与法向夹角 0°。
-- `roll_relief` 使用标定工作 TCP 的雅可比，在三维平移和二维法向的一阶零空间内优化关节余量。仅在法向跟踪、观测新鲜、板角可见、批准有效时尝试。二次调整参考初始姿态，滚转预测范围为 ±15°。预测模式还约束五维主任务与二次调整合成后的滚转指令。非预测模式只限制二次调整。秩不足、腕部滚转能力太低、制动或视野受限时退回原解。保留 Guard、碰撞和关节限制。
+- `roll_relief` 使用标定工作 TCP 的雅可比，在三维平移和二维法向的一阶零空间内优化关节余量。仅在法向跟踪、观测新鲜、板角可见、批准有效时尝试。相对初始姿态的滚转角只用于监测。QP 对瞬时自转速度施加软惩罚，不设角度边界，不要求回正。秩不足、腕部滚转能力太低、制动或视野受限时退回原解。保留 Guard、碰撞和关节限制。
 
 用 `bash scripts/piperl/run.sh python -m scripts.task.visual_servo.response_report <会话目录>` 离线检查带有 `control_ticks.jsonl` 和 `tracking.jsonl` 的记录。结果包括前馈状态、零空间状态、曝光延迟和各关节指令至反馈的相关峰。`timing` 包含运行期间等待和冻结拍数，以及同一次运行内相邻记录的最大反馈与命令时间间隔。有间距记录时，`connector` 给出采样次数、最小间距和限速拍数。`servo_code_ticks` 统计各状态码的记录拍数，含退出运行态的过渡拍，多拍可能属于同一次保护。旧日志缺失原因时标为 `unrecorded`。相关峰包含控制和执行链延迟。实际绝对误差需要独立、同步的目标与 TCP 参考。
 
@@ -320,7 +506,7 @@ ArUco 检测器随任务启动。选棋盘格时按下节另开 `chessboard-dete
 
 **当前 D405 实机预测跟踪请使用[顶部双终端命令](#d405-实机预测跟踪)。** 本节保留通用入口和独立检测器示例。请整套使用同一通信配置，不要把本节相机命令与顶部本机脚本混用。
 
-在 [board_config.yaml](config/board_config.yaml) 设置 `target: aruco` 或 `target: chessboard`。实机、仿真和只读预览都以此为启动目标。实机 ArUco 的中心和法向由原生深度拟合，允许未知边长。RGB 角点用于识别和定位采样区域。棋盘格使用内角点列数、行数与单格边长（毫米）。手眼外参通过 `--handeye-dir` 单独加载。相机、检测器和任务使用同一 ROS Domain，运动前先用 [CAN 控制面板](../../tools/control_panel/README.md) 使能。
+在 [board_config.yaml](config/board_config.yaml) 设置 `target: aruco` 或 `target: chessboard`。以下通用 RGB-D 入口允许未知标记边长，用 RGB 角点识别并定位深度采样区域，再从原生深度拟合中心和法向。棋盘格使用内角点列数、行数与单格边长（毫米）。[纯 RGB 单码入口](PNP.md)仅支持 60 mm ArUco。手眼外参通过 `--handeye-dir` 单独加载。相机、检测器和任务使用同一 ROS Domain，运动前先用 [CAN 控制面板](../../tools/control_panel/README.md) 使能。
 
 ```bash
 # 两种板共用：启动同步 RGB-D 和曝光元数据
@@ -338,7 +524,7 @@ PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/task/visual_se
   --mode real --effector-type d405_connector --handeye-dir <手眼结果目录>
 ```
 
-**使用标定工作 TCP 对齐。** 在实机或仿真命令中添加 `--tcp-file <profile.yaml>`，也可以在任务 YAML 中设置 `tcp_file`。命令行优先。未指定时沿用非零 `tcp_offset`。普通 D405 纯仿真在偏移为零时采用模型前端圆孔，保留旧 `calibrated` 坐标的自定义配置和独立轨迹试验除外。例如使用四板任务当前选用的标定档案：
+**使用标定工作 TCP 对齐。** 在实机或实景预演命令中添加 `--tcp-file <profile.yaml>`，也可以在任务 YAML 中设置 `tcp_file`。命令行优先。未指定时沿用非零 `tcp_offset`。D405 纯视觉仿真忽略旧命令里的标定档案，独立轨迹试验保持原配置。例如使用四板任务当前选用的标定档案：
 
 ```bash
 PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/task/visual_servo/run.py \
@@ -383,12 +569,12 @@ PIPERL_ROS_DOMAIN_ID=43 bash scripts/piperl/run.sh python scripts/task/visual_se
 | `view_margin_px` / `view_prediction_s`                                      | `14 px` / `0.20 s`                  | 纠倾保视野的画面边缘余量与预测时长                                                                   |
 | `max_age_s` / `max_feedback_gap_s`                                          | `0.22 s` / `0.05 s`                 | 图像曝光年龄上限与 TCP 反馈插值最大间隔                                                              |
 | `brake_window_s` / `tracking_loss_timeout_s`                                | `0.10 s` / `0.80 s`                 | 短时迟帧减速窗口 / 长期无新观测触发保持超时                                                          |
-| `workspace_min_m` / `workspace_max_m`                                       | 见配置                              | 基座系允许工作空间包围盒                                                                             |
+| `workspace_min_m` / `workspace_max_m`                                       | 均为 null                           | 默认关闭固定 TCP 包围盒，现场可同时指定基座系 XYZ 上下界                                                                             |
 | `stationary_position_m` / `stationary_angle_deg`                            | `4 mm` / `1.2°`                    | 静止噪声死区（小于阈值时保持原目标与标记）                                                           |
 | `retreat_frames` / `frozen_progress_window_s`                               | `3` / `1.5 s`                       | 停稳后恢复需连续有效帧数 / 丢板续行进展观察窗                                                        |
 
 - **日志输出**：`outputs/tasks/visual_servo/<会话>/`，其中 `tracking.jsonl` 记录实测关节、已验证目标、前馈 `linear_feedforward_mps`、逆解受限比例 `joint_constraint_scale`、发送前限速 `joint_bound_speed_scale`、视野余量 `view_margin_px`、轨迹末点 `queued_joints_rad` / `queued_joint_speed_rad_s`、制动原因 `joint_brake_reason` 及固定目标结果 `frozen_target_reached` / `frozen_target_stalled`。
-- 两种板的图像入口均需同步深度、匹配的内参及原生 depth→color 外参。棋盘格任务位姿由 `depth_chessboard` 发布到 `/piper_servo/vision/depth_chessboard/pose`。
+- RGB-D 入口均需同步深度、匹配的内参及原生 depth→color 外参。棋盘格任务位姿由 `depth_chessboard` 发布到 `/piper_servo/vision/depth_chessboard/pose`。纯 RGB 单码入口仅配对彩色图、对应内参和曝光元数据。
 
 ## 重现验收
 

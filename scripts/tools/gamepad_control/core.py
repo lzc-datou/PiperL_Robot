@@ -305,16 +305,20 @@ class ControlState:
         if self.neutral_since is None:
             self.neutral_since = now
         self.neutral_seen = now - self.neutral_since >= self.neutral_dwell_s
-        self.reason = '等待按住 LB' if self.neutral_seen else '正在确认回中'
+        self.reason = '按住 LB 使能' if self.neutral_seen else '正在确认回中'
 
     def update(self, frame, healthy=True, now=None):
         now = frame.received_at if now is None else now
-        if frame.b or not healthy:
+        if not healthy:
             self.state = 'LOCKED'
-            self.reason = '停止锁定' if frame.b else '输入或反馈异常'
+            self.reason = '输入或反馈异常'
             self.neutral_seen = False
             return False
         if self.state not in ('ARMED', 'ACTIVE'):
+            return False
+        if frame.b:
+            self.clear_neutral()
+            self.reason = 'B 已停止，请松键并回中'
             return False
         if self.state == 'ACTIVE' and not frame.lb:
             self.state, self.reason, self.lb_was_down = 'ARMED', '等待停稳确认', False

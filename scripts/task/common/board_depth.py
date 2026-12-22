@@ -103,9 +103,14 @@ def fit_plane(marker_id, stamp, corners_2d, camera, samples, image_xy, inner,
         raise ValueError('板面深度点近似共线')
     normals = normals[good]/lengths[good, None]
     origins = triples[good, 0]
-    errors = np.abs(np.einsum('ij,kj->ik', samples, normals) - np.sum(normals*origins, axis=1))
-    counts = np.sum(errors <= residual_m, axis=0)
-    use = errors[:, int(np.argmax(counts))] <= residual_m
+    # A full-consensus hypothesis already fixes the exact support of the SVD.
+    # Keep the original candidate order and full search for mixed surfaces.
+    offsets = np.sum(normals*origins, axis=1)
+    use = np.abs(np.einsum('ij,j->i', samples, normals[0])-offsets[0]) <= residual_m
+    if not use.all() or len(samples) < min_points or inlier_fraction > 1.:
+        errors = np.abs(np.einsum('ij,kj->ik', samples, normals) - offsets)
+        counts = np.sum(errors <= residual_m, axis=0)
+        use = errors[:, int(np.argmax(counts))] <= residual_m
     if int(np.sum(use)) < max(min_points, inlier_fraction*len(samples)):
         # Dense stereo pixels in a small patch share noise. Count spatially
         # distributed patch estimates and still require raw inlier support.

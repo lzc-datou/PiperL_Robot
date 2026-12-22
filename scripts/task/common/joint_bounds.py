@@ -2,6 +2,14 @@
 import math
 
 
+def braking_speed(distance, acceleration, latency):
+    """Positive root of v*latency + v*v/(2*a) = distance."""
+    distance = max(0., distance)
+    root = math.hypot(acceleration * latency, math.sqrt(2 * acceleration * distance))
+    denominator = root + acceleration * latency
+    return 2 * acceleration * distance / denominator if denominator else 0.
+
+
 class JointBoundsError(ValueError):
     def __init__(self, violations):
         self.details = dict(kind='joint_bounds', violations=violations)

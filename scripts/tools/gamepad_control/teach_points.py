@@ -1,8 +1,9 @@
-"""Persistent measured joint poses, separated by hardware environment."""
+"""Persistent joint poses, separated by hardware environment."""
 from dataclasses import asdict, dataclass
 import fcntl
 import math
 import os
+import re
 
 import yaml
 from .tcp_profiles import write_yaml_atomic
@@ -19,7 +20,7 @@ class TeachPoint:
             raise ValueError('点位名称需要 1 至 60 个字符')
         if (not isinstance(self.joints_rad, (list, tuple)) or len(self.joints_rad) != 6 or
                 not all(type(v) in (int, float) and math.isfinite(v) for v in self.joints_rad)):
-            raise ValueError('示教点需要六个有效的实测关节角')
+            raise ValueError('示教点需要六个有效的关节角')
         if not isinstance(self.recorded_at, str) or not self.recorded_at:
             raise ValueError('示教点缺少记录时间')
         object.__setattr__(self, 'name', self.name.strip())
@@ -73,3 +74,24 @@ def update_point(path, mode, old, new):
         write_yaml_atomic(path, {key: [asdict(p) for p in items] for key, items in catalog.items()})
     finally:
         os.close(fd)
+
+
+def degree_fields(text):
+    """Split a pasted J1–J6 row without silently skipping malformed values."""
+    text = text.strip().replace('−', '-').replace('，', ',')
+    if text.startswith('[') and text.endswith(']'):
+        text = text[1:-1].strip()
+    text = re.sub(r'(?<=\d)\s*°', '', text)
+    fields = re.split(r'\s*[,;；]\s*|\s+', text)
+    if len(fields) != 6:
+        raise ValueError('请按 J1 到 J6 顺序粘贴六个角度，用逗号、空格或换行分隔')
+    for index, field in enumerate(fields):
+        degree_value(field, index)
+    return fields
+
+
+def degree_value(text, index):
+    value = text.strip().replace('−', '-').removesuffix('°').strip()
+    if not re.fullmatch(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)', value) or not math.isfinite(float(value)):
+        raise ValueError(f'J{index+1} 请输入有效的角度数值')
+    return math.radians(float(value))

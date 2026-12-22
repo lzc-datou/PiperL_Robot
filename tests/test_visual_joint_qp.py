@@ -220,7 +220,7 @@ def test_trial_disallows_unverified_solver_or_feedback(tmp_path):
     rotation = Rotation.from_euler('z', [1., 16.], degrees=True).as_quat()
     rotation[-1] *= -1.
     evaluate(tmp_path, result, [row], peak_roll(np.eye(4), rotation))
-    assert not result['predictive_pass'] and result['feedback_roll_deg'] == pytest.approx(16.)
+    assert result['predictive_pass'] and result['feedback_roll_deg'] == pytest.approx(16.)
 
 
 def test_refine_border_rejects_degenerate_or_unreliable_edges():
@@ -319,3 +319,79 @@ def test_repetition_requires_independent_sessions_and_final_hold(tmp_path):
     (dirs[-1]/'control_ticks.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in ticks))
     report = repeats(dirs)
     assert not report['repetitions_pass'] and report['runs'][-1]['hold_max_mm'] == pytest.approx(1.5)
+
+
+def test_movej_axis_mode_preserves_exposure_deadline_and_zero_scale():
+    ctrl = ExposureController(cfg()['control'], nominal_period=.01)
+    ctrl.axis_limits = ctrl.fast_preview = True
+    kw = dict(measured_target_velocity=[.36, 0., 0.], measured_target_speed_limit=.12)
+    cmd = ctrl.update(POSE, POSE, 1., 1., 1., actual_time=1., **kw)
+    assert cmd[0] > .30
+    np.testing.assert_array_equal(ctrl.update(POSE, POSE, 1.01, 1.01, 0., actual_time=1.01, **kw), np.zeros(6))
+    np.testing.assert_array_equal(ctrl.update(POSE, POSE, 1.13, 1., 1., actual_time=1.13, **kw), np.zeros(6))
+
+
+def test_movej_axis_mode_preserves_joint_acceleration_and_clearance():
+    qp = VisualQP()
+    qp.axis_limits = True
+    qp.previous = np.array([0., .34, 0., 0., 0., 0.])
+    out = solve(qp, [.4, .5, 0., 0., 0., 0.], clearance=Clearance(.012, -np.eye(6)[0]))
+    assert qp.metrics['state'] == 'solved'
+    assert abs(out[0]) < 1e-8 and np.isclose(out[1], .355)
+
+
+def test_motion_preview_requires_history_and_preserves_standoff_derivative():
+    from scripts.task.visual_servo.metric_motion import MotionPreview
+    t = np.linspace(-.6, 0., 19)
+    samples = [(s, np.array([.05*s, 0., .15, .15*np.sin(.3*s), 0., .15*np.cos(.3*s)])) for s in t]
+    assert MotionPreview.fit(samples[:6], .15) is None
+    assert MotionPreview.fit([(s, samples[-1][1]) for s in t], .15) is None
+    preview = MotionPreview.fit(samples, .15)
+    p, n, v, omega = preview.at(.12)
+    assert np.linalg.norm(n) == pytest.approx(1.)
+    assert abs(n @ omega) < 1e-10
+    dp, dn = [(a-b)/.00002 for a, b in zip(preview.at(.12001)[:2], preview.at(.11999)[:2])]
+    np.testing.assert_allclose(dp, v, atol=1e-7)
+    np.testing.assert_allclose(dn, np.cross(omega, n), atol=1e-7)
+    # Later observations must not mutate an approved revision.
+    samples[-1][1][1] = .1
+    np.testing.assert_allclose(preview.at(.12)[0], p)
+
+
+def test_motion_preview_obeys_freshness_and_reset():
+    ctrl = ExposureController(cfg()['control'], nominal_period=.01)
+    ctrl.axis_limits = ctrl.fast_preview = True
+    ctrl.prediction_gain = 10.
+    calls = []
+
+    def forecast(h):
+        calls.append(h)
+        return np.zeros(3), np.eye(3)[2], np.array([.1, 0., 0.]), np.zeros(3)
+
+    kw = dict(measured_target_velocity=np.zeros(3), motion_preview=SimpleNamespace(at=forecast))
+    for i in range(12):
+        t = 1.+i*.01
+        ctrl.update(POSE, POSE, t, t-.03, 1., actual_time=t, **kw)
+    assert calls and calls[-1] == pytest.approx(.03+ctrl.config['tracking_response_s'])
+    calls.clear()
+    np.testing.assert_array_equal(ctrl.update(POSE, POSE, 1.12, 1., 1., actual_time=1.12, **kw), np.zeros(6))
+    ctrl.reset()
+    ctrl.update(POSE, POSE, 1.13, 1.13, 1., actual_time=1.13, **kw)
+    assert not calls
+
+
+@pytest.mark.parametrize('degrees', [-120., -16., 0., 24., 170.])
+def test_five_axis_anchor_does_not_pull_back_or_restrict_spin(degrees):
+    qp = VisualQP()
+    qp.anchor = Rotation.from_euler('z', degrees, degrees=True).as_matrix()
+    np.testing.assert_allclose(solve(qp, np.zeros(6)), 0., atol=1e-12)
+    assert qp.metrics['roll_deg'] == pytest.approx(-degrees)
+    assert qp.metrics['state'] == 'solved'
+    # Existing spin must slow down within the acceleration box even beyond 15°.
+    qp.previous[5] = -.08 if degrees > 0 else .08
+    out = solve(qp, np.zeros(6))
+    assert qp.metrics['state'] == 'solved'
+    assert out[5] == pytest.approx(np.sign(qp.previous[5])*.065)
+    qp.previous[:] = 0.
+    qp.anchor = Rotation.from_euler('x', np.pi).as_matrix()
+    assert solve(qp, [.1, 0., 0., 0., 0., 0.])[0] > 0.

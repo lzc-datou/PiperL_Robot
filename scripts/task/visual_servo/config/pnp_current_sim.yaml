@@ -1,0 +1,23 @@
+# P4 仅输入曝光当下的精确位姿，保留逐轴延迟、反馈、Guard、Servo 和原轨迹。
+qp_common: true
+sim_servo: unified
+joint_filter: bounded
+pose_source: sim_current
+sim_normal_gain: 4.0
+metric_prediction_gain: 10.0
+mit_feedforward_gain: 1.0
+tracking_response_s: 0.055
+default_speed_scale: 0.50
+sim_local_rgbd: false
+sim_camera_hz: 30
+sim_start_after_ready: true
+sim_dynamic_board: true
+sim_replay:
+  seed: 1213
+  noise_scale: 0.0
+  processing_ms: 0.0
+  joint_extra_ms: [10, 20, 5, 10, 5, 15]
+  drop_probability: 0.0
+  rgb_depth_skew_ms: 0.0
+  depth_step_mm: 0.0
+  depth_holes: 0.0

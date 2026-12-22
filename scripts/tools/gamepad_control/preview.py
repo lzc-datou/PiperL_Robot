@@ -20,7 +20,7 @@ from scripts.tools.gamepad_control.app import GamepadWindow
 class PreviewBridge:
     def __init__(self):
         self.status = {
-            'mode': 'sim', 'state': 'WAITING', 'servo_switched': True,
+            'mode': 'sim', 'state': 'ARMED', 'servo_switched': True,
             'reason': '界面预览，所有数据为示例', 'device_name': '示例手柄',
             'generation': 1, 'input_age_s': .012,
             'device': 'preview-only', 'connection_type': '示例',
@@ -111,7 +111,7 @@ def main():
         bridge.input['lb'] = True
         capture(window, 'joint_limit.png')
         bridge.status.update(state='LOCKED', joint_bound_limited=False,
-                             reason='手柄 B 停止锁定；停稳已确认')
+                             reason='手柄连接中断；停稳已确认')
         bridge.guard.update(state='fault', joint_bound_limited=False)
         bridge.input['lb'] = False
         capture(window, 'locked.png')

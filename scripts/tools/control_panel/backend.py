@@ -3,33 +3,32 @@ import fcntl
 import os
 from pathlib import Path
 import queue
-import time
 import threading
+import time
 
-from .core import (CanTransport, CanFeedback, activate_interface, inspect_interface,
-                   list_interfaces, ready, COMMANDS, MIT_MODE_FRAME)
-from .recovery import prepare_motion
-from .mit_home import DEFAULT_SPEED, run_home, save_report
+from scripts.tools.gamepad_control import panel_link
+
+from .core import (COMMANDS, DEFAULT_HOME_SPEED, CanTransport, activate_interface,
+                   home_frames, inspect_interface, list_interfaces, ready)
+
+
+COMMAND_NAMES = {'enable': '使能', 'reset': '重置', 'stop': '阻尼急停', 'home': '回零'}
+PORT_BUSY = '发送失败，CAN 端口已被占用'
+# Allow mode selection to take effect after reset. This is a host-side
+# timing allowance, not a firmware acknowledgement or a retry interval.
+MOVEJ_MODE_DELAY_S = 0.100
+
+
+def command_message(action, frames, *, demo):
+    result = '模拟发送' if demo else '已发送'
+    lines = [f'{COMMAND_NAMES[action]}指令{result}']
+    lines.extend(f'{identifier:03X}#{payload.hex().upper()}' for identifier, payload in frames)
+    return '\n'.join(lines)
 
 
 class Backend:
-    def __init__(self, channel=None, *, demo=False, home_speed=DEFAULT_SPEED, home_mode='movej',
-                 discover=True, mit_integral=False):
-        if home_mode not in ('movej', 'mit', 'trajectory'):
-            raise ValueError('未知回零模式')
-        if mit_integral and home_mode != 'trajectory':
-            raise ValueError('积分补偿仅用于 MIT 连续回零')
-        self.mit_integral = mit_integral
-        self.home_mode = home_mode
-        self.home_label = {'movej': 'MoveJ', 'mit': 'MIT', 'trajectory': 'MIT 伺服'}[home_mode]
-        if mit_integral:
-            self.home_label = 'MIT 积分伺服'
-        if home_mode == 'movej' and home_speed is None:
-            home_speed = 10
-        if home_speed is not None and (type(home_speed) is not int or not 1 <= home_speed <= 100):
-            raise ValueError('回零速度比例必须为 1–100 的整数')
-        self.homing_epoch = None
-        self.home_requested_at = None
+    def __init__(self, channel=None, *, demo=False, home_speed=DEFAULT_HOME_SPEED, discover=True):
+        self.home_batch = home_frames(home_speed)
         self.channel, self.demo, self.home_speed = channel, demo, home_speed
         self.transport = None
         self.interface_index = None
@@ -37,6 +36,11 @@ class Backend:
         self.connected = self.busy = False
         self.epoch = 0
         self.busy_epoch = None
+        self.panel_session = None
+        self.displayed_owner = None
+        # Track only commands sent by this panel, separately for each CAN port.
+        self.ports_awaiting_reset = set()
+        self.ui_seen = 0.
         # A send and a port switch are atomic with respect to each other.
         self.lock = threading.RLock()
         self.shutdown = threading.Event()
@@ -56,13 +60,7 @@ class Backend:
     def note(self, text):
         self.events.put(text)
 
-    def invalidate(self, *, stopping=False):
-        # Stop before releasing the original socket during close or port changes.
-        if not stopping and self.homing_epoch == self.epoch and self.transport:
-            try:
-                self.transport.send_frame(*COMMANDS['stop'])
-            except Exception as exc:
-                self.note(f'中断回零时急停发送失败：{exc}')
+    def invalidate(self):
         self.epoch += 1
         self.cancel.set()
         self.cancel = threading.Event()
@@ -124,7 +122,7 @@ class Backend:
                     if status is None:
                         message = f'{self.channel} 不存在，请选择端口'
                     elif not status[0]:
-                        message = f'{self.channel} 未启用，请点击 CAN 连接'
+                        message = f'{self.channel} 未启用'
                     else:
                         message = f'{self.channel} 状态异常：{status[2]} / {status[1]} bps'
                     self.note(message)
@@ -140,7 +138,7 @@ class Backend:
         self.link_revision += 1
         status = self.interfaces.get(self.channel)
         self.interface_index = status[3] if status and len(status) > 3 else None
-        self.note(('演示 · ' if self.demo else '')+f'{self.channel} 已连接 · 1 Mbps')
+        self.note(f'{self.channel} 已连接')
 
     def scan_loop(self):
         while not self.shutdown.is_set():
@@ -180,11 +178,38 @@ class Backend:
             if not self.channel:
                 self.note('请先选择 CAN 端口')
                 return
+            if action != 'connect' and not self.connected:
+                self.note('请先连接 CAN')
+                return
+            if action == 'enable' and self.channel in self.ports_awaiting_reset:
+                owner = self._current_owner()
+                extra = ('退出视觉伺服后，' if (owner or '').startswith('visual:') else
+                         '退出手柄控制后，' if owner else '')
+                self.note(f'阻尼急停后，请放稳机械臂。\n{extra}先重置，再使能。')
+                return
+            self.panel_session = None
+            self.submitted = time.monotonic()
+            if not self.demo and action != 'connect':
+                try:
+                    with self._lease(self.channel) as lease:
+                        try:
+                            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            self.panel_session = panel_link.endpoint(lease)
+                            if (self.panel_session or '').startswith('visual:') and action != 'enable':
+                                self.note('视觉伺服占用 CAN，仅支持协同使能，请先退出视觉任务')
+                                return
+                            if not self.panel_session or action == 'reset':
+                                self.note(PORT_BUSY)
+                                return
+                    if self.displayed_owner and self.displayed_owner != (self.channel, self.panel_session):
+                        self.note('控制端已变化，已取消，请核对回零方式')
+                        return
+                except (OSError, ValueError) as exc:
+                    self.note(f'检查 CAN 锁失败：{exc}')
+                    return
             self.busy = True
             self.busy_epoch = self.epoch
-            if action == 'home':
-                self.home_requested_at = time.monotonic()
-                self.note(f'{self.home_label} 回零准备，正在确认控制权和使能')
             self.jobs.put((action, self.epoch))
 
     def check_epoch(self, epoch):
@@ -199,76 +224,52 @@ class Backend:
             if not self.demo:
                 self.transport.send_frame(identifier, payload)
 
-    def send(self, command, epoch):
-        identifier, payload = COMMANDS[command]
+    def send_command(self, action, epoch):
+        cancel = self.cancel
+        frames = self.home_batch if action == 'home' else [COMMANDS[action]]
+        for index, (identifier, payload) in enumerate(frames, 1):
+            # Recheck cancellation and the selected port before every frame.
+            try:
+                self.send_frame(identifier, payload, epoch)
+            except InterruptedError:
+                raise
+            except OSError as exc:
+                if action == 'stop':
+                    raise
+                raise RuntimeError(f'{COMMAND_NAMES[action]}发送失败（第 {index}/{len(frames)} 帧）：{exc}') from exc
+            if action == 'home' and index == 1:
+                # Wait outside the send lock, only between 0x151 and 0x155.
+                # The next send rechecks the epoch even if cancellation races the timeout.
+                cancel.wait(MOVEJ_MODE_DELAY_S)
         with self.lock:
-            self.send_frame(identifier, payload, epoch)
-            self.note(('演示 · ' if self.demo else '')+f'已发送 {identifier:03X}#{payload.hex().upper()}')
+            self.check_epoch(epoch)
+            if action == 'stop':
+                self.ports_awaiting_reset.add(self.channel)
+            elif action == 'reset':
+                self.ports_awaiting_reset.discard(self.channel)
+            self.note(command_message(action, frames, demo=self.demo))
 
     def emergency_stop(self):
+        # Bypass both the work queue and the port lease. Keep the original
+        # socket until this one bounded write finishes, even on a port switch.
         with self.lock:
             if self.shutdown.is_set() or not self.connected:
                 return
-            homing = self.homing_epoch == self.epoch
-            self.invalidate(stopping=True)
-            if homing:
-                # Do not let close or port selection retire the original socket
-                # between cancelling a live home group and sending its stop.
-                self._stop(self.epoch)
-                return
-            epoch = self.epoch
-            self.threads = [t for t in self.threads if t.is_alive()]
-            thread = threading.Thread(target=self._stop, args=(epoch,), daemon=True)
-            self.threads.append(thread)
-            thread.start()
+            self.invalidate()
+            try:
+                self.send_command('stop', self.epoch)
+            except Exception as exc:
+                self.note(f'阻尼急停发送失败：{exc}')
 
-    def _stop(self, epoch):
-        try:
-            self.send('stop', epoch)
-        except InterruptedError:
-            pass
-        except Exception as exc:
-            self.note('急停发送失败：'+str(exc))
-
-    def prepare(self, channel, epoch, *, enable, report_data=None):
-        if self.demo:
-            if enable:
-                self.send_frame(*MIT_MODE_FRAME, epoch)
-                self.send('enable', epoch)
-            return
-        self.check_epoch(epoch)
-        reader = CanFeedback(channel)
-        def report(message):
-            with self.lock:
-                self.check_epoch(epoch)
-                self.note(message)
-        try:
-            def send(identifier, payload):
-                self.send_frame(identifier, payload, epoch)
-
-            def check():
-                self.check_epoch(epoch)
-
-            state = prepare_motion(reader, send, check, enable=enable, note=report, home_mode=self.home_mode)
-            if not enable:
-                with self.lock:
-                    check()
-                    self.homing_epoch = epoch
-                try:
-                    run_home(reader, state, send, check, self.home_speed, report,
-                             report=report_data, requested_at=self.home_requested_at,
-                             home_mode=self.home_mode, mit_integral=self.mit_integral)
-                finally:
-                    with self.lock:
-                        if self.homing_epoch == epoch:
-                            self.homing_epoch = None
-        finally:
-            reader.close()
+    @staticmethod
+    def _lease(channel, mode='a+b'):
+        path = Path('/tmp') / f'piper_can_{os.getuid()}_{channel}.lock'
+        return open(path, mode, opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600))
 
     def operate(self, action, epoch):
         with self.lock:
             self.check_epoch(epoch)
-            channel, cancel = self.channel, self.cancel
+            channel, cancel, session = self.channel, self.cancel, self.panel_session
         if action == 'connect':
             if not self.demo:
                 activate_interface(channel, cancel)
@@ -279,49 +280,40 @@ class Backend:
                 if not self.connected:
                     self.attach()
             self.wake_scan.set()
-        elif action == 'reset':
-            self.send('reset', epoch)
-            # Allow the controller to leave emergency stop before accepting the
-            # next click. This wait is cancellable, not a confirmation of reset.
-            cancel.wait(1.0)
+            return
+        if self.demo:
+            self.send_command(action, epoch)
+        elif session:
+            # Pin the owner at click time. Never fall back to raw CAN after a
+            # refusal, lost reply, or an owner exiting during handover.
+            if time.monotonic() - self.submitted > panel_link.FRESH:
+                raise RuntimeError('面板请求已过期')
+            speed = min(self.home_speed, 10)
+            owner = '视觉伺服' if session.startswith('visual:') else '手柄'
+            self.note(f'请求手柄协同回零 · {speed}% · B 停止' if action == 'home' else f'请求{owner}协同使能')
+            def enable_once():
+                with self.lock:
+                    if self._current_owner() != session:
+                        raise RuntimeError('控制端已变化，已取消使能')
+                    self.send_frame(*COMMANDS['enable'], epoch)
+            try:
+                reply = panel_link.exchange(session, action, speed,
+                    lambda: cancel.is_set() or time.monotonic() - self.ui_seen > .4,
+                    enable_once)
+            except OSError as exc:
+                raise RuntimeError(f'{owner}协同中断，请检查机械臂状态：{exc}') from exc
             with self.lock:
                 self.check_epoch(epoch)
-                self.note(('演示 · ' if self.demo else '')+'重置指令已发送，请再使能')
-        elif action == 'enable':
-            self.prepare(channel, epoch, enable=True)
-            with self.lock:
-                self.check_epoch(epoch)
-                self.note(('演示 · ' if self.demo else '')+'MIT 模式和六轴使能已'+('模拟确认' if self.demo else '确认'))
-        elif action == 'home':
-            if not self.demo:
-                data = dict(started_ns=time.time_ns(), channel=channel, speed_percent=self.home_speed,
-                            stage='prepare', home_mode=self.home_mode, integral_enabled=self.mit_integral, success=False)
-                try:
-                    # Use the same per-port lease as the gamepad/servo launcher.
-                    # Only homing participates. The stop path never waits for it.
-                    with (Path('/tmp')/f'piper_can_{os.getuid()}_{channel}.lock').open('a') as lease:
-                        try:
-                            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        except BlockingIOError as exc:
-                            raise RuntimeError('回零失败，该 CAN 端口仍由运动任务占用') from exc
-                        self.prepare(channel, epoch, enable=False, report_data=data)
-                        data['success'] = True
-                except Exception as exc:
-                    data['error'] = str(exc)
-                    raise
-                finally:
-                    try:
-                        save_report(data)
-                    except OSError as exc:
-                        self.note(f'{self.home_label} 回零记录保存失败 {exc}')
-            with self.lock:
-                self.check_epoch(epoch)
-                if self.demo:
-                    self.note(f'演示 · {self.home_label} 回零模拟完成')
-                else:
-                    self.note(f"{self.home_label} 回零已确认到位，用时 {data['settled_s']:.2f} 秒，面板已停止发送")
+                self.note(reply)
         else:
-            self.send(action, epoch)
+            with self._lease(channel) as lease:
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise RuntimeError(PORT_BUSY) from exc
+                self.send_command(action, epoch)
+        if action == 'reset':
+            cancel.wait(1.0)  # Debounce only. There is no controller acknowledgement.
 
     def work(self):
         while not self.shutdown.is_set():
@@ -343,10 +335,28 @@ class Backend:
                         self.busy = False
                         self.busy_epoch = None
 
+    def _current_owner(self):
+        if self.connected and not self.demo:
+            try:
+                with self._lease(self.channel, 'rb') as lease:
+                    token = panel_link.endpoint(lease)
+                    if token:
+                        try:
+                            fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            return token
+            except (ValueError, OSError):
+                pass
+        return None
+
     def snapshot(self):
         with self.lock:
+            self.ui_seen = time.monotonic()
+            owner = self._current_owner()
+            self.displayed_owner = (self.channel, owner)
             status = self.interfaces.get(self.channel)
-            return dict(connected=self.connected, busy=self.busy, channel=self.channel,
+            return dict(connected=self.connected, busy=self.busy, channel=self.channel, coordinated=bool(owner),
+                        visual_owner=bool(owner and owner.startswith('visual:')),
                         interfaces=dict(self.interfaces), scanned=self.scanned,
                         can_connect=bool(status and not status[0] and not self.scan_error))
 

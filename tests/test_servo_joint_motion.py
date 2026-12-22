@@ -184,6 +184,17 @@ class ServoJointMotionTests(unittest.TestCase):
     def test_teach_return_at_minimum_slider_speed_expires_before_motion(self):
         self.check_return_lease('teach_return', .05)
 
+    def test_panel_home_needs_lease_zero_target_and_capped_speed(self):
+        self.g.gamepad_mode = True
+        request = self.request('panel_home', True)
+        request.guard_epoch = self.g.epoch
+        request.speed_scale = .11
+        self.assertIn('10%', self.motion.plan(request, NS()).message)
+        request.speed_scale = .1
+        self.assertIn('六轴', self.motion.plan(request, NS()).message)
+        self.goal = np.zeros(6)
+        self.check_return_lease('panel_home', .01)
+
     def check_return_lease(self, purpose, speed):
         self.g.real, self.g.gamepad_mode = False, True
         self.g.gamepad_input = NS(lb=False, b=False, home=False, axes=[0.]*4, dpad=[0]*4)

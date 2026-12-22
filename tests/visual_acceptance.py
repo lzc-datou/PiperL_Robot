@@ -53,23 +53,45 @@ def evaluate(directory, result, rows, roll):
     result['predictive_pass'] = bool(
         solves and not missing and result['position_1mm_pass'] and result['normal_pass']
         and result.get('turn_overshoot_mm', np.inf) < 1. and not result['solver_brakes']
-        and result['solver_p99_ms'] < 2. and result['peak_roll_deg'] <= 15.)
+        and result['solver_p99_ms'] < 2. and np.isfinite(result['peak_roll_deg']))
 
 
 def meets_three_mm(row):
     """Independent acceptance for noisy trials. Preserve the original 1 mm gate."""
+    return _meets_limit(row, 3.)
+
+
+def meets_one_mm(row):
+    """Check every applicable position metric and the same non-position gates."""
+    return row.get('reference_feasible_1mm') is not False and _meets_limit(row, 1.)
+
+
+def _meets_limit(row, limit):
     if row.get('error') or not row.get('coverage') or not row.get('normal_pass'):
         return False
     required_zero = ('invalid_ticks', 'missing_solver_ticks', 'servo_protection_ticks',
                      'solver_brakes', 'joint_limited_ticks', 'interrupted_ticks')
-    if not row.get('solved_ticks') or any(row.get(key) != 0 for key in required_zero):
+    if (type(row.get('solved_ticks')) is not int or row['solved_ticks'] <= 0
+            or any(row.get(key) != 0 for key in required_zero)):
         return False
     metrics = ['position_max_mm', 'position_p95_mm', 'position_rms_mm']
+    if 'feedback_position_max_mm' in row:
+        metrics.append('feedback_position_max_mm')
+    if any(key.startswith('probe_') for key in row):
+        angle = row.get('probe_angle_max_deg')
+        if row.get('probe_coverage') is not True or type(angle) not in (int, float) or not 0 <= angle <= 2.:
+            return False
+        metrics.extend(['probe_position_max_mm', 'probe_position_p95_mm', 'probe_position_rms_mm'])
     if row.get('scenario') == 'still':
         metrics.append('steady_tcp_scatter_mm')
-    elif row.get('scenario') in ('combined', 'circle', 'reversal', 'micro', 'tilt', 'translate'):
+    elif row.get('scenario') in ('combined', 'sweep', 'circle', 'reversal', 'micro', 'tilt', 'translate',
+                                 'smooth_translate', 'smooth_combined', 'smooth_reversal'):
         metrics.append('turn_overshoot_mm')
     elif 'turn_overshoot_mm' in row:
         metrics.append('turn_overshoot_mm')
-    return (all(isinstance(row.get(k), (int, float)) and 0 <= row[k] <= 3. for k in metrics)
-            and row.get('solver_p99_ms', np.inf) < 2. and row.get('peak_roll_deg', np.inf) <= 15.)
+    if any(type(row.get(k)) not in (int, float) or not 0 <= row[k] < np.inf
+           for k in [*metrics, 'solver_p99_ms', 'peak_roll_deg']):
+        return False
+    peak = max(row[k] for k in metrics)
+    return ((peak < limit if limit == 1. else peak <= limit)
+            and row['solver_p99_ms'] < 2.)

@@ -6,6 +6,30 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 from scripts.tools.ui.theme import InstrumentSurface, StatusIndicator, action_icon, apply_theme
 
 
+# These overrides belong only to the CAN window. The pendant shares the base theme.
+PANEL_STYLE = """
+QLabel#title { font-size: 34px; }
+QLabel#mode, QLabel#indicator, QLabel#caption { font-size: 21px; }
+QLabel#portLabel, QComboBox, QComboBox QAbstractItemView, QPushButton#connect { font-size: 24px; }
+QLabel#lastEvent { font-size: 36px; }
+QLabel#lastEvent[error="true"] { color: #ffb7af; }
+QLabel#frames { font: 26px "DejaVu Sans Mono", monospace; color: #bce8db; }
+QPushButton#enable, QPushButton#home, QPushButton#reset { font-size: 28px; font-weight: 600; }
+QPushButton#stop { font-size: 32px; }
+QToolTip { font-size: 18px; }
+"""
+
+COMPACT_STYLE = """
+QLabel#title { font-size: 28px; }
+QLabel#mode, QLabel#indicator, QLabel#caption { font-size: 18px; }
+QLabel#portLabel, QComboBox, QComboBox QAbstractItemView, QPushButton#connect { font-size: 20px; }
+QLabel#lastEvent { font-size: 28px; }
+QLabel#frames { font-size: 21px; }
+QPushButton#enable, QPushButton#home, QPushButton#reset { font-size: 24px; min-height: 42px; }
+QPushButton#stop { font-size: 27px; min-height: 44px; }
+"""
+
+
 class ArmSketch(QtWidgets.QWidget):
     """Approved PiPER-L model drawing. Its pose is illustrative."""
     def __init__(self):
@@ -14,10 +38,7 @@ class ArmSketch(QtWidgets.QWidget):
         self.image = QtGui.QPixmap(str(asset)).copy(124, 28, 754, 835)
         self.setAccessibleName('PiPER-L 本体静态线稿')
         self.setToolTip('PiPER-L 本体 · 静态结构示意')
-        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Expanding)
-
-    def sizeHint(self):
-        return QtCore.QSize(340, 280)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Ignored)
 
     def paintEvent(self, event):
         if self.image.isNull():
@@ -37,7 +58,7 @@ class Panel(QtWidgets.QWidget):
         self.backend = backend
         self.settings = settings
         self.port_signature = None
-        self.last_message = '正在检测 CAN 端口'
+        self.compact = None
         self.setObjectName('panel')
         self.setWindowTitle('PiPER-L · CAN 控制'+(' · 演示' if backend.demo else ''))
         screen = QtWidgets.QApplication.primaryScreen()
@@ -47,9 +68,8 @@ class Panel(QtWidgets.QWidget):
         self.setMinimumSize(min(520, width), min(480, height))
         self.resize(width, height)
         apply_theme(self)
+        self.base_style = self.styleSheet() + PANEL_STYLE
         layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(20, 12, 20, 16)
-        layout.setSpacing(16)
         header = QtWidgets.QHBoxLayout()
         header.addWidget(QtWidgets.QLabel('PiPER-L    /    CAN 控制', objectName='title'))
         header.addStretch()
@@ -67,12 +87,11 @@ class Panel(QtWidgets.QWidget):
         body = QtWidgets.QVBoxLayout(content)
         body.setSizeConstraint(QtWidgets.QLayout.SetMinAndMaxSize)
         body.setContentsMargins(1, 1, 1, 1)
-        body.setSpacing(18)
         layout.addWidget(self.body_scroll, 1)
 
         connection = QtWidgets.QHBoxLayout()
         connection.setSpacing(12)
-        connection.addWidget(QtWidgets.QLabel('CAN 端口'))
+        connection.addWidget(QtWidgets.QLabel('CAN 端口', objectName='portLabel'))
         self.ports = QtWidgets.QComboBox()
         self.ports.setAccessibleName('CAN 端口')
         self.ports.setMinimumContentsLength(5)
@@ -93,21 +112,22 @@ class Panel(QtWidgets.QWidget):
 
         hero = InstrumentSurface()
         hero_layout = QtWidgets.QHBoxLayout(hero)
-        hero_layout.setContentsMargins(25, 20, 16, 20)
+        hero_layout.setContentsMargins(22, 8, 16, 8)
         hero_layout.setSpacing(10)
         info = QtWidgets.QVBoxLayout()
-        info.setSpacing(10)
+        info.setSpacing(8)
         info.addStretch()
-        self.status_heading = QtWidgets.QLabel('最近操作', objectName='eyebrow')
-        self.status = QtWidgets.QLabel(self.last_message, objectName='lastEvent')
-        self.status.setTextFormat(QtCore.Qt.PlainText)
+        self.status = QtWidgets.QLabel('正在检测 CAN 端口', objectName='lastEvent')
         self.status.setWordWrap(True)
-        self.status.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
-        info.addWidget(self.status_heading)
-        info.addWidget(self.status)
-        info.addSpacing(8)
+        self.frames = QtWidgets.QLabel(objectName='frames')
+        self.frames.setAccessibleName('CAN 报文')
+        self.frames.hide()
+        for label in (self.status, self.frames):
+            label.setTextFormat(QtCore.Qt.PlainText)
+            label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+            info.addWidget(label)
         self.enable = self.button('机械臂使能', 'enable', lambda: backend.submit('enable'))
-        self.enable.setMinimumSize(174, 56)
+        self.enable.setMinimumWidth(204)
         info.addWidget(self.enable, 0, QtCore.Qt.AlignLeft)
         info.addStretch()
         hero_layout.addLayout(info, 6)
@@ -117,31 +137,21 @@ class Panel(QtWidgets.QWidget):
 
         operations = QtWidgets.QHBoxLayout()
         operations.setSpacing(14)
-        home_text = {'movej': f'MoveJ 回零 {backend.home_speed}%', 'mit': 'MIT 单次回零', 'trajectory': backend.home_label + '回零'}[backend.home_mode]
-        self.home = self.button(home_text, 'home', lambda: backend.submit('home'))
+        self.home = self.button('回零', 'home', lambda: backend.submit('home'))
         self.reset = self.button('重置', 'reset', lambda: backend.submit('reset'))
         for button in (self.home, self.reset):
             button.setIcon(action_icon(button.objectName()))
-            button.setIconSize(QtCore.QSize(22, 22))
-            button.setMinimumHeight(62)
+            button.setIconSize(QtCore.QSize(28, 28))
             operations.addWidget(button, 1)
         body.addLayout(operations)
         self.stop = self.button('阻尼急停', 'stop', backend.emergency_stop)
         self.stop.setIcon(action_icon('stop'))
-        self.stop.setIconSize(QtCore.QSize(28, 28))
-        self.stop.setMinimumHeight(66)
+        self.stop.setIconSize(QtCore.QSize(32, 32))
         layout.addWidget(self.stop)
-        limit = ('各轴最高速度的 10%' if backend.home_speed is None
-                 else f'{backend.home_speed/100:.2f} rad/s')
-        if backend.home_mode == 'movej':
-            self.home.setToolTip(f'切换至 MoveJ，以 {backend.home_speed}% 速度回零。确认净空和支撑，完成后保持 MoveJ 模式。')
-        elif backend.home_mode == 'mit':
-            self.home.setToolTip('每轴只发送一次 MIT 零位目标。无插值、无面板限速，大角度可能产生冲击。请确认净空和急停。')
-        else:
-            self.home.setToolTip(f'先确认活动空间并退出其他任务。MIT 六轴回零，J2 负角和 J3 正角可提前到零，峰值上限为{limit}，结束后停止发帧')
-        self.enable.setToolTip('先支撑机械臂。切换 MIT 并确认六轴使能，面板不提供持续力矩保持')
+        self.home.setToolTip(f'独立使用时以 {backend.home_speed}% 发送 MoveJ。手柄协同时松开 LB 并回中，按 {min(10, backend.home_speed)}% 规划回零，B 停止。请先确认使能、静止、净空及物理急停。')
+        self.enable.setToolTip('先支撑机械臂。手柄协同时松开 LB 并回中，等停稳后点击。仅发送一次六轴使能指令。')
         self.stop.setToolTip('阻尼急停可能随负载移动，不代替物理急停。发送 150#0100000000000000')
-        self.reset.setToolTip('先支撑机械臂。发送 150#0200000000000000；可能解除保持；等待约 1 秒后再使能')
+        self.reset.setToolTip('无支撑时严禁直接重置。先点「阻尼急停」，等机械臂降下并放稳后再重置。')
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(80)
@@ -195,34 +205,49 @@ class Panel(QtWidgets.QWidget):
         self.rate.setText(f'{bitrate / 1000000:g} Mbps' if bitrate else '—')
         self.connect_button.setEnabled(state['can_connect'] and not state['connected'] and not state['busy'])
         self.enable.setEnabled(state['connected'] and not state['busy'])
-        self.reset.setEnabled(state['connected'] and not state['busy'])
-        self.home.setEnabled(state['connected'] and not state['busy'])
+        coordinated = state.get('coordinated', False)
+        visual = state.get('visual_owner', False)
+        self.enable.setText('视觉协同使能' if visual else '机械臂使能')
+        self.home.setText('协同回零' if coordinated and not visual else '回零')
+        self.reset.setEnabled(state['connected'] and not state['busy'] and not coordinated)
+        self.home.setEnabled(state['connected'] and not state['busy'] and not visual)
         self.stop.setEnabled(state['connected'])
         while True:
             try:
                 message = self.backend.events.get_nowait()
             except queue.Empty:
                 break
-            self.last_message = message
-            self.status.setText(message)
-            self.status.setToolTip(message)
+            self.show_message(message)
             print(message, flush=True)
-        if any(word in self.last_message for word in ('失败', '异常', '超时', 'BUS-OFF', '不存在')):
-            heading, tone = '需要检查', 'danger'
-        elif state['busy']:
-            heading, tone = '正在处理', 'warning'
-        else:
-            heading, tone = '最近操作', 'neutral'
-        self.art.setVisible(self.width() >= 650 and tone != 'danger')
-        self.status_heading.setText(heading)
-        if self.status_heading.property('state') != tone:
-            self.status_heading.setProperty('state', tone)
-            self.status_heading.style().unpolish(self.status_heading)
-            self.status_heading.style().polish(self.status_heading)
+
+    def show_message(self, message):
+        headline, _, frames = message.partition('\n')
+        if not headline.endswith(('指令已发送', '指令模拟发送')):
+            headline, frames = message, ''
+        self.status.setText(headline)
+        self.frames.setText(frames)
+        self.frames.setVisible(bool(frames))
+        error = any(word in headline for word in ('失败', '异常', '超时', 'BUS-OFF', '不存在', '中止', '中断', '未确认', '手柄忙', '先重置'))
+        if self.status.property('error') != error:
+            self.status.setProperty('error', error)
+            self.status.style().unpolish(self.status)
+            self.status.style().polish(self.status)
+        self.art.setVisible(self.width() >= 650 and not error)
+
+    def fit_layout(self, size):
+        compact = size.width() < 720 or size.height() < 620
+        if self.compact != compact:
+            self.compact = compact
+            self.setStyleSheet(self.base_style + (COMPACT_STYLE if compact else ''))
+            margins = (12, 6, 12, 8) if compact else (20, 12, 20, 16)
+            self.layout().setContentsMargins(*margins)
+            self.layout().setSpacing(6 if compact else 10)
+            self.body_scroll.widget().layout().setSpacing(8 if compact else 12)
+        self.art.setVisible(size.width() >= 650 and not self.status.property('error'))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.art.setVisible(event.size().width() >= 650 and self.status_heading.property('state') != 'danger')
+        self.fit_layout(event.size())
 
     def closeEvent(self, event):
         self.timer.stop()

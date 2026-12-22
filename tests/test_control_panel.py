@@ -1,10 +1,15 @@
 """Raw CAN panel tests; no real interfaces or control frames are used."""
+import fcntl
+import os
+from pathlib import Path
 import struct
+import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
-from scripts.tools.control_panel.core import CanTransport, command_frame, activate_interface
+from unittest.mock import Mock, call, patch
+
+from scripts.tools.control_panel.core import CanTransport, activate_interface, command_frame, home_frames
 from scripts.tools.control_panel.backend import Backend
 
 
@@ -15,26 +20,6 @@ def wait_for(predicate, seconds=2):
             return
         time.sleep(0.01)
     raise AssertionError('operation timed out')
-
-
-class HealthyFeedback:
-    def __init__(self, channel):
-        self.channel = channel
-        self.mode = 6
-        self.index = 0
-        self.closed = False
-
-    def receive(self):
-        time.sleep(0.001)
-        self.index = (self.index + 1) % 10
-        if self.index >= 7:
-            return 0x2A5 + self.index - 7, bytes(8)
-        if self.index == 0:
-            return 0x2A1, bytes([1, 0, self.mode, 0, 0, 0, 0, 0])
-        return 0x260+self.index, bytes([0, 0, 0, 0, 0, 0x40, 0, 0])
-
-    def close(self):
-        self.closed = True
 
 
 class ProtocolTests(unittest.TestCase):
@@ -50,7 +35,7 @@ class ProtocolTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     activate_interface('fake_can')
 
-    def test_exact_user_frames(self):
+    def test_exact_single_frame_commands(self):
         for name, expected in [('stop', (0x150, '0100000000000000')),
                                ('reset', (0x150, '0200000000000000')),
                                ('enable', (0x471, '0702000000000000'))]:
@@ -60,26 +45,33 @@ class ProtocolTests(unittest.TestCase):
             command_frame('home')
 
 
+    def test_home_speed_only_changes_third_byte(self):
+        for speed in (1, 5, 10, 20, 100):
+            with self.subTest(speed=speed):
+                self.assertEqual(home_frames(speed), [
+                    (0x151, bytes.fromhex(f'01 01 {speed:02x} 00 00 00 00 00')),
+                    (0x155, bytes(8)), (0x156, bytes(8)), (0x157, bytes(8))])
+        self.assertEqual(home_frames(), home_frames(10))
+        for invalid in (0, -1, 101, 1.5, True, None, '10'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                Backend('fake_can', demo=True, home_speed=invalid, discover=False)
+
     def test_transport_sends_only_one_exact_frame_per_click(self):
-        class FakeSocket:
-            def __init__(self): self.sent=[]; self.closed=False
-            def setsockopt(self, *args): pass
-            def settimeout(self, *args): pass
-            def bind(self, address): self.address=address
-            def send(self, frame): self.sent.append(frame); return len(frame)
-            def close(self): self.closed=True
-            def recv(self, *args): raise AssertionError('must not read feedback')
-        sock=FakeSocket()
-        transport=CanTransport('fake_can', socket_factory=lambda *args: sock)
-        self.assertEqual(sock.sent, [])
-        for action in ('enable','stop','reset'):
+        sock = Mock(spec=['setsockopt', 'settimeout', 'bind', 'send', 'close'])
+        sock.send.side_effect = len
+        transport = CanTransport('fake_can', socket_factory=lambda *args: sock)
+        sock.send.assert_not_called()
+        for action in ('enable', 'stop', 'reset'):
             transport.send(action)
-        self.assertEqual(sock.sent, [command_frame(a) for a in ('enable','stop','reset')])
+        self.assertEqual(sock.send.call_args_list, [call(command_frame(a)) for a in ('enable', 'stop', 'reset')])
+        sock.send.side_effect = None
+        sock.send.return_value = 1
+        with self.assertRaises(OSError):
+            transport.send('enable')
         transport.close()
-        self.assertTrue(sock.closed)
+        sock.close.assert_called_once()
 
     def test_socket_closed_after_failed_bind(self):
-        from unittest.mock import Mock
         sock=Mock()
         sock.bind.side_effect=OSError('failed bind')
         with self.assertRaises(OSError):
@@ -124,6 +116,12 @@ class BackendTests(unittest.TestCase):
         self.assertFalse(any('471#' in m for m in messages))
         self.backend.operate=original
         self.backend.submit('enable')
+        self.assertFalse(self.backend.busy)
+        self.assertIn('先重置，再使能', self.backend.events.queue[-1])
+        self.backend.submit('reset')
+        wait_for(lambda: not self.backend.busy)
+        self.assertFalse(any('471#' in m for m in self.backend.events.queue))
+        self.backend.submit('enable')
         wait_for(lambda: not self.backend.busy)
         self.assertTrue(any('471#' in m for m in list(self.backend.events.queue)))
 
@@ -132,19 +130,19 @@ class DiscoveryAndMotionTests(unittest.TestCase):
     healthy = (True, 1000000, 'ERROR-ACTIVE')
 
     def setUp(self):
-        reports = patch('scripts.tools.control_panel.backend.save_report')
-        self.report = reports.start()
-        self.addCleanup(reports.stop)
-        from unittest.mock import Mock
+        # Keep even the lock files away from physical CAN ports.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.lock_dir = Path(directory.name)
+        lock_root = patch('scripts.tools.control_panel.backend.Path', return_value=self.lock_dir)
+        lock_root.start()
+        self.addCleanup(lock_root.stop)
         self.socket_guard = patch('socket.socket', side_effect=AssertionError('real socket forbidden'))
         self.socket_guard.start()
         self.addCleanup(self.socket_guard.stop)
         self.factory = patch('scripts.tools.control_panel.backend.CanTransport', side_effect=lambda port: Mock(port=port))
         self.transport_factory = self.factory.start()
         self.addCleanup(self.factory.stop)
-        feedback = patch('scripts.tools.control_panel.backend.CanFeedback', HealthyFeedback)
-        feedback.start()
-        self.addCleanup(feedback.stop)
         self.activation = patch('scripts.tools.control_panel.backend.activate_interface', side_effect=AssertionError('no activation expected'))
         self.activation.start()
         self.addCleanup(self.activation.stop)
@@ -187,68 +185,171 @@ class DiscoveryAndMotionTests(unittest.TestCase):
             self.assertEqual(backend.snapshot()['can_connect'], not status[0])
         self.transport_factory.assert_not_called()
 
-    def test_home_sends_exact_order_and_no_enable_or_calibration(self):
-        backend = self.backend('can0', home_mode='mit')
+    def test_each_button_sends_only_its_own_frames(self):
+        backend = self.backend('can0')
         backend.refresh_interfaces({'can0': self.healthy})
+        send = backend.transport.send_frame
+        for action, name, expected in [
+            ('enable', '使能', [call(0x471, bytes.fromhex('0702000000000000'))]),
+            ('home', '回零', [call(0x151, bytes.fromhex('01010A0000000000')),
+                             call(0x155, bytes(8)), call(0x156, bytes(8)), call(0x157, bytes(8))]),
+            ('reset', '重置', [call(0x150, bytes.fromhex('0200000000000000'))]),
+            ('stop', '阻尼急停', [call(0x150, bytes.fromhex('0100000000000000'))]),
+        ]:
+            with self.subTest(action=action):
+                send.reset_mock()
+                if action == 'stop':
+                    backend.emergency_stop()
+                else:
+                    backend.submit(action)
+                    wait_for(lambda: not backend.busy)
+                self.assertEqual(send.call_args_list, expected)
+                actual = [f'{c.args[0]:03X}#{c.args[1].hex().upper()}' for c in send.call_args_list]
+                self.assertEqual(backend.events.queue[-1].splitlines(), [f'{name}指令已发送', *actual])
+
+    def test_custom_speed_applies_only_to_home(self):
+        backend = self.backend('can0', home_speed=5)
+        backend.refresh_interfaces({'can0': self.healthy})
+        for action in ('enable', 'home'):
+            backend.submit(action)
+            wait_for(lambda: not backend.busy)
+        self.assertEqual(backend.transport.send_frame.call_args_list, [
+            call(0x471, bytes.fromhex('0702000000000000')),
+            call(0x151, bytes.fromhex('0101050000000000')),
+            call(0x155, bytes(8)), call(0x156, bytes(8)), call(0x157, bytes(8))])
+        self.assertEqual(backend.events.queue[-1].splitlines()[1], '151#0101050000000000')
+
+    def test_first_home_after_reset_separates_mode_from_one_target_group(self):
+        backend = self.backend('can0')
+        backend.refresh_interfaces({'can0': self.healthy})
+        timeline = []
+        backend.transport.send_frame.side_effect = lambda key, data: timeline.append(key)
+        with patch.object(backend.cancel, 'wait', side_effect=lambda delay: timeline.append(('wait', delay))):
+            for action in ('reset', 'enable', 'home'):
+                backend.submit(action)
+                wait_for(lambda: not backend.busy)
+        self.assertEqual(timeline, [
+            0x150, ('wait', 1.0), 0x471,
+            0x151, ('wait', 0.100), 0x155, 0x156, 0x157,
+        ])
+        self.assertEqual(backend.events.queue[-1].splitlines()[0], '回零指令已发送')
+
+    def test_cancel_during_mode_change_suppresses_all_joint_targets(self):
+        for action in ('stop', 'switch', 'close'):
+            with self.subTest(action=action):
+                backend = self.backend('can0')
+                ports = {'can0': self.healthy, 'can1': self.healthy}
+                backend.refresh_interfaces(ports)
+                original = backend.transport
+                waiting = threading.Event()
+                wait_for_cancel = backend.cancel.wait
+
+                def pause(delay):
+                    waiting.set()
+                    return wait_for_cancel(1.0)
+
+                with patch.object(backend.cancel, 'wait', side_effect=pause):
+                    backend.submit('home')
+                    self.assertTrue(waiting.wait(1))
+                    if action == 'stop':
+                        backend.emergency_stop()
+                    elif action == 'switch':
+                        backend.select('can1')
+                        backend.refresh_interfaces(ports)
+                    else:
+                        backend.close()
+                    # Switching ports clears busy before the worker returns.
+                    if action == 'switch':
+                        backend.submit('enable')
+                        wait_for(lambda: not backend.busy)
+                        backend.transport.send_frame.assert_called_once_with(0x471, bytes.fromhex('0702000000000000'))
+                    else:
+                        wait_for(lambda: not backend.busy)
+                expected = [0x151, 0x150] if action == 'stop' else [0x151]
+                self.assertEqual([c.args[0] for c in original.send_frame.call_args_list], expected)
+                self.assertFalse(any('回零指令已发送' in msg for msg in backend.events.queue))
+
+    def test_no_commands_queued_while_disconnected_or_sent_on_close(self):
+        backend = self.backend('can0')
+        for action in ('home', 'reset', 'enable'):
+            backend.submit(action)
+        backend.emergency_stop()
+        self.assertTrue(backend.jobs.empty())
+        backend.refresh_interfaces({'can0': self.healthy})
+        transport = backend.transport
+        backend.close()
+        transport.send_frame.assert_not_called()
+        transport.close.assert_called_once()
+
+    def test_stop_write_failure_is_visible_and_not_retried(self):
+        backend = self.backend('can0')
+        backend.refresh_interfaces({'can0': self.healthy})
+        send = backend.transport.send_frame
+        send.side_effect = OSError('bus down')
+        backend.emergency_stop()
+        send.assert_called_once_with(0x150, bytes.fromhex('0100000000000000'))
+        self.assertIn('阻尼急停发送失败', backend.events.queue[-1])
+        self.assertIn('bus down', backend.events.queue[-1])
+
+    def test_stop_requires_successful_reset_on_the_same_port_before_enable(self):
+        ports = {'can0': self.healthy, 'can1': self.healthy}
+        backend = self.backend('can0')
+        backend.refresh_interfaces(ports)
+        backend.emergency_stop()
+        backend.submit('enable')
+        self.assertIn('先重置，再使能', backend.events.queue[-1])
+        backend.transport.send_frame.assert_called_once_with(0x150, bytes.fromhex('0100000000000000'))
+
+        backend.select('can1')
+        backend.refresh_interfaces(ports)
+        backend.submit('enable')
+        wait_for(lambda: not backend.busy)
+        backend.transport.send_frame.assert_called_once_with(0x471, bytes.fromhex('0702000000000000'))
+
+        backend.select('can0')
+        backend.refresh_interfaces(ports)
+        send = backend.transport.send_frame
+        send.side_effect = OSError('bus down')
+        backend.submit('reset')
+        wait_for(lambda: not backend.busy)
+        self.assertIn('重置发送失败', backend.events.queue[-1])
+        send.side_effect = None
+        backend.submit('enable')
+        self.assertIn('先重置，再使能', backend.events.queue[-1])
+        send.assert_called_once_with(0x150, bytes.fromhex('0200000000000000'))
+
+    def test_partial_write_failure_is_reported_without_retry(self):
+        backend = self.backend('can0')
+        backend.refresh_interfaces({'can0': self.healthy})
+        send = backend.transport.send_frame
+        send.side_effect = [None, OSError('write error')]
         backend.submit('home')
         wait_for(lambda: not backend.busy)
-        actual = [(call.args[0], call.args[1].hex()) for call in backend.transport.send_frame.call_args_list]
-        self.assertGreater(len(actual), 6)
-        mode = (0x151, '010632ad00000000')
-        self.assertEqual(actual[0], mode)
-        self.assertEqual(len(actual), 7)
-        actual = [frame for frame in actual if frame != mode]
-        self.assertEqual(len(actual) % 6, 0)
-        group = [(i, '7fff7ff01883c7ff') for i in range(0x15A, 0x160)]
-        self.assertEqual(actual, group * (len(actual) // 6))
-        self.assertTrue(any('确认到位' in message for message in backend.events.queue))
+        self.assertEqual([c.args[0] for c in send.call_args_list], [0x151, 0x155])
+        self.assertIn('发送失败（第 2/4 帧）', backend.events.queue[-1])
+        self.assertFalse(any('指令已发送' in msg for msg in backend.events.queue))
 
-    def test_mit_home_from_measured_angles_and_feedback_loss(self):
-        for lose_feedback in (False, True):
-            with self.subTest(lose_feedback=lose_feedback):
-                backend = self.backend('can0', home_mode='mit')
-                backend.refresh_interfaces({'can0': self.healthy})
-                angles = [1000, 1500, -1500, 0, -500, 0]
-                reader = HealthyFeedback('can0')
-                receive = reader.receive
-                frames = []
-                def feedback():
-                    identifier, data = receive()
-                    if 0x2A5 <= identifier <= 0x2A7:
-                        if lose_feedback and frames:
-                            return None
-                        index = 2 * (identifier - 0x2A5)
-                        data = struct.pack('>ii', *angles[index:index+2])
-                    return identifier, data
-                def follow(identifier, data):
-                    frames.append((identifier, data))
-                    if 0x15A <= identifier <= 0x15F:
-                        raw = int.from_bytes(data[:2], 'big')
-                        angles[identifier - 0x15A] = round((raw * 25 / 65535 - 12.5) * 180000 / 3.14159265)
-                reader.receive = feedback
-                backend.transport.send_frame.side_effect = follow
-                with patch('scripts.tools.control_panel.backend.CanFeedback', return_value=reader):
-                    backend.submit('home')
-                    wait_for(lambda: not backend.busy)
-                self.assertEqual(frames[0], (0x151, bytes.fromhex('010632AD00000000')))
-                self.assertEqual(frames[1][0], 0x15A)
-                self.assertAlmostEqual(int.from_bytes(frames[1][1][:2], 'big') * 25 / 65535 - 12.5,
-                                       0., delta=.0004)
-                if lose_feedback:
-                    self.assertEqual(frames[-1], (0x150, bytes.fromhex('0100000000000000')))
-                    self.assertTrue(any('反馈超时' in msg for msg in backend.events.queue))
-                else:
-                    self.assertTrue(any('确认到位' in msg for msg in backend.events.queue))
-                    self.assertLess(max(map(abs, angles)), 25)
+    def test_port_in_use_rejects_ordinary_commands_but_allows_stop(self):
+        backend = self.backend('can0')
+        backend.refresh_interfaces({'can0': self.healthy})
+        with (self.lock_dir / f'piper_can_{os.getuid()}_can0.lock').open('a') as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for action in ('enable', 'reset', 'home'):
+                backend.submit(action)
+                wait_for(lambda: not backend.busy)
+                self.assertIn('占用', backend.events.queue[-1])
+            backend.transport.send_frame.assert_not_called()
+            backend.emergency_stop()
+            backend.transport.send_frame.assert_called_once_with(0x150, bytes.fromhex('0100000000000000'))
 
     def test_stop_cancels_remaining_home_frames(self):
-        backend = self.backend('can0', home_mode='mit')
+        backend = self.backend('can0')
         backend.refresh_interfaces({'can0': self.healthy})
         entered, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
         original = backend.send_frame
         def blocked(identifier, payload, epoch):
-            if identifier == 0x15B:
+            if identifier == 0x156:
                 entered.set()
                 release.wait(2)
             return original(identifier, payload, epoch)
@@ -259,10 +360,10 @@ class DiscoveryAndMotionTests(unittest.TestCase):
         wait_for(lambda: any('150#01' in m for m in list(backend.events.queue)))
         release.set()
         wait_for(lambda: not backend.busy)
-        self.assertEqual([c.args[0] for c in backend.transport.send_frame.call_args_list], [0x151, 0x15A, 0x150])
-        self.assertNotIn('回零指令已发送', list(backend.events.queue))
+        self.assertEqual([c.args[0] for c in backend.transport.send_frame.call_args_list], [0x151, 0x155, 0x150])
+        self.assertFalse(any('回零指令已发送' in m for m in backend.events.queue))
 
-    def test_switch_cancels_pending_home_and_stop_without_sending_on_new_port(self):
+    def test_switch_cancels_pending_home_without_sending_on_new_port(self):
         backend = self.backend('can0')
         ports = {'can0': self.healthy, 'can1': self.healthy}
         backend.refresh_interfaces(ports)
@@ -273,15 +374,11 @@ class DiscoveryAndMotionTests(unittest.TestCase):
         old.close.assert_called_once()
         with self.assertRaises(InterruptedError):
             backend.operate('home', old_epoch)
-        backend._stop(old_epoch)
         old.send_frame.assert_not_called()
         backend.transport.send_frame.assert_not_called()
-        feedback = HealthyFeedback('can1')
-        feedback.mode = 6
-        with patch('scripts.tools.control_panel.backend.CanFeedback', return_value=feedback):
-            backend.submit('enable')
-            wait_for(lambda: not backend.busy)
-        self.assertEqual(backend.transport.send_frame.call_args.args[0], 0x471)
+        backend.submit('enable')
+        wait_for(lambda: not backend.busy)
+        backend.transport.send_frame.assert_called_once_with(0x471, bytes.fromhex('0702000000000000'))
 
     def test_unplug_discards_queued_operation_and_does_not_replay_on_reconnect(self):
         backend = self.backend('can0')

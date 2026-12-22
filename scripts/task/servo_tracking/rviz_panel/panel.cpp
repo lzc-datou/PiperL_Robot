@@ -155,8 +155,8 @@ Panel::Panel(QWidget *parent):rviz_common::Panel(parent) {
   position_error_=new StableLabel("位置误差 — mm");position_error_->setObjectName("sectionTitle");
   orientation_error_=new StableLabel("姿态误差 — °");orientation_error_->setObjectName("sectionTitle");
   body->addWidget(position_error_);body->addWidget(orientation_error_);
-  roll_error_=new StableLabel("滚转偏差 — °");roll_error_->hide();
-  roll_error_->setToolTip("实际工具相对目标参考绕工具轴旋转的角度，允许范围 ±15°");
+  roll_error_=new StableLabel("相对滚转 — °");roll_error_->hide();
+  roll_error_->setToolTip("绕工具轴的相对角度，仅供观察，五维跟踪允许自由滚转");
   body->addWidget(roll_error_);
   position_error_->setToolTip("目标虚影 TCP 与实际 TCP 的直线距离；远目标按限速逐步跟踪");
   orientation_error_->setToolTip("目标虚影 TCP 与实际 TCP 的三维最短旋转角，不是关节角；只平移目标时，姿态误差可为 0°");
@@ -283,6 +283,7 @@ void Panel::selectVisualTarget(bool aruco,int id){
 void Panel::updateControls(bool fresh){
   actions_->setCurrentIndex(point_mode_ ? 1 : 0);
   flow_hint_->setText(board_visit_ ? (preview_ ? "预览相机、TCP 和碰撞场景。" : "开始后，机械臂先到示教观察位。") :
+    ideal_marker_ ? "拖球或箭头平移，两环调法向。黄色为目标，松手后制动。" :
     paired_display_ && !visual_mode_ ? "黄色预览最新拖动目标，验证通过后才跟踪。" :
     paired_display_ ? "黄色为当前目标，原色为同刻仿真反馈。" :
     visual_mode_ ? "点击开启跟踪，棋盘进入画面后自动跟随。" : point_mode_ ? "设置三维目标，先规划，再执行。" : "拖动三维目标，验证后点击开启跟踪。");
@@ -290,7 +291,7 @@ void Panel::updateControls(bool fresh){
   start_->setEnabled(available && !point_mode_ && !preview_);
   plan_->setEnabled(available && point_mode_);
   execute_->setEnabled(available && point_mode_ && plan_ready_);
-  control_->setEnabled(fresh && !visual_mode_ && !switching_mode_);
+  control_->setEnabled(fresh && !ideal_marker_ && !visual_mode_ && !switching_mode_);
   visual_options_->setVisible(visual_has_selection_);
   visual_id_row_->setVisible(aruco_);
   visual_ids_->setVisible(aruco_);
@@ -298,8 +299,8 @@ void Panel::updateControls(bool fresh){
   visual_id_box_->setEnabled(available && visual_selectable_);
   reset_->setEnabled(fresh && !board_visit_);stop_->setEnabled(fresh);
   slider_->setEnabled(!board_visit_ || (available && !preview_));
-  show_->setEnabled(!board_visit_);
-  home_->setEnabled(fresh && !visual_mode_ && !busy_ && !switching_mode_);
+  show_->setEnabled(!board_visit_ && !ideal_marker_);
+  home_->setEnabled(fresh && !ideal_marker_ && !visual_mode_ && !busy_ && !switching_mode_);
 }
 void Panel::setState(const QString &summary,const QString &detail){
   const auto compact=compactState(summary);
@@ -329,6 +330,7 @@ void Panel::receive(const std::string &json){
   if(object.isEmpty())return;
   board_visit_=object["board_visit"].toBool();
   preview_=board_visit_ && object["preview"].toBool();
+  ideal_marker_=object["mode"].toString()=="sim" && object["ideal_marker"].toBool();
   visual_mode_=board_visit_ || object.contains("visual_branch");
   paired_display_=object["mode"].toString()=="sim" && object["sim_tracking_display"].toBool();
   if(paired_display_ && !display_result_){
@@ -417,8 +419,7 @@ void Panel::receive(const std::string &json){
   roll_error_->setVisible(normal);
   if(normal){
     const auto roll=object["roll_error_deg"];
-    roll_error_->setText(roll.isDouble() ? QString("滚转偏差 %1° / ±15°").arg(roll.toDouble(),0,'f',2) : QString("滚转偏差 — °"));
-    roll_error_->setStyleSheet(roll.isDouble() && std::abs(roll.toDouble())>15. ? "color:#bd3030" : "");
+    roll_error_->setText(roll.isDouble() ? QString("相对滚转 %1°").arg(roll.toDouble(),0,'f',2) : QString("相对滚转 — °"));
   }
   orientation_error_->setToolTip(paired_display_ && normal ? "最新目标与本帧反馈 TCP 的 +Z 夹角" :
     paired_display_ ? "仿真板法向与同刻反馈 TCP +Z 的夹角" :

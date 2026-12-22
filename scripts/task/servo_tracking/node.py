@@ -1,4 +1,4 @@
-"""Six-axis target interaction and Cartesian feedback controller."""
+"""Five-axis tracking and full-pose point interaction and Cartesian feedback controller."""
 import json
 import time
 import signal
@@ -9,7 +9,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 from rclpy.qos import QoSProfile, DurabilityPolicy
-from geometry_msgs.msg import Pose, Point, TwistStamped
+from geometry_msgs.msg import Point, TwistStamped
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String, Float64, Bool, ColorRGBA
 from std_srvs.srv import Trigger, SetBool
@@ -21,26 +21,63 @@ from control_msgs.msg import JointJog, JointTrajectoryControllerState
 from trajectory_msgs.msg import JointTrajectory
 from piper_servo_tracking.msg import SimTrackingFrame
 from piper_servo_tracking.srv import PlanJointTarget, JointPlanCommand
-from .core import JOINTS, FreshJoints, RobotModel, normalized_pose, pose_error, load_config, surface_vertex_colors, joint_speed_limits, moving_reference_velocity, damped_joint_velocity
-from .cartesian_control import CartesianController
+from .core import JOINTS, FreshJoints, RobotModel, pose_error, load_config, surface_vertex_colors, joint_speed_limits, moving_reference_velocity, damped_joint_velocity
+from .cartesian_control import TRACKING_MODES, CartesianController
 from .joint_velocity import coordinated_bounds
-from .task_priority import TaskPriority, brake_drag, stop_at_marker, normal_error, swing_target, tool_roll, limit_marker_roll, ROLL_LIMIT
+from .task_priority import TaskPriority, brake_drag, stop_at_marker, normal_error, tool_roll
+from scripts.task.common.servo_messages import pose_message, pose_values
+from scripts.task.common.servo.qp import FiveAxisQP
+from scripts.task.common.servo.feedback import target_feedback
+from scripts.task.common.servo.target import TrackingTarget
+from scripts.task.servo_tracking.marker_target import manual_pose
 from .roll_relief import RollRelief
 from .clearance import connector_probe
 from .execution_feedback import ExecutionObserver
 from .ik_selection import make_ik_seeds, select_ik_candidate
 
 
-def pose_values(p):
-    return normalized_pose([p.position.x, p.position.y, p.position.z,
-                            p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w])
+def tracking_error(target, actual, normal_only):
+    """Use the same task dimensions for alignment, recovery, hold and status."""
+    if normal_only:
+        return np.subtract(target[:3], actual[:3]), normal_error(target, actual)
+    return pose_error(target, actual)
 
 
-def pose_message(p):
-    msg = Pose()
-    msg.position.x, msg.position.y, msg.position.z = map(float, p[:3])
-    msg.orientation.x, msg.orientation.y, msg.orientation.z, msg.orientation.w = map(float, p[3:])
-    return msg
+def make_marker(pose, config, normal):
+    marker = InteractiveMarker()
+    marker.header.frame_id = 'base_link'
+    marker.name, marker.description = 'tcp_target', ('TCP · XYZ / 法向' if normal else 'TCP · XYZ / RPY')
+    marker.pose, marker.scale = pose_message(pose), .18
+    visual = InteractiveMarkerControl()
+    visual.name, visual.description = 'move_free', '拖动目标球平移；箭头控制深度'
+    visual.always_visible = True
+    # Camera-facing MOVE_PLANE works with an ordinary left drag, no modifier keys.
+    visual.orientation.w = 1.
+    visual.orientation_mode = InteractiveMarkerControl.VIEW_FACING
+    visual.interaction_mode = InteractiveMarkerControl.MOVE_PLANE
+    sphere = Marker()
+    sphere.type = Marker.SPHERE
+    sphere.pose.orientation.w = 1.
+    # A 60 mm handle obscures the entire front tube in the D405 demo.
+    handle = .014 if config.get('simulation_joint_coordinates') == 'driver' else .06
+    sphere.scale.x = sphere.scale.y = sphere.scale.z = handle
+    sphere.color.r, sphere.color.g, sphere.color.b, sphere.color.a = 1., .75, .1, .8
+    visual.markers.append(sphere)
+    marker.controls.append(visual)
+    for axis, quaternion in [('x', (1., 0., 0., 1.)), ('y', (0., 0., 1., 1.)), ('z', (0., -1., 0., 1.))]:
+        for name, mode in [('move', InteractiveMarkerControl.MOVE_AXIS), ('rotate', InteractiveMarkerControl.ROTATE_AXIS)]:
+            if normal and name == 'rotate' and axis == 'z':
+                continue
+            control = InteractiveMarkerControl()
+            control.name = f'{name}_{axis}'
+            # RViz controls act along/about their local X axis; fixed orientation uses base axes.
+            q = np.asarray(quaternion)/np.linalg.norm(quaternion)
+            control.orientation.x, control.orientation.y, control.orientation.z, control.orientation.w = map(float, q)
+            control.orientation_mode = (InteractiveMarkerControl.INHERIT if normal and name == 'rotate'
+                                        else InteractiveMarkerControl.FIXED)
+            control.interaction_mode = mode
+            marker.controls.append(control)
+    return marker
 
 
 class Backend(Node):
@@ -53,7 +90,8 @@ class Backend(Node):
         self.config = load_config(self.get_parameter('config_file').value,
                                   self.get_parameter('control_config_file').value or None)
         control = self.config['control']
-        self.priority = TaskPriority() if control['hierarchical_ik'] else None
+        solver = FiveAxisQP if control['position_normal'] else TaskPriority
+        self.priority = solver() if control['hierarchical_ik'] else None
         self.roll_relief = RollRelief() if control['nullspace'] else None
         self.execution_observer = ExecutionObserver(freshness=control['execution_feedback_timeout'],
             stable_window=control['observer_stable_window'], saturation_window=control['observer_saturation_window'],
@@ -136,11 +174,16 @@ class Backend(Node):
         self.create_subscription(JointState, 'feedback/joint_states' if self.mode == 'real' else 'commanded_joint_states',
                                  self.on_feedback, 4 if history else 1)
         self.create_subscription(String, 'guard/status', self.on_guard, 1)
-        if self.config['control']['joint_command_mode'] == 'mit_tracking':
-            self.create_subscription(JointState, 'control/mit_reference', self.on_mit_reference, 1)
+        if self.config['control']['joint_command_mode'] in TRACKING_MODES:
+            topic = 'control/mit_reference'
+            if self.config['control']['joint_command_mode'] == 'movej_tracking':
+                topic = 'control/joint_states' if self.mode == 'real' else 'control/movej_reference'
+            reference_sub = self.create_subscription(JointState, topic, self.on_mit_reference, 1)
         else:
-            self.create_subscription(JointTrajectory, 'servo/trajectory', self.on_servo_trajectory, 1)
-        self.create_subscription(JointTrajectoryControllerState, 'arm_controller/controller_state', self.on_controller_state, 1)
+            reference_sub = self.create_subscription(JointTrajectory, 'servo/trajectory', self.on_servo_trajectory, 1)
+        controller_sub = self.create_subscription(
+            JointTrajectoryControllerState, 'arm_controller/controller_state', self.on_controller_state, 1)
+        self.execution_observer_subscriptions = (reference_sub, controller_sub)
         self.create_subscription(Float64, 'panel/heartbeat', self.on_panel, 1)
         self.create_subscription(Float64, 'speed_scale', self.on_speed, 1)
         self.create_subscription(Bool, 'workspace_visible', self.on_workspace, 1)
@@ -165,7 +208,7 @@ class Backend(Node):
                                f'{resolution:.3f} m, {time.monotonic()-started:.2f} s')
         self.publish_workspace()
         self.create_timer(1./self.config['rate'], self.tick)
-        validation_period = min(.05, 1./self.config['rate']) if control['joint_command_mode'] == 'mit_tracking' else .05
+        validation_period = min(.05, 1./self.config['rate']) if control['joint_command_mode'] in TRACKING_MODES else .05
         self.create_timer(validation_period, self.validation_tick)
         self.create_timer(.1, self.publish_status)
         # The official RobotState display subscribes with volatile QoS. Replay the
@@ -225,7 +268,7 @@ class Backend(Node):
 
     def on_mit_reference(self, msg):
         if list(msg.name) == JOINTS and self.fresh_execution_source('servo', msg.header.stamp):
-            self.execution_observer.observe_joints('servo', time.monotonic(), msg.position, self.model, msg.velocity)
+            self.execution_observer.observe_joints('servo', time.monotonic(), msg.position, self.model, msg.velocity or None)
 
     def on_servo_trajectory(self, msg):
         if not msg.points or len(msg.points[0].velocities) != len(msg.joint_names):
@@ -368,36 +411,9 @@ class Backend(Node):
             self.stop_tracking(str(exc))
 
     def marker(self, pose):
-        marker = InteractiveMarker()
-        marker.header.frame_id = 'base_link'
-        marker.name, marker.description = 'tcp_target', 'TCP · XYZ / RPY'
-        marker.pose, marker.scale = pose_message(pose), .18
-        visual = InteractiveMarkerControl()
-        visual.name, visual.description = 'move_free', '拖动目标球平移；箭头控制深度'
-        visual.always_visible = True
-        # Camera-facing MOVE_PLANE works with an ordinary left drag, no modifier keys.
-        visual.orientation.w = 1.
-        visual.orientation_mode = InteractiveMarkerControl.VIEW_FACING
-        visual.interaction_mode = InteractiveMarkerControl.MOVE_PLANE
-        sphere = Marker()
-        sphere.type = Marker.SPHERE
-        sphere.pose.orientation.w = 1.
-        # A 60 mm handle obscures the entire front tube in the D405 demo.
-        handle = .014 if getattr(self, 'config', {}).get('simulation_joint_coordinates') == 'driver' else .06
-        sphere.scale.x = sphere.scale.y = sphere.scale.z = handle
-        sphere.color.r, sphere.color.g, sphere.color.b, sphere.color.a = 1., .75, .1, .8
-        visual.markers.append(sphere)
-        marker.controls.append(visual)
-        for axis, quaternion in [('x', (1., 0., 0., 1.)), ('y', (0., 0., 1., 1.)), ('z', (0., -1., 0., 1.))]:
-            for name, mode in [('move', InteractiveMarkerControl.MOVE_AXIS), ('rotate', InteractiveMarkerControl.ROTATE_AXIS)]:
-                control = InteractiveMarkerControl()
-                control.name = f'{name}_{axis}'
-                # RViz controls act along/about their local X axis; fixed orientation uses base axes.
-                q = np.asarray(quaternion)/np.linalg.norm(quaternion)
-                control.orientation.x, control.orientation.y, control.orientation.z, control.orientation.w = map(float, q)
-                control.orientation_mode = InteractiveMarkerControl.FIXED
-                control.interaction_mode = mode
-                marker.controls.append(control)
+        config = getattr(self, 'config', {})
+        normal = config.get('control', {}).get('position_normal') and self.control_mode == 'servo'
+        marker = make_marker(pose, config, normal)
         self.server.insert(marker, feedback_callback=self.on_marker)
         self.server.applyChanges()
         self.marker_color = 'checking'
@@ -463,6 +479,7 @@ class Backend(Node):
             self.dragging = True
             Backend.reset_controller(self)
             self.drag_client = msg.client_id
+            self.drag_control = getattr(msg, 'control_name', '')
             self.drag_seen = time.monotonic()
             # A press on the approved marker is a fresh sample of the same
             # position. Never seed prediction from an unchecked drag pose.
@@ -483,7 +500,7 @@ class Backend(Node):
                 return
             stamp = msg.header.stamp
             if ((stamp.sec or stamp.nanosec) and
-                    getattr(self, 'config', {}).get('control', {}).get('joint_command_mode') == 'mit_tracking'):
+                    getattr(self, 'config', {}).get('control', {}).get('joint_command_mode') in TRACKING_MODES):
                 # Preserve sample intervals across variable DDS queue and IK delays.
                 age = (self.get_clock().now().nanoseconds - (stamp.sec*10**9+stamp.nanosec))*1e-9
                 if -.01 <= age <= self.config['command_timeout']:
@@ -494,20 +511,25 @@ class Backend(Node):
             # Release ends mouse capture, not the tracking session. Validate the final pose too.
             self.update_target(msg.pose)
             self.dragging = False
+            self.drag_control = ''
+            if (getattr(self, 'config', {}).get('control', {}).get('position_normal')
+                    and self.control_mode == 'servo' and self.target is not None):
+                self.server.setPose('tcp_target', pose_message(self.target))
+                self.server.applyChanges()
 
     def update_target(self, pose, *, sample_time=None):
         try:
             target = pose_values(pose)
             if (self.target is not None and getattr(self, 'config', {}).get('control', {}).get('position_normal')
                     and self.control_mode == 'servo'):
-                target = swing_target(target, self.target)
+                target = manual_pose(self.target, target, getattr(self, 'drag_control', ''))
             self.drag_seen = time.monotonic()
             when = self.drag_seen if sample_time is None else sample_time
             if sample_time is not None and when <= max(self.last_target_change, self.approved_target_time):
                 return
             if self.target is not None and np.allclose(target, self.target, rtol=0, atol=1e-9):
                 if (getattr(self, 'dragging', False) and self.approved_revision == self.revision and
-                        self.config.get('control', {}).get('joint_command_mode') == 'mit_tracking'):
+                        self.config.get('control', {}).get('joint_command_mode') in TRACKING_MODES):
                     self.approved_target_time = when
                 return
             if getattr(self, 'joint_busy', False) or getattr(self, 'plan_ready', False):
@@ -564,7 +586,8 @@ class Backend(Node):
                     return response
                 raise ValueError('等待目标初始化')
             if self.aligned_revision == self.revision:
-                dp, dr = pose_error(self.target, actual)
+                dp, dr = tracking_error(self.target, actual,
+                                        self.config.get('control', {}).get('position_normal'))
                 if (np.linalg.norm(dp) > self.config['position_tolerance'] or
                         np.linalg.norm(dr) > self.config['orientation_tolerance']):
                     # Feedback changed since reset: recheck the existing target, never move it.
@@ -602,6 +625,17 @@ class Backend(Node):
         if mode != self.control_mode:
             self.stop_tracking('已切换到单点' if mode == 'point' else '已切换到伺服')
             self.control_mode = mode
+            if getattr(self, 'config', {}).get('control', {}).get('position_normal') and self.target is not None:
+                self.drag_control = ''
+                if mode == 'servo':
+                    try:
+                        self.align()
+                    except ValueError as exc:
+                        self.control_mode = 'point'
+                        response.success, response.message = False, str(exc)
+                        return response
+                else:
+                    self.marker(self.target)
         response.success, response.message = True, self.reason
         return response
 
@@ -770,7 +804,8 @@ class Backend(Node):
                 (self.servo_code == 4 or self.priority.metrics.get('clearance_scale', 1.) < 1.)):
             Backend.clear_stall_window(self)
             return
-        dp, dr = pose_error(self.approved_target, actual)
+        dp, dr = tracking_error(self.approved_target, actual,
+                                self.config.get('control', {}).get('position_normal'))
         error = float(np.hypot(np.linalg.norm(dp)/self.config['hold_position_tolerance'],
                                np.linalg.norm(dr)/self.config['hold_orientation_tolerance']))
         if error <= 1.:
@@ -1118,7 +1153,7 @@ class Backend(Node):
                     budget = min(budget, available*config['control']['tracking_response_s'])
                 values = values.copy()
                 values[:3] = reference+direction*min(speed, budget)
-        if self.mode == 'sim' and config['control']['joint_command_mode'] == 'mit_tracking':
+        if self.mode == 'sim' and config['control']['joint_command_mode'] in TRACKING_MODES:
             lower, upper = coordinated_bounds(low, high, self.priority.previous, caps, acceleration,
                                                config['control']['joint_jerk_limit'], 1./config['rate'])
             if normal and self.dragging and config['control']['acceleration_feedforward']:
@@ -1128,14 +1163,18 @@ class Backend(Node):
                                         self.controller.tracking_feedforward)
         else:
             lower, upper = -bound(low), bound(high)
-        velocity, lower, upper = self.priority.solve(jac, values, rotation, lower, upper,
-                                                     config, self.scale, normal, goal, actual)
         clearance = self.connector.sample(q) if self.connector is not None else None
-        if self.roll_relief is not None and self.priority.metrics['state'] == 'solved' and self.dragging:
+        joint_qp = normal and isinstance(self.priority, FiveAxisQP)
+        if joint_qp:
+            self.priority.anchor = Rotation.from_quat(self.approved_target[3:]).as_matrix()
+            velocity = self.priority.solve_five_axis(
+                jac, values, actual, lower, upper, (low, high), config, self.scale, None,
+                self.roll_relief if self.dragging else None, clearance, None, None)
+        else:
+            velocity, lower, upper = self.priority.solve(jac, values, rotation, lower, upper,
+                                                         config, self.scale, normal, goal, actual)
+        if not joint_qp and self.roll_relief is not None and self.priority.metrics['state'] == 'solved' and self.dragging:
             velocity = self.roll_relief.solve(velocity, jac, rotation, lower, upper, low, high, config, self.scale, clearance)
-        if normal:
-            velocity = limit_marker_roll(velocity, jac, self.approved_target, actual,
-                                         max(config['command_timeout'], config['trajectory_horizon']))
         if clearance is not None:
             fraction = clearance.approach_scale(velocity, self.priority.previous, config)
             velocity *= fraction
@@ -1164,7 +1203,7 @@ class Backend(Node):
                     else:
                         velocity = damped_joint_velocity(q, values, self.model, self.config, self.scale)
                     if (getattr(self, 'priority', None) is None and
-                            self.config.get('control', {}).get('joint_command_mode') == 'mit_tracking'):
+                            self.config.get('control', {}).get('joint_command_mode') in TRACKING_MODES):
                         jacobian = self.model.jacobian(q)
                         reference = damped_joint_velocity(q, self.controller.tracking_feedforward,
                                                           self.model, self.config, self.scale)
@@ -1223,8 +1262,7 @@ class Backend(Node):
         # The algorithm sees only an IK-approved target and measured FK.
         # It never receives unchecked GUI poses or outputs joint commands.
         now = time.monotonic()
-        kwargs = dict(now=now, target_time=self.approved_target_time,
-                      speed_scale=self.scale, feedforward_active=self.dragging)
+        kwargs = {}
         if linear_feedforward is not None:
             kwargs['linear_feedforward'] = linear_feedforward
         if angular_feedforward is not None:
@@ -1238,13 +1276,14 @@ class Backend(Node):
             kwargs['actual_time'] = float(source_time)
             if self.dragging and self.config.get('control', {}).get('tracking_response_s', 0.) > 0.:
                 kwargs['feedback_age_s'] = max(0., self.get_clock().now().nanoseconds*1e-9-source_time)
-        command = self.controller.update(self.approved_target, actual, **kwargs)
-        if (getattr(self, 'config', {}).get('control', {}).get('position_normal') and not self.dragging
-                and not np.any(command)):
-            roll = tool_roll(self.approved_target, actual)
-            if abs(roll) > np.deg2rad(.5):
-                command[3:] = -np.clip(3.*roll, -.45, .45)*Rotation.from_quat(actual[3:]).as_matrix()[:, 2]
-        return command
+        pose = self.approved_target
+        if getattr(self, 'config', {}).get('control', {}).get('position_normal'):
+            # IK admission and drag timeout remain the authority in this ROS path.
+            sample = TrackingTarget(pose, self.approved_target_time, 'marker', self.approved_revision,
+                                    now, self.dragging)
+            return target_feedback(self.controller, sample, actual, now, self.scale, **kwargs)
+        return self.controller.update(pose, actual, now=now, target_time=self.approved_target_time,
+                                      speed_scale=self.scale, feedforward_active=self.dragging, **kwargs)
 
     def maybe_hold(self, q, actual):
         if (not getattr(self, 'velocity_settled', True) or
@@ -1252,12 +1291,8 @@ class Backend(Node):
                 self.approved_target is None or self.hold_future is not None):
             self.settle_since, self.settle_q = 0., None
             return
-        dp, dr = pose_error(self.approved_target, actual)
-        if self.config.get('control', {}).get('position_normal'):
-            dr = normal_error(self.approved_target, actual)
-            if abs(tool_roll(self.approved_target, actual)) > np.deg2rad(.5):
-                self.settle_since, self.settle_q = 0., None
-                return
+        dp, dr = tracking_error(self.approved_target, actual,
+                                self.config.get('control', {}).get('position_normal'))
         now = time.monotonic()
         motion_settled = getattr(getattr(self, 'controller', None), 'motion_settled', True)
         if isinstance(motion_settled, (bool, np.bool_)) and not motion_settled:
@@ -1383,9 +1418,8 @@ class Backend(Node):
                 feedback_error = str(exc)
             singularity_level = 'disabled'
             if self.target is not None:
-                dp, dr = pose_error(self.target, actual)
+                dp, dr = tracking_error(self.target, actual, normal_mode)
                 if normal_mode:
-                    dr = normal_error(self.target, actual)
                     roll_deg = float(np.rad2deg(tool_roll(self.target, actual)))
                 error_mm, error_deg = float(np.linalg.norm(dp)*1000), float(np.rad2deg(np.linalg.norm(dr)))
         except ValueError as exc:
@@ -1402,7 +1436,7 @@ class Backend(Node):
             state = self.reason if self.revision > self.pause_revision else (
                 getattr(self, 'hold_reason', '') or
                 ('已到位 · 保持目标' if self.valid else '目标不可用：' + self.reachability))
-        if self.active and self.guard_state in ('pausing', 'syncing', 'resetting', 'opening'):
+        if self.active and self.guard_state in ('takeover', 'pausing', 'syncing', 'resetting', 'opening'):
             state = '正在准备'
         measured_velocity = getattr(self.controller, 'measured_velocity', None)
         motion_known = isinstance(measured_velocity, np.ndarray) and measured_velocity.shape == (6,)
@@ -1413,8 +1447,6 @@ class Backend(Node):
             if not getattr(self, 'visual_mode', False):
                 extra.update(position_normal=normal_mode, roll_error_deg=roll_deg, marker_dragging=self.dragging,
                              sim_tracking_display=normal_mode and getattr(self, 'marker_display', None) is not None)
-            if normal_mode and roll_deg is not None and abs(roll_deg) > np.rad2deg(ROLL_LIMIT):
-                state = '滚转超出 ±15° · 请检查目标'
             extra['task_priority'] = self.priority.metrics
             extra['motion_diagnostics'] = self.controller.motion_diagnostics
             if not getattr(self, 'visual_mode', False) and self.roll_relief is not None:

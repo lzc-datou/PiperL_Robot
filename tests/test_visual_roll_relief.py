@@ -33,9 +33,9 @@ class RollTests(unittest.TestCase):
             self.assertLessEqual(np.max(abs(step-previous)), .00375+1e-12)
             self.assertLess(step[3], self.velocity[3])
             previous = step
-        # Positive roll at the configured travel ceiling must not grow.
-        end = Rotation.from_euler('z', 15, degrees=True).as_matrix()
-        self.assertLessEqual(self.solve(end)[5], 1e-10)
+        # Rotating about Z leaves the feasible relief direction unchanged.
+        end = Rotation.from_euler('z', 80, degrees=True).as_matrix()
+        self.assertGreater(self.solve(end)[5], 0.)
 
     def test_idle_clearance_and_rank_loss_do_not_inject_motion(self):
         self.velocity[:] = 0.

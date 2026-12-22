@@ -568,3 +568,116 @@ def test_clock_step_does_not_suppress_mit_abort(monkeypatch):
     assert '系统与单调时钟增量差=+457.8ms' in reason
     d.agx_arm.electronic_emergency_stop.assert_called_once_with()
     assert not d.control_enabled
+
+
+def test_v189_mit_only_no_mode_selection():
+    channel = uuid4().hex
+    with can.Bus(interface='virtual', channel=channel) as bus:
+        arm = create_piper_l(firmware_profile=PiperFW.V189, interface='virtual', channel=channel)
+        arm.connect()
+        try:
+            assert arm.ARM_STATUS.ModeFeedback.MOVE_MIT == 6
+            arm.set_auto_set_motion_mode_enabled(False)
+            assert not arm.get_auto_set_motion_mode_enabled()
+            send_mit_reference(arm, [0., 1., -1., 0., 0., 0.], [0.]*6, [10.]*6, [.8]*6)
+            frames = []
+            while (frame := bus.recv(.02)) is not None:
+                frames.append(frame.arbitration_id)
+            assert frames == list(range(0x15a, 0x160))
+        finally:
+            arm.disconnect()
+
+
+def strict_driver():
+    import time
+    d = driver_fixture()
+    d.mit_only = True
+    d.control_enabled = False
+    d._check_arm_ready = lambda: True
+    d.agx_arm.ARM_STATUS.ModeFeedback.MOVE_MIT = 6
+    d.agx_arm.get_auto_set_motion_mode_enabled.return_value = False
+    d.agx_arm.get_arm_status.return_value = SimpleNamespace(timestamp=time.time(),
+        msg=SimpleNamespace(ctrl_mode=1, mode_feedback=6, arm_status=0, err_code=0))
+    return d
+
+
+def test_mit_only_refuses_switch_and_position_fallback():
+    d = strict_driver()
+    status = d.agx_arm.get_arm_status.return_value
+    status.msg.mode_feedback = 1
+    assert not d._control_gate_callback(SimpleNamespace(data=True), SimpleNamespace()).success
+    status.msg.mode_feedback = 6
+    status.timestamp -= 1.
+    assert not d._control_gate_callback(SimpleNamespace(data=True), SimpleNamespace()).success
+    assert not d._hold_position_callback(None, SimpleNamespace()).success
+    d._joint_states_callback(JointState(name=JOINTS, position=[0.]*6))
+    d._emergency_stop_callback(None, SimpleNamespace())
+    d.agx_arm.electronic_emergency_stop.assert_called_once()
+    d.agx_arm.move_j.assert_not_called()
+    d.agx_arm.move_js.assert_not_called()
+    d.agx_arm.move_mit.assert_not_called()
+
+
+def test_mit_only_resume_preserves_static_error_until_mode_loss():
+    from scripts.task.servo_tracking.joint_velocity import BoundedVelocityFilter
+    from rclpy.duration import Duration
+    from rclpy.time import Time
+    from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+    from scripts.task.servo_tracking.guard import Guard
+    d = strict_driver()
+    now = 10_000_000_000
+    d.get_clock = lambda: SimpleNamespace(now=lambda: Time(nanoseconds=now))
+    locked = np.array([0., 1.8177, -1., 0., 0., 0.])
+    actual = locked.copy()
+    actual[1] += .04
+    d.measured_position = lambda: actual
+    d.reference = locked.copy(), np.zeros(6)
+    cfg = {'rate': 100., 'joint_speed': 1., 'joint_acceleration': 1.5,
+           'command_timeout': .2, 'trajectory_horizon': .3,
+           'control': {'mit_following_error_rad': .1, 'joint_jerk_limit': 45.}}
+    for epoch in range(4):
+        assert d._hold_position_callback(None, SimpleNamespace()).success
+        assert not d._control_gate_callback(SimpleNamespace(data=True), SimpleNamespace()).success
+        d.velocity_watchdog()
+        response = d._control_gate_callback(SimpleNamespace(data=True), SimpleNamespace())
+        assert response.success, response.message
+        g = SimpleNamespace(mit_only=True, state='opening', epoch=epoch, stop=Mock(), enter_running=Mock(),
+            real=True, servo_code=0, config=cfg, velocity_stamp=None, velocity_filter=BoundedVelocityFilter(1.5, 45.),
+            get_clock=d.get_clock, count_publishers=lambda _: 1, output=Mock(), velocity_out=Mock(),
+            model=SimpleNamespace(lower=d.lower, upper=d.upper, check_joints=np.asarray))
+        g.velocity_out.get_subscription_count.return_value = 1
+        Guard.opened(g, SimpleNamespace(result=lambda: response), epoch)
+        g.enter_running.assert_called_once()
+        now += 10_000_000
+        msg = JointTrajectory(joint_names=JOINTS, points=[JointTrajectoryPoint(
+            positions=actual.tolist(), velocities=[0.]*6, time_from_start=Duration(seconds=.01).to_msg())])
+        Guard.forward_velocity(g, msg, actual)
+        packet = g.velocity_out.publish.call_args.args[0]
+        np.testing.assert_array_equal(packet.position, locked)
+        d.velocity_callback(packet)
+        assert d.brake is None and d.control_enabled
+        np.testing.assert_array_equal(d.reference[0], locked)
+    d._hold_position_callback(None, SimpleNamespace())
+    d.agx_arm.get_arm_status.return_value.msg.mode_feedback = 1
+    d.velocity_watchdog()
+    d.agx_arm.electronic_emergency_stop.assert_called_once()
+    d.agx_arm.move_j.assert_not_called()
+    d.agx_arm.move_js.assert_not_called()
+
+
+def test_mit_only_reject_reseeding_from_sagged_joint():
+    d = strict_driver()
+    d.reference = np.zeros(6), np.zeros(6)
+    actual = [0., .04, 0., 0., 0., 0.]
+    d.measured_position = lambda: np.asarray(actual)
+    d.begin_brake()
+    d.velocity_watchdog()
+    assert d._control_gate_callback(SimpleNamespace(data=True), SimpleNamespace()).success
+    packet = JointState(name=JOINTS, position=actual, velocity=[0.]*6)
+    packet.header.stamp.sec = 10
+    packet.header.stamp.nanosec = 1
+    d.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=10_000_000_001))
+    d.velocity_callback(packet)
+    assert '恢复首帧' in d.mit_fault_reason
+    assert d.agx_arm.move_mit.call_count == 6
+    d.agx_arm.electronic_emergency_stop.assert_called_once()

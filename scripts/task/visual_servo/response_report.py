@@ -37,6 +37,88 @@ def rate_delay(stamps, positions, commands, requests, axis, *, segments=None):
                 zero_delay_similarity=scores[0], interior_peak=0 < best < len(scores)-1)
 
 
+def prediction_timing(delays, feedback_stamps, command_stamps):
+    # Joint command to stamped encoder delay excludes the feedback age at
+    # the control tick. Keep both clocks separate for prediction.
+    valid = [leg['delay_ms'] for leg in delays.values()
+             if leg and leg['interior_peak'] and leg['similarity'] >= .9]
+    age = 1000*(command_stamps-feedback_stamps)
+    return dict(
+        excited_joints=len(valid),
+        response_ms=float(np.median(valid)) if len(valid) >= 3 else None,
+        feedback_age_ms_p50_p95=np.percentile(age, [50, 95]).tolist())
+
+
+def endpoint_delay(directory, feedback_times, positions, commands, jog, segments):
+    """Split the jog path at the commanded endpoint. Never bridge stops or missing samples."""
+    path = directory/'execution_endpoint.jsonl'
+    if not path.exists():
+        return {}
+    config = directory/'configuration.json'
+    cfg = json.loads(config.read_text()) if config.exists() else {}
+    movej = cfg.get('joint_command_mode') == 'movej_tracking'
+    topic = 'control/mit_reference'
+    if movej:
+        topic = 'control/joint_states' if cfg.get('mode') == 'real' else 'control/movej_reference'
+    with path.open() as stream:
+        packets = [p for p in map(json.loads, stream) if p.get('topic') == topic]
+    if len(packets) < 3:
+        return {}
+    try:
+        t = np.asarray([p['stamp'] for p in packets], dtype=float)
+        q = np.asarray([p['positions'] for p in packets], dtype=float)
+        v = np.zeros_like(q) if movej else np.asarray([p['velocities'] for p in packets], dtype=float)
+    except (KeyError, ValueError, TypeError):
+        return {'invalid_endpoint': True}
+    dt = np.diff(t)
+    if (np.any(dt <= 0) or q.shape != (len(t), 6) or v.shape != q.shape
+            or not all(np.isfinite(x).all() for x in (t, q, v))):
+        return {'invalid_endpoint': True}
+    epochs = [(p.get('generation'),p.get('guard_epoch')) for p in packets]
+    cut = np.array([x != y for x,y in zip(epochs,epochs[1:])]) | (dt > .04)
+    if movej:
+        # Derived interval rates for correlation only. Do not label them as
+        # velocity commands or estimate commanded jerk from quantized positions.
+        v[:-1] = np.diff(q, axis=0)/dt[:,None]
+        v[:-1][cut] = 0.
+    part = np.r_[0,np.cumsum(cut)]
+    # Compare matched, contiguous windows only. Keep the original timestamps for
+    # each leg. These correlation estimates are not additive transport times.
+    def match(stamps):
+        idx = np.searchsorted(t,stamps,side='right')-1
+        valid = (idx>=0) & (idx<len(t)-1)
+        idx = np.clip(idx,0,len(t)-2)
+        valid &= ~cut[idx]
+        breaks = (np.diff(segments)!=0) | (np.diff(part[idx])!=0) | ~valid[:-1] | ~valid[1:]
+        return np.r_[0,np.cumsum(breaks)]
+    def sample(stamps, table):
+        return np.column_stack([np.interp(stamps,t,col) for col in table.T])
+    reference = sample(commands,q)
+    rates = sample(commands,v)
+    leg1,leg2 = match(commands),match(feedback_times)
+    incoming, outgoing = ('jog_to_movej','movej_to_feedback') if movej else ('jog_to_mit','mit_to_feedback')
+    result = {incoming: {}, outgoing: {}}
+    for i in range(6):
+        result[incoming][f'J{i+1}'] = rate_delay(commands,reference,commands,jog,i,segments=leg1)
+        result[outgoing][f'J{i+1}'] = rate_delay(feedback_times,positions,commands,rates,i,
+                                                        segments=leg1+leg2)
+    if cfg and not movej:
+        limit = cfg.get('control',{}).get('joint_jerk_limit')
+        accel = np.diff(v,axis=0)/dt[:,None]
+        jerk = np.diff(accel,axis=0)/(.5*(dt[1:]+dt[:-1])[:,None])
+        valid = ~(cut[1:]|cut[:-1])
+        valid &= (t[:-2]>=commands[0]) & (t[2:]<=commands[-1])
+        # Exclude gaps in the active tracking interval, including stop ramps.
+        idx = np.searchsorted(commands,t,side='right')-1
+        idx = np.clip(idx,0,len(commands)-1)
+        valid &= (segments[idx[2:]]==segments[idx[:-2]]) & (t[2:]-commands[idx[2:]]<.04)
+        if limit and valid.any():
+            result['mit_jerk'] = dict(samples=int(valid.sum()),limit=limit,
+                rms=float(np.sqrt(np.mean(jerk[valid]**2))),
+                near_limit_tick_fraction=float(np.mean(np.max(abs(jerk[valid]),axis=1)>=.95*limit)))
+    return result
+
+
 def hold_scatter(samples):
     """Within-lock variation only. No external truth about target motion."""
     segments = []
@@ -164,6 +246,8 @@ def report(directory):
     result = dict(source=directory.name, audit=audit, timing=timing, feedforward_states=flags, roll_relief_states=relief,
                   jog_to_feedback={
         f'J{i+1}': rate_delay(t, q, u, jog, i, segments=segments) for i in range(6)})
+    result['prediction_timing'] = prediction_timing(result['jog_to_feedback'], t, u)
+    result.update(endpoint_delay(directory,t,q,u,jog,segments))
     result['settled_feedback_segments'] = settled
     if codes:
         result['servo_code_ticks'] = codes

@@ -11,7 +11,8 @@ import cv2
 import numpy as np
 from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseStamped
-from sensor_msgs.msg import CameraInfo, Image
+from sensor_msgs.msg import CameraInfo, Image, JointState
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from scipy.spatial.transform import Rotation
 from rclpy.executors import ExternalShutdownException
 
@@ -199,6 +200,31 @@ def check_robot_stamp_revisions():
     print('PASS: SDK同stamp微小更新只计一次、保存修订量、首值锚定防累积漂移、frame/marker冲突和缓存同步淘汰。')
 
 
+def check_static():
+    import static_check
+    from unittest.mock import MagicMock
+    node = MagicMock()
+    callbacks = {}
+    now = [100_000_000_000]
+    node.get_clock.return_value.now.side_effect = lambda: SimpleNamespace(nanoseconds=now[0])
+    node.create_subscription.side_effect = lambda kind, topic, cb, qos: callbacks.update({topic: cb})
+
+    def spin(*args, **kwargs):
+        now[0] += 33_000_000
+        msg = robot_message(now[0]/1e9, frame=FRAME)
+        callbacks['/board'](msg)
+        callbacks['/board'](msg)
+
+    with tempfile.TemporaryDirectory() as tmp, patch.object(static_check, 'RESULT_ROOT', Path(tmp)), \
+            patch.object(static_check, 'rclpy') as ros:
+        ros.create_node.return_value = node
+        ros.spin_once.side_effect = spin
+        static_check.run('/board', FRAME, {})
+        report = json.loads(next(Path(tmp).glob('*/static.json')).read_text())
+        assert len(report['observations']) == ros.spin_once.call_count == 100
+        assert report['summary']['position_rms_mm'] < 1e-9
+
+
 def check_subscription_flow():
     with tempfile.TemporaryDirectory(prefix='handeye-subscriptions-') as directory:
         node = sampler(directory)
@@ -218,6 +244,10 @@ def check_subscription_flow():
             callbacks[node.agx_arm_topic](robot_message(timestamp, 0.1 + state['tick'] * 0.000001))
             if state['tick'] % 3 == 0:
                 marker, image, info = camera_messages(timestamp - 0.005)
+                joint = JointState(name=[f'joint{i}' for i in range(6, 0, -1)], position=[.6,.5,.4,.3,.2,.1])
+                callbacks['/feedback/joint_states'](stamped(joint, timestamp, ''))
+                status = DiagnosticStatus(name='chessboard', values=[KeyValue(key='rms_px', value='0.24')])
+                callbacks[node.marker_topic + '/quality'](DiagnosticArray(header=marker.header, status=[status]))
                 # Deliberately deliver marker before image and CameraInfo.
                 callbacks[node.marker_topic](marker)
                 callbacks[node.camera_topic + '/image_raw'](image)
@@ -227,7 +257,9 @@ def check_subscription_flow():
         with patch('collector.rclpy.ok', return_value=True), patch('collector.rclpy.spin_once', side_effect=spin):
             marker, robot = node.subscribe_message()
         assert state['tick'] >= 102
-        assert len(destroyed) == 4 and len(callbacks) == 4
+        assert node._pending_sample['joint_feedback']['radians'] == [.1,.2,.3,.4,.5,.6]
+        assert node._pending_sample['reprojection_rms_px'] == .24
+        assert len(destroyed) == 6 and len(callbacks) == 6
         assert marker.header.stamp == robot.header.stamp
         np.testing.assert_allclose(pose_matrix(robot)[:3, :3], np.eye(3))
         # A later subscription setup failure still destroys every earlier subscription.
@@ -243,7 +275,7 @@ def check_subscription_flow():
         reject(node.subscribe_message, 'second subscription failed')
         assert len(destroyed) == 1
         assert 'second subscription failed' in (Path(directory) / 'sampling_error.txt').read_text()
-    print('PASS: 真实采样循环接收四路乱序消息、等待停稳、精确配对、Jazzy回调签名和异常清理。')
+    print('PASS: 真实采样循环接收六路乱序消息、等待停稳、精确配对、Jazzy回调签名和异常清理。')
 
 
 def check_incremental_save_and_retry():
@@ -323,7 +355,7 @@ def check_timeout_diagnostics():
             assert saved['streams']['robot']['unique_messages'] == (0 if stale_robot is None else 1)
             assert saved['streams']['robot']['topic'] == node.agx_arm_topic
             assert saved['streams']['marker']['unique_messages'] == 1
-            assert len(destroyed) == 4
+            assert len(destroyed) == 6
     print('PASS: 超时诊断区分机器人话题无消息与源时间戳过期，保留四路消息统计和实际订阅名。')
 
 
@@ -348,6 +380,7 @@ def check_wait_cancellation_cleanup():
 def run():
     check_candidates()
     check_robot_stamp_revisions()
+    check_static()
     check_subscription_flow()
     check_incremental_save_and_retry()
     check_timeout_diagnostics()
