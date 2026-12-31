@@ -294,7 +294,10 @@ def run_inference(frames, args):
 
     version = verify_steady(args.steady)
     cache = Path(root) / "outputs/jasmine_steady"
-    os.environ.setdefault("YOLO_CONFIG_DIR", str(cache / "ultralytics"))
+    # Ultralytics tests the parent before creating its own subdirectory.
+    if "YOLO_CONFIG_DIR" not in os.environ:
+        cache.mkdir(parents=True, exist_ok=True)
+        os.environ["YOLO_CONFIG_DIR"] = str(cache)
     os.environ.setdefault("MPLCONFIGDIR", str(cache / "mpl"))
     from scripts.tools.jasmine_edge_kit.steady.engine import Engine
     from scripts.tools.jasmine_edge_kit.steady.pipeline import Steady
