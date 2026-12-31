@@ -10,3 +10,17 @@
 /checks/
 /outputs/
 /.venv*/
+
+# Only the Steady checkpoints listed in the versioned manifest are published.
+*.pth
+!/models/steady/B/small.pt
+!/models/steady/B/veil.pt
+!/models/steady/B/combo.pt
+!/models/steady/B/tri.pt
+!/models/steady/B/mix.pt
+!/models/steady/B/shade.pt
+!/models/steady/D/small.pt
+!/models/steady/D/veil.pt
+!/models/steady/D/combo.pt
+!/models/steady/D/tri.pt
+!/models/steady/D/heads.pt

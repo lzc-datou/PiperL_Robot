@@ -1,0 +1,6 @@
+# Install a matched PyTorch and torchvision pair for the target GPU first.
+-r ../runtime/requirements.txt
+numpy==2.2.6
+opencv-python==4.11.0.86
+scipy==1.15.3
+PyYAML==6.0.3

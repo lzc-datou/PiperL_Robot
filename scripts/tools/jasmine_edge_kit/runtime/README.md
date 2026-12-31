@@ -1,6 +1,6 @@
 # 视觉推理入口
 
-`run_vision.py` 是本次迁移新增的二维视觉入口。它把本地茉莉花 YOLO26s 和研究代码中的去重、BoT-SORT T1 接到同一帧输入上。程序使用 CPU 或 PyTorch CUDA，输出观察记录供下游读取。本版没有 Jetson 实测帧率或相机至机械臂基座的标定。
+`run_vision.py` 支持单模型和 [Steady 多模型](../steady/README.md)，两者共用图像、视频和相机输入，输出逐帧二维观测。Steady 需先构建推理库并准备公共特征权重，运行时指定 `--steady B` 或 `--steady D`，不能和 `--weights` 同用。以下介绍默认的 YOLO26s 单模型和 BoT-SORT T1 跟踪。
 
 ## 安装与运行
 

@@ -1,5 +1,6 @@
-"""Run local jasmine YOLO26s detection, fixed deduplication and selected-target BoT-SORT."""
+"""Detect jasmine flowers and track the first selected target with BoT-SORT."""
 import argparse
+from contextlib import closing
 import csv
 import hashlib
 import json
@@ -9,7 +10,7 @@ import re
 import sys
 import time
 import uuid
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -126,13 +127,16 @@ def directory_frames(directory):
         yield img, path.name, source_frame, stamp, clock
 
 
-def capture_frames(source, camera):
+def capture_frames(source, camera, camera_size=None):
     import cv2
     cap = cv2.VideoCapture(camera if camera is not None else str(source))
     previous_time = -math.inf
     try:
         if not cap.isOpened():
             raise ValueError(f"无法打开输入 {camera if camera is not None else source}")
+        if camera is not None and camera_size:
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, camera_size[0])
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, camera_size[1])
         index = 0
         while True:
             ok, img = cap.read()
@@ -155,12 +159,28 @@ def capture_frames(source, camera):
         cap.release()
 
 
-def rows_for_frames(frames, infer, settings, args):
+def steady_detections(result):
+    """Map the Steady pick to the filtered rows, keeping the original IDs."""
+    rows, pick = [], None
+    for i in result["reported"]:
+        box = result["p"][i]
+        item = box_record(box[:4], box[4], result["cls"][i])
+        item["track_id"] = result["ids"][i] or None
+        item["maturity_score"] = result["sm"][i]
+        if i == result["pick"]:
+            pick = len(rows)
+        rows.append(item)
+    return rows, pick
+
+
+def rows_for_frames(frames, infer, settings, args, *, steady_version=None):
     selected_id = None
     shape = None
     run_id = str(uuid.uuid4())
-    report_threshold = settings["report_confidence"]
-    selection = "point" if args.point else "box" if args.box else "highest_confidence_mature"
+    # Steady already filters reports using confidence, identity and context.
+    threshold = 0.0 if steady_version else settings["report_confidence"]
+    auto = "first_steady_pick" if steady_version else "highest_confidence_mature"
+    selection = "point" if args.point else "box" if args.box else auto
     for index, (image, source, source_frame, stamp, clock) in enumerate(frames):
         height, width = image.shape[:2]
         if index == 0:
@@ -171,18 +191,32 @@ def rows_for_frames(frames, infer, settings, args):
                 raise ValueError("首帧选择框无效或超出图像范围")
         if (height, width) != shape:
             raise ValueError("输入尺寸在跟踪途中发生变化，请重新初始化")
-        detections, tracks = infer(image, index)
+        extra = {}
+        if steady_version:
+            result = infer(image, index)
+            detections, pick = steady_detections(result)
+            tracks = [d for d in detections if d["track_id"] is not None]
+            candidates = sum(b[5] == 0 for b in result["p"])
+            extra["frame_pick_index"] = pick
+        else:
+            detections, tracks = infer(image, index)
+            candidates = len(detections)
+            detections = [d for d in detections if d["confidence"] >= threshold]
         if index == 0:
-            selected = select_first(tracks, args.point, args.box, report_threshold)
+            if steady_version and not (args.point or args.box):
+                selected = detections[pick] if pick is not None else None
+            else:
+                selected = select_first(tracks, args.point, args.box, threshold)
             selected_id = selected["track_id"] if selected else None
+            if selected_id is None:
+                selected = None
         else:
             selected = next((t for t in tracks if t["track_id"] == selected_id), None)
-        yield {"schema_version": 1, "run_id": run_id, "model_version": MODEL_VERSION,
+        yield {"schema_version": 1, "run_id": run_id, "model_version": steady_version or MODEL_VERSION,
                "source": source, "source_frame": source_frame, "frame_index": index,
                "frame_id": args.frame_id, "camera_id": args.camera_id, "image_size": [width, height],
                "timestamp_ms": stamp, "timestamp_source": clock, "coordinate_frame": "image_pixels",
-               "detections": [d for d in detections if d["confidence"] >= report_threshold],
-               "tracker_candidate_count": len(detections), "selection": selection,
+               "detections": detections, "tracker_candidate_count": candidates, "selection": selection, **extra,
                "target": target_observation(selected_id, selected), "point_camera_m": None, "point_base_m": None}
 
 
@@ -243,12 +277,44 @@ def build_inference(weights, device, settings):
     return infer
 
 
+def run_inference(frames, args):
+    if not args.steady:
+        weights = args.weights or KIT / "models/best.pt"
+        check_weight(weights)
+        settings = json.loads((RUNTIME / "settings.json").read_text(encoding="utf-8"))
+        infer = build_inference(weights.resolve(), args.device, settings)
+        yield from rows_for_frames(frames, infer, settings, args)
+        return
+
+    # Allow the existing direct script command as well as python -m.
+    root = str(KIT.parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from scripts.tools.jasmine_edge_kit.verify import STEADY, verify_steady
+
+    version = verify_steady(args.steady)
+    cache = Path(root) / "outputs/jasmine_steady"
+    os.environ.setdefault("YOLO_CONFIG_DIR", str(cache / "ultralytics"))
+    os.environ.setdefault("MPLCONFIGDIR", str(cache / "mpl"))
+    from scripts.tools.jasmine_edge_kit.steady.engine import Engine
+    from scripts.tools.jasmine_edge_kit.steady.pipeline import Steady
+
+    device = "cuda:" + args.device if args.device.isdecimal() else args.device
+    with closing(Engine(args.steady, device, STEADY)) as engine:
+        pipeline = Steady(engine)
+        model = f"{version}/{args.steady}/{'fp16' if engine.cuda else 'fp32'}"
+        yield from rows_for_frames(frames, lambda im, i: pipeline.step(i, im),
+                                   None, args, steady_version=model)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     inputs = p.add_mutually_exclusive_group()
     inputs.add_argument("--source", type=Path, help="图像目录或本地视频；默认 samples/bag_028/rgb")
     inputs.add_argument("--camera", type=int, help="OpenCV 相机编号")
-    p.add_argument("--weights", type=Path, default=KIT / "models/best.pt")
+    model = p.add_mutually_exclusive_group()
+    model.add_argument("--weights", type=Path, help="原单模型权重，默认 models/best.pt")
+    model.add_argument("--steady", choices=("B", "D"), help="使用指定组的 Steady 多模型，输入须为 1280×720")
     p.add_argument("--device", default="cpu", help="PyTorch 设备，例如 cpu 或 0（首张 CUDA 卡）")
     p.add_argument("--output", type=Path, required=True, help="写入新的 JSONL 文件")
     p.add_argument("--camera-id", default="unconfigured")
@@ -264,21 +330,26 @@ def main():
             raise ValueError("--max-frames 必须为正数")
         if args.camera is not None and args.camera < 0:
             raise ValueError("--camera 必须为非负整数")
-        check_weight(args.weights)
-        if args.camera is None and not source.exists():
+        if not args.camera_id.strip() or not args.frame_id.strip():
+            raise ValueError("相机和坐标系名称不能为空")
+        if args.output.exists():
+            raise ValueError(f"请指定新的输出文件，已有文件 {args.output}")
+        if args.camera is None and not (source.is_file() or source.is_dir()):
             raise ValueError(f"找不到图像目录或视频 {source}")
-        settings = json.loads((RUNTIME / "settings.json").read_text(encoding="utf-8"))
-        infer = build_inference(args.weights.resolve(), args.device, settings)
-        frames = directory_frames(source) if args.camera is None and source.is_dir() else capture_frames(source, args.camera)
-        try:
+        if args.camera is None and source.is_dir():
+            frames = directory_frames(source)
+        else:
+            frames = capture_frames(source, args.camera, (1280, 720) if args.steady else None)
+        with closing(frames), closing(run_inference(islice(frames, args.max_frames), args)) as rows:
+            first = next(rows, None)
+            if first is None:
+                raise ValueError("输入中没有可解码的帧")
             args.output.parent.mkdir(parents=True, exist_ok=True)
             with args.output.open("x", encoding="utf-8") as stream:
-                for row in rows_for_frames(islice(frames, args.max_frames), infer, settings, args):
+                for row in chain((first,), rows):
                     stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
                     stream.flush()
-        finally:
-            frames.close()
-    except (ValueError, OSError, ImportError, RuntimeError) as exc:
+    except (ValueError, OSError, ImportError, RuntimeError, KeyError) as exc:
         p.exit(2, f"视觉入口停止：{exc}\n")
     except KeyboardInterrupt:
         p.exit(130, "采集已停止，已完成的帧保留在输出文件中。\n")

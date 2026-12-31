@@ -8,6 +8,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
+STEADY = ROOT / "models/steady"
 
 
 def sha256(path):
@@ -30,11 +31,33 @@ def check(path, expected, required):
         print(f"{name} SHA-256 校验通过")
 
 
+def verify_steady(fold, root=STEADY):
+    """Require every project checkpoint used by the requested training fold."""
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    expected = manifest["folds"][fold]["weights"]
+    names = {"small.pt", "veil.pt", "combo.pt", "tri.pt", "chroma.npz", "shade.npz"}
+    names.update({"mix.pt", "shade.pt"} if fold == "B" else {"heads.pt"})
+    if set(expected) != names:
+        raise ValueError(f"Steady {fold} 权重清单与推理入口不符")
+    for name, digest in expected.items():
+        path = root / fold / name
+        if not path.is_file() or sha256(path) != digest:
+            raise ValueError(f"Steady {fold} 权重缺失或校验失败 {path}，预期 SHA-256 {digest}")
+    return manifest["version"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--require-model", action="store_true", help="require the YOLO checkpoint")
     parser.add_argument("--require-sam2", action="store_true", help="require the SAM2 checkpoint")
+    parser.add_argument("--require-steady", action="store_true", help="check both Steady folds")
     args = parser.parse_args()
+    if args.require_steady:
+        try:
+            for fold in ("B", "D"):
+                print(f"{verify_steady(fold)} / {fold} 专用权重 SHA-256 校验通过")
+        except (KeyError, ValueError, OSError) as exc:
+            parser.error(str(exc))
     model = json.loads((ROOT / "models/detector.json").read_text(encoding="utf-8"))
     protocol = json.loads((ROOT / "sam2_tracking/historical_protocol.json").read_text(encoding="utf-8"))
     check(ROOT / model["path"], model["sha256"], args.require_model)
